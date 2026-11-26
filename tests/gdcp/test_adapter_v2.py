@@ -102,13 +102,19 @@ def test_hf_weights_round_trip_integer_and_bool_buffers(
     context = local()
     coordinator = ThreadCoordinator(world, timeout=5) if world > 1 else None
     monkeypatch.setattr(hf_adapter, "_context", lambda: context.value)
+    monkeypatch.setattr(fsdp2, "_context", lambda process_group=None: context.value)
 
     def round_trip(rank):
         context.value = RankContext(rank, world, coordinator)
         source = _batch_norm(source_dtype, initialized=True)
         target = _batch_norm(torch_dtype, initialized=False)
         save_hf(
-            checkpoint, source, dtype=dtype, max_shard_size=16 if world > 1 else None
+            checkpoint,
+            source,
+            dtype=dtype,
+            max_shard_size=16 if world > 1 else None,
+            # This threaded I/O test has no torch process group for byte exchange.
+            allow_divergent_model_replicas=True,
         )
         headers = read_headers(checkpoint)
         assert headers["num_batches_tracked"]["dtype"] == "I64"

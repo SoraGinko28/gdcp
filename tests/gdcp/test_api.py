@@ -32,11 +32,15 @@ def test_reference_signature_parity(method, expected):
     ]
     assert actual == expected
     assert signature.parameters["kwargs"].kind is inspect.Parameter.VAR_KEYWORD
-    assert all(
-        parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-        for name, parameter in signature.parameters.items()
-        if name != "kwargs"
-    )
+    for name, parameter in signature.parameters.items():
+        if name == "kwargs":
+            continue
+        kind = (
+            inspect.Parameter.KEYWORD_ONLY
+            if name == "allow_divergent_model_replicas"
+            else inspect.Parameter.POSITIONAL_OR_KEYWORD
+        )
+        assert parameter.kind is kind
 
 
 @pytest.mark.parametrize("name,value", SAVE_REJECTED.items())

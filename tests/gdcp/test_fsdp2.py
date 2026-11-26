@@ -62,6 +62,12 @@ def _run(world, action, path, *arguments):
     return stdout
 
 
+@pytest.mark.parametrize("fmt", ["safetensors", "dcp", "hf", "hf-weights"])
+def test_plain_model_replicas(tmp_path, fmt):
+    _run(4, "model_replica_save", tmp_path / "archive", "--format", fmt)
+    _run(3, "model_replica_load", tmp_path / "archive" / "identical", "--format", fmt)
+
+
 @pytest.fixture(scope="module")
 def checkpoints(tmp_path_factory):
     pytest.importorskip("torch")

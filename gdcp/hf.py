@@ -959,7 +959,14 @@ def _restore_state(state, objects, blobs):
     state.rank_state.update(blobs)
 
 
-def save_hf(path, model_or_state, dtype="fp32", max_shard_size=None):
+def save_hf(
+    path,
+    model_or_state,
+    dtype="fp32",
+    max_shard_size=None,
+    *,
+    allow_divergent_model_replicas=False,
+):
     """Export HF weights; fp32 uses supplied optimizer master weights when present.
 
     ``model_or_state`` is a module, a tensor mapping, or a checkpoint mapping
@@ -968,10 +975,18 @@ def save_hf(path, model_or_state, dtype="fp32", max_shard_size=None):
     Integer and boolean tensors retain their dtypes and values.
     ``max_shard_size=None`` emits one file; otherwise
     a positive byte count or an HF-style limit such as ``'5GB'`` is accepted.
+    Set ``allow_divergent_model_replicas=True`` to skip the cross-rank check
+    and save one rank's copy of each plain model tensor.
     """
     from .adapters.hf import save_hf as save
 
-    return save(path, model_or_state, dtype=dtype, max_shard_size=max_shard_size)
+    return save(
+        path,
+        model_or_state,
+        dtype=dtype,
+        max_shard_size=max_shard_size,
+        allow_divergent_model_replicas=allow_divergent_model_replicas,
+    )
 
 
 def load_hf(path, model_or_state, dtype=None):

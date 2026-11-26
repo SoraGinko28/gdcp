@@ -7,13 +7,14 @@ from typing import Any, cast
 
 import torch
 from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+from torch.distributed.tensor import DTensor
 
 from gdtensor.access import DTensorDataAccessor
 from gdtensor.builder import DTensorTable, GlobalTensorMeta, NamedDTensor
 
 from contextlib import ExitStack
 from .._hdfs import checkpoint_path, localize
-from ..hf import _load_objects, load_state, read_headers, save_state
+from ..hf import _load_objects, load_state, read_headers
 from ..state import CheckpointState
 from .fsdp2 import (
     _DTYPES as _TORCH_DTYPE_CODES,
@@ -22,7 +23,7 @@ from .fsdp2 import (
     _context,
     _model_values,
     _optimizer_tensor,
-    _select_submesh_writers,
+    save_checkpoint,
     _unwrap,
 )
 from .torch_access import TorchAccessor
@@ -140,7 +141,7 @@ def _aliases(model):
     return aliases
 
 
-def _weights(model_or_state, dtype, ctx, *, headers=None):
+def _weights(model_or_state, dtype, ctx, *, headers=None, replaced_model=None):
     loading = headers is not None
     model, optimizer, tensors = _inputs(model_or_state)
     aliases = _aliases(model)
@@ -149,7 +150,16 @@ def _weights(model_or_state, dtype, ctx, *, headers=None):
         dtype = _load_dtype(headers, tensors, aliases, dtype)
     target_dtype = None if loading and dtype is None else _dtype(dtype)
     if dtype == "fp32" and optimizer is not None:
-        tensors = _master_values(model, optimizer, tensors)
+        masters = _master_values(model, optimizer, tensors)
+        if replaced_model is not None:
+            replaced_model.update(
+                {
+                    name: tensor
+                    for name, tensor in tensors.items()
+                    if not isinstance(tensor, DTensor) and masters[name] is not tensor
+                }
+            )
+        tensors = masters
     component = _component("model", tensors, {}, ctx)
     entries = []
     for named in component.table.named_d_tensors:
@@ -202,30 +212,31 @@ def _write_config(path, model, dtype, ctx):
     desc.atomic_write(root / "config.json", desc.json_bytes(config))
 
 
-def save_hf(path, model_or_state, dtype="fp32", max_shard_size=None):
-    ctx = _context()
-
-    def prepare():
-        checkpoint_path(path)
-        return _prepare_save(model_or_state, dtype, ctx)
-
-    state, write_metadata = _collective(ctx, prepare)
-    _select_submesh_writers(state, ctx)
-    _unwrap(
-        save_state(
-            path,
-            state,
-            ctx,
-            max_shard_size=max_shard_size,
-            _write_metadata=write_metadata,
-            _dtype_option=dtype,
-        )
+def save_hf(
+    path,
+    model_or_state,
+    dtype="fp32",
+    max_shard_size=None,
+    *,
+    allow_divergent_model_replicas=False,
+):
+    save_checkpoint(
+        path,
+        model_or_state,
+        checkpoint_format="hf",
+        hf_dtype=dtype,
+        max_shard_size=max_shard_size,
+        allow_divergent_model_replicas=allow_divergent_model_replicas,
+        _preflight=lambda: (checkpoint_path(path), "HF weights"),
     )
 
 
-def _prepare_save(model_or_state, dtype, ctx):
-    model, state = _weights(model_or_state, dtype, ctx)
-    return state, lambda stage: _write_config(stage, model, dtype, ctx)
+def _prepare_save(model_or_state, dtype, ctx, *, check_model):
+    replaced = {} if check_model else None
+    model, state = _weights(model_or_state, dtype, ctx, replaced_model=replaced)
+    # Build even an empty component so all ranks can compare the replaced keys.
+    original = _component("model", replaced, {}, ctx) if replaced is not None else None
+    return state, lambda stage: _write_config(stage, model, dtype, ctx), original
 
 
 def _load_dtype(headers, tensors, aliases, dtype):

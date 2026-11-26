@@ -1,0 +1,10 @@
+{
+  "model_id": "Qwen/Qwen2.5-7B",
+  "revision": "d149729398750b98c0af14eb82c78cfe92750796",
+  "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/config.json",
+  "api": "https://huggingface.co/api/models/Qwen/Qwen2.5-7B",
+  "sha256": "267ce68584c5f24c3b267d934db2de68dd21d1ca677fb78ed809eb60067f7642",
+  "bytes": 686,
+  "unmodified": true,
+  "fetched_pst": "2026-11-24T22:39:12-08:00"
+}

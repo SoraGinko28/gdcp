@@ -5,12 +5,27 @@ from .checkpointer import FSDP2Checkpointer
 from .core import inspect, load, save
 
 
-def save_hf(path, model_or_state, dtype="fp32", max_shard_size=None):
-    """Export HF weights; fp32 exports master weights when optimizer is supplied."""
+def save_hf(
+    path,
+    model_or_state,
+    dtype="fp32",
+    max_shard_size=None,
+    *,
+    allow_divergent_model_replicas=False,
+):
+    """Export HF weights; fp32 exports master weights when optimizer is supplied.
+
+    Set ``allow_divergent_model_replicas=True`` to save one rank's copy of each
+    plain model tensor without checking that its replicas agree.
+    """
     from .adapters.hf import save_hf as implementation
 
     return implementation(
-        path, model_or_state, dtype=dtype, max_shard_size=max_shard_size
+        path,
+        model_or_state,
+        dtype=dtype,
+        max_shard_size=max_shard_size,
+        allow_divergent_model_replicas=allow_divergent_model_replicas,
     )
 
 

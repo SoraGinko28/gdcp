@@ -62,8 +62,15 @@ class FSDP2Checkpointer:
         ignore_append_global_steps_to_folder=False,
         process_group=None,
         data_accessor=None,
+        *,
+        allow_divergent_model_replicas=False,
         **kwargs,
     ) -> None:
+        """Save a checkpoint, checking plain model replicas across ranks by default.
+
+        Set ``allow_divergent_model_replicas=True`` to skip the model check and
+        save one rank's copy of each plain model tensor.
+        """
         options = {
             "async_fast_checkpoint": async_fast_checkpoint,
             "enable_shm_upload_ckpt_tmp": enable_shm_upload_ckpt_tmp,
@@ -100,6 +107,7 @@ class FSDP2Checkpointer:
             max_shard_size=max_shard_size,
             data_accessor=data_accessor,
             process_group=process_group,
+            allow_divergent_model_replicas=allow_divergent_model_replicas,
             _preflight=preflight,
         )
 

@@ -1267,8 +1267,9 @@ def test_facade_checks_materialized_tensor_schema(tmp_path, monkeypatch, fmt):
     monkeypatch.setattr(
         fsdp2,
         "_prepare_save_state",
-        lambda state, ctx, route, dtype, data_accessor=None: (
+        lambda state, ctx, route, dtype, data_accessor, check_model: (
             fixture.states[ctx.rank],
+            None,
             None,
         ),
     )
@@ -1279,7 +1280,13 @@ def test_facade_checks_materialized_tensor_schema(tmp_path, monkeypatch, fmt):
         if fmt == "HF weights":
             opts = {"checkpoint_format": "hf", "hf_dtype": "fp32"}
         with pytest.raises(RuntimeError, match="ordered tensor schema") as error:
-            FSDP2Checkpointer.save(tmp_path / "checkpoint", {"model": object()}, **opts)
+            FSDP2Checkpointer.save(
+                tmp_path / "checkpoint",
+                {"model": object()},
+                # The NumPy fixture carries schema only, without tensor requests.
+                allow_divergent_model_replicas=True,
+                **opts,
+            )
         return str(error.value)
 
     leader, peer = _parallel(save)

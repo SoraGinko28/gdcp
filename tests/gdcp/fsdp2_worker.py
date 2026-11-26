@@ -534,6 +534,124 @@ def optimizer_meshes(args):
     run(args)
 
 
+def _model_replica_fixture(value, fmt):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    model = torch.nn.Linear(4, 4, bias=False)
+    model.weight.data.fill_(1)
+    model.register_buffer("local_only", torch.full((2,), value))
+    if fmt != "hf-weights":
+        fully_shard(model, mesh=init_device_mesh("cpu", (get_world_size(),)))
+    return model
+
+
+def model_replica_save(args):
+    from gdcp import load_hf, save_hf
+
+    rank = get_rank()
+    model = _model_replica_fixture(rank, args.format)
+    root = Path(args.path)
+    options = {"checkpoint_format": args.format}
+    if args.format == "hf-weights":
+        options = {"checkpoint_format": "hf", "hf_dtype": "fp32"}
+
+    for value in (torch.full((2,), rank), torch.tensor(rank)):
+        model.local_only = value
+        with pytest.raises(
+            ValueError, match="local_only: plain model tensor differs across ranks"
+        ):
+            FSDP2Checkpointer.save(root, {"model": model}, **options)
+        assert not root.exists()
+
+    model.local_only = torch.full((2,), rank)
+    if args.format == "hf-weights":
+        with pytest.raises(
+            ValueError, match="local_only: plain model tensor differs across ranks"
+        ):
+            save_hf(root, model)
+        assert not root.exists()
+        save_hf(root / "unchecked", model, allow_divergent_model_replicas=True)
+
+        optimizer = torch.optim.AdamW(model.parameters())
+        weight = next(model.parameters())
+        optimizer.state[weight]["master_param"] = torch.ones_like(weight)
+        weight.data.fill_(rank)
+        model.get_buffer("local_only").fill_(0)
+        with pytest.raises(ValueError, match="weight: plain model tensor differs"):
+            save_hf(root / "master-rejected", {"model": model, "optimizer": optimizer})
+        assert not (root / "master-rejected").exists()
+        weight.data.fill_(1)
+    else:
+        FSDP2Checkpointer.save(
+            root / "unchecked",
+            {"model": model},
+            allow_divergent_model_replicas=True,
+            **options,
+        )
+
+    def restore(path, state):
+        if args.format == "hf-weights":
+            load_hf(path, model)
+        else:
+            FSDP2Checkpointer.load(path, state)
+
+    model.get_buffer("local_only").fill_(-1)
+    restore(root / "unchecked", {"model": model})
+    from torch.distributed import all_gather_object
+
+    restored: list[object] = [None] * get_world_size()
+    all_gather_object(restored, model.get_buffer("local_only").tolist())
+    assert restored == [restored[0]] * get_world_size()
+    assert restored[0] in [[r, r] for r in range(get_world_size())]
+
+    if args.format != "hf-weights":
+        optimizer = torch.optim.AdamW(model.parameters())
+        parameter = next(model.parameters())
+        optimizer.state[parameter].update(
+            step=torch.tensor(1.0),
+            exp_avg=torch.zeros_like(parameter),
+            exp_avg_sq=torch.zeros_like(parameter),
+            rank_buffer=torch.full((3,), rank),
+        )
+        model.get_buffer("local_only").fill_(rank)
+        with pytest.raises(
+            ValueError, match=r"rank_buffer: plain optimizer state differs across ranks"
+        ):
+            FSDP2Checkpointer.save(
+                root / "optimizer-rejected",
+                {"model": model, "optimizer": optimizer},
+                allow_divergent_model_replicas=True,
+                **options,
+            )
+        assert not (root / "optimizer-rejected").exists()
+
+    model.get_buffer("local_only").fill_(23)
+    FSDP2Checkpointer.save(root / "identical", {"model": model}, **options)
+    model.get_buffer("local_only").fill_(-1)
+    restore(root / "identical", {"model": model})
+    assert model.get_buffer("local_only").tolist() == [23, 23]
+
+    if args.format != "hf-weights":
+        FSDP2Checkpointer.save(
+            root / "rank-state", {"model": model, "extra_state": rank}, **options
+        )
+        target = {"model": model, "extra_state": -1}
+        restore(root / "rank-state", target)
+        assert target["extra_state"] == rank
+
+
+def model_replica_load(args):
+    from gdcp import load_hf
+
+    model = _model_replica_fixture(-1, args.format)
+    if args.format == "hf-weights":
+        load_hf(args.path, model)
+    else:
+        FSDP2Checkpointer.load(args.path, {"model": model})
+    assert model.get_buffer("local_only").tolist() == [23, 23]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -564,9 +682,12 @@ def main():
             "cross_exchange",
             "gpu_save",
             "gpu_load",
+            "model_replica_save",
+            "model_replica_load",
         ),
     )
     parser.add_argument("path")
+    parser.add_argument("--format", default="safetensors")
     parser.add_argument("--output")
     parser.add_argument("--oracle")
     parser.add_argument("--source-world", type=int, default=2)

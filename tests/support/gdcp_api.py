@@ -21,6 +21,7 @@ SAVE_PARAMETERS = [
     ("ignore_append_global_steps_to_folder", False),
     ("process_group", None),
     ("data_accessor", None),
+    ("allow_divergent_model_replicas", False),
     ("kwargs", REQUIRED),
 ]
 LOAD_PARAMETERS = [

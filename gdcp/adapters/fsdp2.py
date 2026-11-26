@@ -1074,6 +1074,7 @@ def save_checkpoint(
     max_shard_size=None,
     process_group=None,
     data_accessor=None,
+    allow_divergent_model_replicas=False,
     _preflight=None,
 ):
     ctx = _context(process_group)
@@ -1095,6 +1096,7 @@ def save_checkpoint(
         return {
             **_save_agreement_options(route, max_shard_size, hf_dtype),
             "custom data accessor": data_accessor is not None,
+            "allow_divergent_model_replicas": allow_divergent_model_replicas,
         }
 
     def describe():
@@ -1113,8 +1115,13 @@ def save_checkpoint(
     def materialize():
         if isinstance(root, _hdfs.HdfsPath):
             _hdfs.require_client()
-        state, metadata = _prepare_save_state(
-            checkpoint_state, snapshot, route, hf_dtype, data_accessor
+        state, metadata, replaced_model = _prepare_save_state(
+            checkpoint_state,
+            snapshot,
+            route,
+            hf_dtype,
+            data_accessor,
+            not allow_divergent_model_replicas and snapshot.world_size > 1,
         )
         state.global_steps = global_steps
         rank_state = dict(state.rank_state)
@@ -1126,12 +1133,22 @@ def save_checkpoint(
             raise ValueError(
                 "checkpoint components or rank_state keys changed during state preparation"
             )
-        return core._SaveAgreement(
-            root, state, ctx, snapshot, rank_state, components
-        ), metadata
+        return (
+            core._SaveAgreement(root, state, ctx, snapshot, rank_state, components),
+            metadata,
+            replaced_model,
+        )
 
-    agreement, write_metadata = _collective(ctx, materialize)
+    agreement, write_metadata, replaced_model = _collective(ctx, materialize)
     _verify_optimizer_replicas(agreement.state, snapshot)
+    if (
+        not allow_divergent_model_replicas
+        and snapshot.coordinator is not None
+        and snapshot.world_size > 1
+    ):
+        _verify_model_replicas(agreement.state.components, snapshot)
+        if replaced_model is not None:
+            _verify_model_replicas((replaced_model,), snapshot)
     if components and snapshot.coordinator is not None:
         _select_submesh_writers(agreement.state, snapshot)
         _unwrap(
@@ -1156,6 +1173,30 @@ def save_checkpoint(
         _collective(ctx, lambda: _finish(agreement.state))
 
 
+def _verify_model_replicas(components, ctx):
+    for component in components:
+        if component.name != "model":
+            continue
+        assert component.data_request is not None
+        pending = {
+            key: value
+            for key, value in component.data_request.tensors.items()
+            if not isinstance(value, DTensor)
+        }
+        if ctx.coordinator.vote(not pending):
+            continue
+        reports = _collective(
+            ctx, lambda: _optim.plain_replica_report(pending, component)
+        )
+        _optim.compare_plain_replicas(
+            reports,
+            ctx,
+            "plain model tensor differs across ranks; use a DTensor with a real "
+            "placement, store per-rank values in extra_state, or save with "
+            "allow_divergent_model_replicas=True",
+        )
+
+
 def _verify_optimizer_replicas(state, ctx):
     for component in state.components:
         if component.name != "optimizer":
@@ -1175,14 +1216,18 @@ def _verify_optimizer_replicas(state, ctx):
             )
 
 
-def _prepare_save_state(checkpoint_state, ctx, route, dtype, data_accessor=None):
+def _prepare_save_state(
+    checkpoint_state, ctx, route, dtype, data_accessor, check_model
+):
     if route == "HF weights":
         from .hf import _prepare_save
 
-        return _prepare_save(checkpoint_state, dtype, ctx)
-    return FSDP2Adapter(data_accessor=data_accessor).describe(
-        checkpoint_state, ctx
-    ), None
+        return _prepare_save(checkpoint_state, dtype, ctx, check_model=check_model)
+    return (
+        FSDP2Adapter(data_accessor=data_accessor).describe(checkpoint_state, ctx),
+        None,
+        None,
+    )
 
 
 def _save_agreement_options(route, max_shard_size, dtype):

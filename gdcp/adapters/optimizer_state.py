@@ -419,9 +419,8 @@ def _load_field(name, field, record, parameter, current, objects, ctx, mesh_cach
     raise ValueError(f"state.{name}.{field}: invalid optimizer field schema")
 
 
-def verify_plain_replicas(tensors, ctx, component):
-    """Compare ambiguous plain state collectively before a checkpoint can write."""
-    reports = {
+def plain_replica_report(tensors, component):
+    return {
         key: (
             list(value.shape),
             str(value.dtype),
@@ -429,6 +428,18 @@ def verify_plain_replicas(tensors, ctx, component):
         )
         for key, value in tensors.items()
     }
+
+
+def verify_plain_replicas(tensors, ctx, component):
+    """Compare ambiguous plain state collectively before a checkpoint can write."""
+    compare_plain_replicas(
+        plain_replica_report(tensors, component),
+        ctx,
+        "plain optimizer state differs across ranks; state needs to be a DTensor",
+    )
+
+
+def compare_plain_replicas(reports, ctx, mismatch):
     gathered = [reports]
     if ctx.coordinator is not None:
         gathered = [None] * ctx.world_size
@@ -446,6 +457,4 @@ def verify_plain_replicas(tensors, ctx, component):
         if reference is None or any(
             report.get(key) != reference for report in gathered
         ):
-            raise ValueError(
-                f"{key}: plain optimizer state differs across ranks; state needs to be a DTensor"
-            )
+            raise ValueError(f"{key}: {mismatch}")

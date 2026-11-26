@@ -72,11 +72,32 @@ different tensor dimensions on DP and TP also works. The storage layout keeps
 one logical copy, and checkpoints can move between 3D HSDP + TP, 2D DP + TP
 and 1D FSDP.
 
+A DTensor's placements must describe where each local row belongs in the
+logical tensor. A rank-local stack of its Q, K and V shards does not form a
+contiguous row range in a globally fused Q/K/V tensor. Declaring that stack as
+a plain `Shard` gives GDCP the wrong row mapping, and GDCP cannot detect the
+violation. Fuse Q, K and V globally before sharding, or keep Q, K and V as
+separate DTensors. For equal-size segments, PyTorch's
+`_StridedShard(dim, split_factor=n)` describes a rank-local stack of slices
+from `n` equal segments along `dim`. For example, with three eight-row
+segments, each rank holds four rows per segment at TP=2 and two rows per
+segment after restoring at TP=4. This placement requires equal-size segments.
+
 Configure per-parameter placement in PyTorch's `fully_shard(..., shard_placement_fn=...)`.
 Return `Shard(dim)` to change the tensor dimension or `ShardPlacementResult` to
 choose a parameter-specific mesh. PyTorch requires a nonzero sharding dimension
 to divide evenly by the shard group size. GDCP maps each global byte range into
 the packed local shard, including column slices and slices on higher axes.
+With multiple save ranks, every plain model tensor, including a scalar buffer,
+must have identical bytes, shape and dtype on all ranks. GDCP checks this before
+writing safetensors, DCP, HF training checkpoints, or HF weights. Use a DTensor
+with placements that express its layout, or store rank-specific values in
+`extra_state` for a training checkpoint. Set `allow_divergent_model_replicas=True` on
+`FSDP2Checkpointer.save` or `gdcp.save_hf` to skip this check and store one
+rank's copy. Optimizer replica validation still runs for training checkpoints.
+Archives saved before this check may contain only one rank's copy of a
+rank-specific plain buffer.
+
 Each optimizer DTensor follows its own global shape, mesh and placements.
 Flattened parameter views, per-row or per-column statistics, and unrelated
 replicated tensors therefore retain their own geometry. Plain scalar tensors
@@ -130,9 +151,9 @@ The returned object implements GDTensor's public `DTensorDataAccessor` interface
 Its `read_to_buffer` and `write_from_buffer` methods receive a global range and a
 callback taking a buffer address and byte length, and return GDTensor `Result`
 values. Supply the requested bytes on save and receive them on load. GDCP also
-uses `read_to_buffer` for the plain optimizer-state replica comparison and the
-parameter submesh SHA-256 comparison. The accessor therefore supplies the
-bytes used by both validation and checkpoint I/O.
+uses `read_to_buffer` to compare the SHA-256 digests of plain model replicas,
+plain optimizer-state replicas and corresponding shards on parameter submeshes.
+The accessor supplies the bytes used by both validation and checkpoint I/O.
 
 All participating ranks must agree on whether they supply a custom factory.
 HF full-state saves work with custom accessors. Combining a custom factory with
