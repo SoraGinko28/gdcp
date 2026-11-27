@@ -24,7 +24,7 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
 from gdcp import FSDP2Checkpointer, core, desc, hf, load_hf, save_hf
-from gdcp.adapters import dcp, fsdp2, torch_access
+from gdcp.adapters import _torch_runtime, dcp, fsdp2, torch_access
 from gdcp.adapters import hf as hf_adapter
 from gdcp.adapters.torch_access import TorchAccessor
 from gdcp.hf import read_headers
@@ -949,11 +949,11 @@ def test_incomplete_load_rejected_before_staging_writeback():
     "backend", ["gloo", "cuda:nccl,cpu:gloo", "cpu:gloo,cuda:nccl"]
 )
 def test_context_accepts_cpu_gloo_in_composite_group(monkeypatch, backend):
-    monkeypatch.setattr(fsdp2, "is_initialized", lambda: True)
-    monkeypatch.setattr(fsdp2, "get_backend", lambda group=None: backend)
-    monkeypatch.setattr(fsdp2, "get_rank", lambda group=None: 1)
-    monkeypatch.setattr(fsdp2, "get_world_size", lambda group=None: 4)
-    ctx = fsdp2._context()
+    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(_torch_runtime, "get_rank", lambda group=None: 1)
+    monkeypatch.setattr(_torch_runtime, "get_world_size", lambda group=None: 4)
+    ctx = _torch_runtime._context()
     assert (ctx.rank, ctx.world_size) == (1, 4)
     assert isinstance(ctx.coordinator, GlooCoordinator)
 
@@ -961,26 +961,26 @@ def test_context_accepts_cpu_gloo_in_composite_group(monkeypatch, backend):
 @pytest.mark.parametrize("backend", ["nccl", "cuda:nccl"])
 @pytest.mark.parametrize("bound_device", [None, torch.device("cuda:2")])
 def test_context_accepts_cuda_nccl(monkeypatch, backend, bound_device):
-    monkeypatch.setattr(fsdp2, "is_initialized", lambda: True)
-    monkeypatch.setattr(fsdp2, "get_backend", lambda group=None: backend)
-    monkeypatch.setattr(fsdp2, "get_rank", lambda group=None: 5)
-    monkeypatch.setattr(fsdp2, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(_torch_runtime, "get_rank", lambda group=None: 5)
+    monkeypatch.setattr(_torch_runtime, "get_world_size", lambda group=None: 8)
     monkeypatch.setattr(
-        fsdp2,
+        _torch_runtime,
         "group",
         SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=bound_device)),
     )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    ctx = fsdp2._context()
+    ctx = _torch_runtime._context()
     assert isinstance(ctx.coordinator, NcclCoordinator)
     assert ctx.coordinator.device_index == (2 if bound_device is not None else 1)
 
 
 def test_context_rejects_unsupported_backend(monkeypatch):
-    monkeypatch.setattr(fsdp2, "is_initialized", lambda: True)
-    monkeypatch.setattr(fsdp2, "get_backend", lambda group=None: "mpi")
+    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: "mpi")
     with pytest.raises(NotImplementedError, match="CPU Gloo or CUDA NCCL"):
-        fsdp2._context()
+        _torch_runtime._context()
 
 
 def test_strided_hsdp_keeps_original_mesh_and_placements():
