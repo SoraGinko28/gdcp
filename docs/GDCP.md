@@ -116,7 +116,8 @@ isolated in `gdcp/adapters/torch_placements.py`.
 ## Megatron-Core checkpoints
 
 `gdcp.MegatronCheckpointer.save(path, state)` and `.load(path, state)` support
-tensor (TP), pipeline (PP), data (DP), and context parallelism (CP) on
+tensor (TP), pipeline (PP), data (DP), context (CP), and expert parallelism
+(EP, expert tensor parallelism or ETP, and expert data parallelism or EDP) on
 `megatron-core==0.20.1`. Pass one model or a list or tuple of local model
 chunks for virtual pipeline parallelism (VPP). For training-state
 checkpoints, every PP stage must supply a `DistributedOptimizer` or a
@@ -128,16 +129,34 @@ The adapter unwraps each `DDP(Float16Module(GPTModel))` chunk and synchronizes
 pending parameter gathers on its outer DDP wrapper. It uses each transformer
 layer's global number for parameters and buffers, so the same model can be
 restored in place across different PP and VPP layouts, including uneven
-stages. Model parameters are replicated across the combined DP × CP group,
-which also determines the optimizer's canonical shard ownership.
+stages. Dense parameters use the PP × TP × (DP × CP) grid. Routed experts use
+a separate PP × EP × ETP × EDP grid. EDP includes the replicas that dense TP
+and CP contribute to the expert grid.
 
 GQA and MQA support query-group counts below the TP size. The attention
 head count must be divisible by both TP and the query-group count, and either
-the query-group count or TP must divide the other. Dense models must set
-`expert_tensor_parallel_size=1`; Megatron defaults it to the TP size. Fused QKV
-uses contiguous TP shards, including when attention output gating is enabled.
+the query-group count or TP must divide the other. Fused QKV uses contiguous
+TP shards, including when attention output gating is enabled.
 SwiGLU checkpoint tensors preserve the separate gate and value slices of the
 first MLP projection across TP sizes.
+
+The adapter supports `SequentialMLP` routed experts, `SharedExpertMLP` including its
+optional gate, and `TopKRouter` parameters and persistent buffers. Routed
+experts are checkpointed by global expert index, using ETP for their weight
+and bias layouts and EDP for replicas. Shared experts and routers retain
+dense TP and DP × CP ownership. Keep the global expert count and model
+configuration compatible when changing EP or ETP. Megatron-Core 0.20.1
+permits MoE linear bias at ETP=1 and requires `add_bias_linear=False`
+when using shared experts.
+
+The same checkpoint can restore model and Adam state across EP=1, EP=2, and
+EP=4. Mixed PP stages can have an empty local expert optimizer child. At EP=1
+with ETP=TP, Megatron can put routed experts in the dense optimizer child.
+GDCP uses canonical parameter names to split or merge children on restore
+and keeps the target's expert routing flags. Saved groups that feed the
+same target group must agree on training options. Saved children that feed
+the same target child must agree on optimizer class, grad scaler state, and
+Adam step.
 
 Keep the padded vocabulary size and parameter aliases the same on save and
 load. A GPT tied embedding uses the same checkpoint key on PP=1 and on the
@@ -164,17 +183,19 @@ For training-state saves and loads with a `data_accessor` factory, every
 optimizer master and moment tensor must be on the meta device. The factory
 receives model and optimizer requests and supplies the payload bytes in
 the requests' packed local order. Every rank sees the global tensor
-inventory. Keys owned by other PP stages have zero-element meta placeholders
-and empty ownership. Optimizer requests use canonical DP × CP shards, which
-can differ from the live Megatron shards. GDCP rejects CPU and CUDA
-optimizer tensors before invoking the factory. Save requires
+inventory. Keys owned by other PP stages or EP coordinates have zero-element
+meta placeholders and empty ownership. Optimizer requests use canonical
+DP × CP or EDP shards, which can differ from the live Megatron shards. GDCP
+rejects CPU and CUDA optimizer tensors before invoking the factory. Save requires
 concrete step and grad scaler values. Loading into a meta optimizer restores
 its metadata and CPU step scalars, while the factory receives the tensor bytes.
 
-Native optimizer I/O exchanges bounded windows of canonical DP × CP shards
-within each stage and TP coordinate. Its temporary host payload memory is `O(W + largest_single_shard)`, with a
+Optimizer I/O exchanges bounded windows of canonical shards on the dense
+or expert data-parallel communicator for each owner. Its temporary host
+payload memory is `O(W + largest_single_shard)`, with a
 256 MiB window budget `W`, plus up to `2 * W` of transport send/receive scratch
-on the exchange device (GPU for NCCL, host for Gloo). GDTensor also copies one
+on the exchange device (GPU for NCCL, host for Gloo; CUDA's caching allocator
+may retain previously reserved blocks across domain switches). GDTensor also copies one
 plan range at a time into Python bytes.
 Including that copy, the host bound is `O(W + largest_piece)` (plus `2 * W`
 under Gloo), where `largest_piece` is the larger of the largest local canonical
@@ -194,8 +215,10 @@ validation passes. A crash or interrupt inside an in-flight collective relies
 on process-group timeouts to release peer ranks.
 
 Unsupported features include VPP with PP=1, Multi-Token Prediction (MTP),
-position embedding groups larger than one rank, MoE, EP or expert TP larger
-than one, and GTP rematerialization. The adapter also rejects Megatron FSDP,
+position embedding groups larger than one rank, hierarchical CP, and dense
+and expert GTP rematerialization. Grouped expert implementations
+(`TEGroupedMLP`, `GroupedMLP`, and `InferenceGroupedMLP`) and MoE latent
+projections are not yet supported. The adapter also rejects Megatron FSDP,
 missing or non-distributed optimizers on training-state saves and loads,
 multiple distributed optimizer instances, precision-aware optimizers,
 non-`None` TransformerEngine `_extra_state`, TE/Apex FusedAdam, `hf_dtype`,

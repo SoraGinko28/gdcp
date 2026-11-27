@@ -113,9 +113,11 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
     monkeypatch.setattr(adapter, "all_to_all_single", unexpected)
     tensors = {key: torch.zeros(2) for key in ("first", "last")}
     optimizer = SimpleNamespace(
-        topology=SimpleNamespace(dp_cp_rank=0, dp_cp_size=1),
+        topology=SimpleNamespace(tp_rank=0, dp_cp_rank=0, dp_cp_size=1),
         ctx=RankContext(0, 2, NoCollectives()),
-        transport=(None, torch.device("cpu")),
+        transports={"dense": (None, torch.device("cpu"))},
+        _coordinates=lambda _: (0, 0, 1),
+        verify_key=lambda _: (),
         local={
             key: SimpleNamespace(fields={"main_param": tensor})
             for key, tensor in tensors.items()
@@ -175,7 +177,7 @@ def test_megatron_single_rank_rejections(tmp_path):
         MegatronCheckpointer.save(
             path, {"model": model, "optimizer": torch.optim.AdamW(model.parameters())}
         )
-    for axis in ("pp", "ep", "cp", "gtp_remat", "expt_gtp_remat"):
+    for axis in ("pp", "cp", "gtp_remat", "expt_gtp_remat", "pos_embd"):
         setattr(model, f"{axis}_size", 2)
         with pytest.raises(NotImplementedError, match=axis.upper()):
             MegatronCheckpointer.save(path, {"model": model})
@@ -283,12 +285,13 @@ def test_megatron_rejects_transformer_engine_extra_state(tmp_path):
 @pytest.mark.parametrize(
     "options", [{"num_moe_experts": 2}, {"expert_tensor_parallel_size": 2}]
 )
-def test_megatron_rejects_moe(tmp_path, options):
+def test_megatron_accepts_moe_configuration(tmp_path, options):
     torch = pytest.importorskip("torch")
     layer = torch.nn.Linear(2, 2)
     setattr(layer, "config", SimpleNamespace(**options))
-    with pytest.raises(NotImplementedError, match="MoE / expert parallelism"):
-        MegatronCheckpointer.save(tmp_path, {"model": torch.nn.Sequential(layer)})
+    MegatronCheckpointer.save(
+        tmp_path / "moe-config", {"model": torch.nn.Sequential(layer)}
+    )
 
 
 @pytest.mark.parametrize("allow_native_formats", [False, True])
@@ -361,9 +364,9 @@ def test_megatron_custom_model_accessor_and_common_state(tmp_path):
     assert common == {"extra_state": {"iteration": 3}}
 
 
-def _run_worker(tmp_path, mode="gloo", *, world_size=4):
+def _run_worker(tmp_path, mode="gloo", *, world_size=4, timeout=240):
     processes = []
-    deadline = monotonic() + 240
+    deadline = monotonic() + timeout
     try:
         for rank in range(world_size):
             processes.append(
@@ -426,6 +429,80 @@ def test_megatron_phase4a_gloo(tmp_path):
     _run_worker(tmp_path, "phase4")
 
 
+@pytest.mark.parametrize(
+    ("mode", "world_size"), [("roundtrip", 4), ("replicas", 8), ("faults", 4)]
+)
+def test_megatron_phase5_gloo(tmp_path, mode, world_size):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("PyTorch requires Gloo for MoE checkpointing")
+    from tests.gdcp.megatron_worker import phase5_gloo_worker
+
+    context = torch.multiprocessing.spawn(
+        phase5_gloo_worker,
+        (str(tmp_path), world_size, mode),
+        nprocs=world_size,
+        join=False,
+    )
+    try:
+        deadline = monotonic() + 240
+        while not context.join(timeout=1):
+            if monotonic() > deadline:
+                pytest.fail(f"Megatron MoE {mode} workers timed out")
+    finally:
+        for worker in context.processes:
+            if worker.is_alive():
+                worker.terminate()
+        for worker in context.processes:
+            worker.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    "expert_type", ["TEGroupedMLP", "GroupedMLP", "InferenceGroupedMLP", "UnknownMLP"]
+)
+def test_megatron_rejects_nonsequential_experts(tmp_path, expert_type):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Module()
+    model.moe = torch.nn.Module()
+    model.moe.local_expert_indices = [0]
+    model.moe.experts = type(expert_type, (torch.nn.Module,), {})()
+    with pytest.raises(NotImplementedError, match=f"SequentialMLP, got {expert_type}"):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"moe_latent_size": 16}, "latent projections"),
+        ({"hierarchical_context_parallel_sizes": [2, 2]}, "hierarchical context"),
+        ({"gtp_weight_remat_size": 2}, "GTP_REMAT"),
+        ({"expert_gtp_weight_remat_size": 2}, "EXPT_GTP_REMAT"),
+        ({"expert_gtp_remat_size": 2}, "EXPT_GTP_REMAT"),
+    ],
+)
+def test_megatron_rejects_unsupported_moe_configuration(tmp_path, options, message):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+    model.config = SimpleNamespace(**options)
+    with pytest.raises(NotImplementedError, match=message):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+
+    # Verify nested submodule configs without top-level config are also rejected.
+    wrapper = torch.nn.Sequential(model)
+    with pytest.raises(NotImplementedError, match="GTP|latent|hierarchical"):
+        MegatronCheckpointer.save(tmp_path, {"model": wrapper})
+
+
+def test_megatron_rejects_unrecognized_expert_parameter(tmp_path):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+    model.weight.allreduce = False
+    with pytest.raises(
+        NotImplementedError, match="allreduce=False requires a SequentialMLP expert"
+    ):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+
+
 def test_megatron_phase4a_rejections(tmp_path):
     torch = pytest.importorskip("torch")
     model = torch.nn.Linear(2, 2)
@@ -458,6 +535,17 @@ def test_real_megatron_gpt_2gpu(tmp_path):
             "Megatron-Core 0.20.1 DistributedOptimizer requires two CUDA devices with NCCL"
         )
     _run_worker(tmp_path, "real", world_size=2)
+
+
+@pytest.mark.parametrize("case", ["split", "merge", "bias"])
+def test_real_megatron_moe_4gpu(tmp_path, case):
+    torch = pytest.importorskip("torch")
+    if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
+        pytest.skip("set GDCP_RUN_MEGATRON_TESTS=1 to run the Megatron MoE GPU matrix")
+    if torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available():
+        pytest.skip("Megatron MoE checkpointing requires four CUDA devices with NCCL")
+    pytest.importorskip("megatron.core")
+    _run_worker(tmp_path, f"real-moe:{case}", timeout=240)
 
 
 @pytest.mark.parametrize("loading", [False, True])
@@ -591,15 +679,30 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
                 [[{"lr": 1e-3}]],
                 [None],
                 ["AdamW"],
-                {"norm"},
-                (None, "cpu"),
+                {"norm": "dense"},
+                {"dense": (None, "cpu")},
+                ["dense"],
             )
         )
-    topology = SimpleNamespace(pp_rank=0, pp_size=1, tp_rank=0, tp_size=2, dp_cp_size=2)
+    topology = SimpleNamespace(
+        pp_rank=0,
+        pp_size=1,
+        tp_rank=0,
+        tp_size=2,
+        dp_cp_size=2,
+        ep_rank=0,
+        ep_size=1,
+        etp_rank=0,
+        etp_size=2,
+        edp_size=2,
+    )
+    expert_cells = {(p, 0, t, d): rank for (p, t, d), rank in cells.items()}
     with pytest.raises(ValueError, match="different DP shard intervals"):
-        adapter._agree_reports(reports, cells, False, specs, owners, topology, False)
+        adapter._agree_reports(
+            reports, cells, expert_cells, False, specs, owners, topology, False
+        )
     records, *_ = adapter._agree_reports(
-        reports, cells, True, specs, owners, topology, False
+        reports, cells, expert_cells, True, specs, owners, topology, False
     )
     assert [(r["norm"].start, r["norm"].end) for r in records] == [(0, 3), (3, 8)]
 
@@ -651,7 +754,9 @@ def test_fields_orders_aliased_fp32_masters_first():
         for name, param in opt.parameters.items()
     }
     opt.aliased_names = {"z_aliased"}
-    opt.topology = SimpleNamespace(dp_cp_size=1, dp_cp_rank=0)
+    opt.topology = SimpleNamespace(pp_rank=0, tp_rank=0, dp_cp_size=1, dp_cp_rank=0)
+    opt.owners = dict.fromkeys(opt.parameters, (0,))
+    opt.domains = dict.fromkeys(opt.parameters, "dense")
     schema = {
         "parameters": {
             name: {"fields": {"exp_avg": "F32", "main_param": "F32"}, "step": 1}
@@ -763,3 +868,50 @@ def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
     digest_b = access_checks.owned_digest(comp_b, "k")
     assert seen_a == [(0, 4), (4, 4), (8, 4)]
     assert digest_a != digest_b
+
+
+def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdtensor.builder import Replicate
+
+    name = "decoder.layers.0.mlp.experts.local_experts.0.linear_fc2.bias"
+    specs = {name: SimpleNamespace(local_shape=(4,), tp=Replicate())}
+    owners = {name: ((0, 0),)}
+    cells = {(0, 0, 0): 0, (0, 0, 1): 1, (0, 1, 0): 2, (0, 1, 1): 3}
+    expert_cells = {(0, 0, 0, 0): 0, (0, 0, 0, 1): 1, (0, 0, 1, 0): 2, (0, 0, 1, 1): 3}
+    splits = {0: (0, 2), 1: (2, 4), 2: (0, 3), 3: (3, 4)}
+    reports = []
+    for rank in range(4):
+        start, end = splits[rank]
+        shard = adapter.ShardRecord(
+            0, 0, start, end, {"main_param": torch.float32}, None, False
+        )
+        reports.append(
+            (
+                {name: shard},
+                [[{"lr": 1e-3, "is_expert_parallel": False}]],
+                [None],
+                ["AdamW"],
+                {name: "dense"},
+                {"dense": (None, "cpu")},
+                ["dense"],
+            )
+        )
+    topology = SimpleNamespace(
+        pp_rank=0,
+        pp_size=1,
+        tp_rank=0,
+        tp_size=2,
+        dp_cp_size=2,
+        ep_rank=0,
+        ep_size=1,
+        etp_rank=0,
+        etp_size=2,
+        edp_rank=0,
+        edp_size=2,
+    )
+    _, _, _, _, canonical_check, *_ = adapter._agree_reports(
+        reports, cells, expert_cells, False, specs, owners, topology, False
+    )
+    assert canonical_check == {name}

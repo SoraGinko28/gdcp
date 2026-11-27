@@ -1,5 +1,6 @@
 """Megatron model tensors and ZeRO-1 optimizer checkpoints."""
 
+from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -47,6 +48,9 @@ class Topology:
     dp_cp_members: tuple[int, ...]
     embd_members: tuple[int, ...] | None
     global_rank: int
+    ep_members: tuple[int, ...]
+    etp_members: tuple[int, ...]
+    edp_members: tuple[int, ...]
 
     @property
     def tp_size(self):
@@ -72,6 +76,30 @@ class Topology:
     def dp_cp_rank(self):
         return self.dp_cp_members.index(self.global_rank)
 
+    @property
+    def ep_size(self):
+        return len(self.ep_members)
+
+    @property
+    def ep_rank(self):
+        return self.ep_members.index(self.global_rank)
+
+    @property
+    def etp_size(self):
+        return len(self.etp_members)
+
+    @property
+    def etp_rank(self):
+        return self.etp_members.index(self.global_rank)
+
+    @property
+    def edp_size(self):
+        return len(self.edp_members)
+
+    @property
+    def edp_rank(self):
+        return self.edp_members.index(self.global_rank)
+
 
 @dataclass(frozen=True)
 class TensorSpec:
@@ -80,6 +108,7 @@ class TensorSpec:
     shape: list[int]
     tp: Replicate | Shard | StridedShard
     vocab: bool
+    domain: str = "dense"
 
     def layout(self, owners, mesh, *, optimizer=False):
         placement = Shard(0) if optimizer and self.local_shape else Replicate()
@@ -146,14 +175,16 @@ def _parallel_state():
 
 
 def _iter_groups(axis, sources, collections):
-    for collection in collections:
-        group = getattr(collection, axis, None)
-        if group is not None:
-            yield group
-    for source in sources:
-        group = getattr(source, f"{axis}_group", None)
-        if group is not None:
-            yield group
+    names = ("expt_tp", "etp") if axis == "etp" else (axis,)
+    for name in names:
+        for collection in collections:
+            group = getattr(collection, name, None)
+            if group is not None:
+                yield group
+        for source in sources:
+            group = getattr(source, f"{name}_group", None)
+            if group is not None:
+                yield group
 
 
 def _find_group(axis, sources, collections, mpu):
@@ -167,6 +198,7 @@ def _find_group(axis, sources, collections, mpu):
         "pp": "get_pipeline_model_parallel_group",
         "ep": "get_expert_model_parallel_group",
         "etp": "get_expert_tensor_parallel_group",
+        "expt_dp": "get_expert_data_parallel_group",
         "cp": "get_context_parallel_group",
         "embd": "get_embedding_group",
         "pos_embd": "get_position_embedding_group",
@@ -176,7 +208,19 @@ def _find_group(axis, sources, collections, mpu):
     getter = getattr(mpu, getters[axis], None)
     if getter is None:
         return None
-    if axis in ("embd", "pos_embd", "ep", "etp", "gtp_remat", "expt_gtp_remat"):
+    if axis == "expt_dp":
+        try:
+            return getter(with_gtp_remat=False, check_initialized=False)
+        except TypeError:
+            return getter(check_initialized=False)
+    if axis in (
+        "embd",
+        "pos_embd",
+        "ep",
+        "etp",
+        "gtp_remat",
+        "expt_gtp_remat",
+    ):
         return getter(check_initialized=False)
     return getter()
 
@@ -189,11 +233,15 @@ def _group_members(group, global_rank):
 
 
 def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
-    sources = (*chain.from_iterable(chunks), optimizer)
+    sources = (
+        *chain.from_iterable(chunks),
+        optimizer,
+        *getattr(optimizer, "chained_optimizers", ()),
+    )
     collections = [getattr(source, "pg_collection", None) for source in sources]
     mpu = _parallel_state()
 
-    for axis in ("ep", "etp", "gtp_remat", "expt_gtp_remat", "pos_embd"):
+    for axis in ("gtp_remat", "expt_gtp_remat", "pos_embd"):
         advertised = list(_iter_groups(axis, sources, collections))
         group = (
             advertised[0]
@@ -201,8 +249,21 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
             else _find_group(axis, sources, collections, mpu)
         )
         all_groups = advertised or ([group] if group is not None else [])
+        size_attrs = {
+            "gtp_remat": ("gtp_weight_remat_size", "gtp_remat_size"),
+            "expt_gtp_remat": (
+                "expert_gtp_weight_remat_size",
+                "expert_gtp_remat_size",
+                "expt_gtp_remat_size",
+            ),
+            "pos_embd": ("pos_embd_size",),
+        }[axis]
         if any(get_world_size(g) > 1 for g in all_groups) or any(
-            getattr(source, f"{axis}_size", 1) > 1 for source in sources
+            (getattr(obj, attr, None) or 1) > 1
+            for source in sources
+            for obj in (source, getattr(source, "config", None))
+            if obj is not None
+            for attr in size_attrs
         ):
             raise NotImplementedError(f"Megatron {axis.upper()} > 1 is not supported")
     if any(
@@ -220,7 +281,7 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
 
     groups = {
         axis: _find_group(axis, sources, collections, mpu)
-        for axis in ("tp", "pp", "cp", "dp", "embd")
+        for axis in ("tp", "pp", "cp", "dp", "embd", "ep", "etp", "expt_dp")
     }
     for axis in ("pp", "cp"):
         if groups[axis] is None and any(
@@ -238,18 +299,22 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
         ),
         None,
     )
-    if dp_cp is None:
-        dp_cp = getattr(optimizer, "data_parallel_group", None)
     if dp_cp is None and mpu is not None:
         dp_cp = mpu.get_data_parallel_group(with_context_parallel=True)
     if dp_cp is None and (groups["cp"] is None or get_world_size(groups["cp"]) == 1):
         dp_cp = groups["dp"]
+    if dp_cp is None:
+        dp_cp = getattr(optimizer, "data_parallel_group", None)
+
+    # Older dense wrappers may expose no expert process groups.
+    if all(groups[axis] is None for axis in ("ep", "etp", "expt_dp")):
+        groups["etp"], groups["expt_dp"] = groups["tp"], dp_cp
 
     members = {
         axis: _group_members(group, ctx.global_rank) for axis, group in groups.items()
     }
     dp_cp_members = _group_members(dp_cp, ctx.global_rank)
-    for axis in ("tp", "pp", "cp", "dp", "embd"):
+    for axis in ("tp", "pp", "cp", "dp", "embd", "ep", "etp", "expt_dp"):
         for group in _iter_groups(axis, sources, collections):
             if _group_members(group, ctx.global_rank) != members[axis]:
                 raise ValueError(
@@ -270,6 +335,9 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
         dp_cp_members,
         members["embd"] if groups["embd"] is not None else None,
         ctx.global_rank,
+        members["ep"],
+        members["etp"],
+        members["expt_dp"],
     )
     if len(chunks) > 1 and topology.pp_size == 1:
         raise NotImplementedError(
@@ -281,6 +349,13 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
         raise ValueError(
             "Megatron PP size times TP size times DP_CP size must match process_group"
         )
+    if (
+        topology.ep_size * topology.etp_size * topology.edp_size
+        != topology.dp_cp_size * topology.tp_size
+        or topology.pp_size * topology.ep_size * topology.etp_size * topology.edp_size
+        != ctx.world_size
+    ):
+        raise ValueError("Megatron PP/EP/ETP/EDP grid must match the dense grid size")
     return topology
 
 
@@ -339,7 +414,45 @@ def _stage_meshes(ctx: RankContext, topology: Topology):
             )
         if d == 0:
             _validate_dp_cp([reports[cells[p, t, i]] for i in range(axes[2])])
-    return cells, reports
+    expert_axes = (
+        topology.pp_size,
+        topology.ep_size,
+        topology.etp_size,
+        topology.edp_size,
+    )
+    expert_cells = {}
+    for rank, record in enumerate(reports):
+        coord = (record.pp_rank, record.ep_rank, record.etp_rank, record.edp_rank)
+        if (
+            record.pp_size,
+            record.ep_size,
+            record.etp_size,
+            record.edp_size,
+        ) != expert_axes or coord in expert_cells:
+            raise ValueError("inconsistent Megatron PP/EP/ETP/EDP grid")
+        expert_cells[coord] = rank
+    for (p, e, t, d), rank in expert_cells.items():
+        record = reports[rank]
+        if (
+            record.pp_members
+            != tuple(members[expert_cells[i, e, t, d]] for i in range(expert_axes[0]))
+            or record.ep_members
+            != tuple(members[expert_cells[p, i, t, d]] for i in range(expert_axes[1]))
+            or record.etp_members
+            != tuple(members[expert_cells[p, e, i, d]] for i in range(expert_axes[2]))
+            or record.edp_members
+            != tuple(members[expert_cells[p, e, t, i]] for i in range(expert_axes[3]))
+        ):
+            raise ValueError(
+                "Megatron process groups disagree on PP/EP/ETP/EDP grid ordering"
+            )
+    if (
+        topology.ep_size == 1
+        and topology.etp_size == topology.tp_size
+        and any(rank != expert_cells[p, 0, t, d] for (p, t, d), rank in cells.items())
+    ):
+        raise ValueError("Megatron dense and expert grids disagree for EP=1 and ETP=TP")
+    return cells, expert_cells, reports
 
 
 def _tensor_mesh(owners, cells, shape, world_size) -> ComputeMesh:
@@ -408,16 +521,63 @@ def _attention_layout(module, config, tp_size):
 
 def _chunk_layout(model, tp_size):
     gated, vocab = set(), set()
-    layers = {}
+    layers, experts = {}, {}
     for path, module in model.named_modules():
         config = getattr(module, "config", None)
-        if (
-            getattr(config, "num_moe_experts", None)
-            or (getattr(config, "expert_tensor_parallel_size", None) or 1) > 1
-        ):
+        if getattr(config, "hierarchical_context_parallel_sizes", None):
             raise NotImplementedError(
-                "Megatron MoE / expert parallelism is not supported"
+                "Megatron hierarchical context parallelism is not supported"
             )
+        if (
+            getattr(config, "gtp_weight_remat_size", None)
+            or getattr(config, "gtp_remat_size", None)
+            or 1
+        ) > 1:
+            raise NotImplementedError(
+                "Megatron GTP rematerialization is not supported"
+            )
+        if (
+            getattr(config, "expert_gtp_weight_remat_size", None)
+            or getattr(config, "expert_gtp_remat_size", None)
+            or 1
+        ) > 1:
+            raise NotImplementedError(
+                "Megatron expert GTP rematerialization is not supported"
+            )
+        if getattr(config, "moe_latent_size", None):
+            raise NotImplementedError(
+                "Megatron MoE latent projections are not supported"
+            )
+        if type(module).__name__ == "MoELayer" or (
+            hasattr(module, "local_expert_indices") and hasattr(module, "experts")
+        ):
+            expert_module = getattr(module, "experts", None)
+            if type(expert_module).__name__ != "SequentialMLP":
+                raise NotImplementedError(
+                    f"{path}: Megatron MoE experts must use SequentialMLP, got "
+                    f"{type(expert_module).__name__}"
+                )
+            local_experts = getattr(expert_module, "local_experts", None)
+            indices = tuple(module.local_expert_indices)
+            if (
+                not isinstance(local_experts, nn.ModuleList)
+                or len(indices) != len(local_experts)
+                or len(set(indices)) != len(indices)
+                or any(type(index) is not int or index < 0 for index in indices)
+            ):
+                raise ValueError(f"{path}: invalid Megatron local_expert_indices")
+            if any(
+                getattr(module, attr, None) is not None
+                for attr in (
+                    "fc1_latent_proj",
+                    "fc2_latent_proj",
+                    "latent_proj",
+                )
+            ):
+                raise NotImplementedError(
+                    "Megatron MoE latent projections are not supported"
+                )
+            experts[path] = (indices, getattr(config, "num_moe_experts", None))
         if (
             getattr(config, "mtp_num_layers", None)
             or getattr(module, "mtp_num_layers", None)
@@ -443,7 +603,7 @@ def _chunk_layout(model, tp_size):
             and index.isdecimal()
         ):
             layers[path] = (f"{parent}.{number - 1}", number - 1)
-    return gated, vocab, layers
+    return gated, vocab, layers, experts
 
 
 def _canonical_key(name, layers, rename_output):
@@ -455,6 +615,15 @@ def _canonical_key(name, layers, rename_output):
         if prefix in layers:
             return layers[prefix][0] + name[len(prefix) :]
     return name
+
+
+def _expert_key(name, prefixes):
+    prefix = name
+    while "." in prefix:
+        prefix = prefix.rsplit(".", 1)[0]
+        if prefix in prefixes:
+            return prefixes[prefix] + name[len(prefix) :]
+    return None
 
 
 def _tie_flags(chunks):
@@ -471,26 +640,62 @@ def _tie_flags(chunks):
     return flags
 
 
-def _model_tensors(chunks, tp_size, tied):
+def _model_tensors(chunks, topology, tied):
     tensors: dict[str, Tensor] = {}
     parameters: dict[str, nn.Parameter] = {}
-    canonical = {}
+    canonical, domains = {}, {}
     aliases = {}
     specs = {}
     origins = {}
     layer_indices = []
     embedding_keys = set()
-    chunk_signatures = []
+    chunk_signatures, expert_signatures, expert_indices = [], [], {}
     for _, model in chunks:
-        gated, vocab, layers = _chunk_layout(model, tp_size)
+        gated, vocab, layers, experts = _chunk_layout(model, topology.tp_size)
         layer_indices.extend(index for _, index in layers.values())
         values = model.state_dict()
         raw_parameters = dict(model.named_parameters(remove_duplicate=False))
-        names = {raw: _canonical_key(raw, layers, tied) for raw in values}
+        prefixes = {}
+        for path, (indices, total) in experts.items():
+            # Canonicalize the layer before installing the global expert index.
+            root = f"{path}.experts.local_experts" if path else "experts.local_experts"
+            canonical_root = _canonical_key(root, layers, False)
+            if canonical_root in expert_indices:
+                raise ValueError(f"{canonical_root}: duplicate Megatron MoE layer")
+            expert_indices[canonical_root] = (indices, total)
+            prefixes.update(
+                {
+                    f"{root}.{i}": f"{canonical_root}.{index}"
+                    for i, index in enumerate(indices)
+                }
+            )
+        routed = {
+            raw: name
+            for raw in values
+            if (name := _expert_key(raw, prefixes)) is not None
+        }
+        names = {
+            raw: routed.get(raw) or _canonical_key(raw, layers, tied) for raw in values
+        }
         for raw, parameter in raw_parameters.items():
+            if (
+                not getattr(parameter, "allreduce", True)
+                and _expert_key(raw, prefixes) is None
+            ):
+                raise NotImplementedError(
+                    f"{raw}: allreduce=False requires a SequentialMLP expert"
+                )
             if raw in names:
+                domain = "expert" if raw in routed else "dense"
+                if domains.setdefault(id(parameter), domain) != domain:
+                    raise ValueError(
+                        f"{raw}: Megatron parameter alias crosses dense and expert owners"
+                    )
                 canonical.setdefault(id(parameter), names[raw])
-        chunk_signatures.append((tuple(layers.items()), tuple(values)))
+        chunk_signatures.append(
+            (tuple(layers.items()), tuple(raw for raw in values if raw not in routed))
+        )
+        expert_signatures.append(tuple(routed.items()))
         for raw, tensor in values.items():
             if raw.rsplit(".", 1)[-1] == "_extra_state":
                 if tensor is None:
@@ -519,7 +724,11 @@ def _model_tensors(chunks, tp_size, tied):
                 parameters[name] = parameter
             tensors[name] = tensor
             shape, placement = _parameter_layout(
-                name, tensor, parameter, gated, tp_size
+                name,
+                tensor,
+                parameter,
+                gated,
+                topology.etp_size if raw in routed else topology.tp_size,
             )
             specs[name] = TensorSpec(
                 tuple(tensor.shape),
@@ -532,37 +741,64 @@ def _model_tensors(chunks, tp_size, tied):
                     or id(parameter) in vocab
                     or getattr(parameter, "is_embedding_or_output_parameter", False)
                 ),
+                "expert" if raw in routed else "dense",
             )
     return (
         tensors,
         parameters,
         (
-            tuple(specs.items()),
-            tuple(parameters),
-            tuple(aliases.items()),
-            tuple(layer_indices),
-            embedding_keys,
-            tuple(chunk_signatures),
+            (
+                tuple(
+                    (name, spec)
+                    for name, spec in specs.items()
+                    if spec.domain == "dense"
+                ),
+                tuple(name for name in parameters if specs[name].domain == "dense"),
+                tuple(
+                    (name, target)
+                    for name, target in aliases.items()
+                    if specs[target].domain == "dense"
+                ),
+                tuple(layer_indices),
+                embedding_keys,
+                tuple(chunk_signatures),
+            ),
+            (
+                tuple(
+                    (name, spec)
+                    for name, spec in specs.items()
+                    if spec.domain == "expert"
+                ),
+                tuple(name for name in parameters if specs[name].domain == "expert"),
+                tuple(
+                    (name, target)
+                    for name, target in aliases.items()
+                    if specs[target].domain == "expert"
+                ),
+                tuple(expert_signatures),
+                expert_indices,
+            ),
         ),
     )
 
 
-def _agree_inventory(reports, grid, group_reports, topology, tied, ctx):
+def _agree_inventory(reports, grid, expert_grid, group_reports, topology, tied, ctx):
     specs = {}
-    owners: dict[str, tuple[int, ...]] = {}
+    owners: dict[str, tuple[int, ...] | tuple[tuple[int, int], ...]] = {}
     aliases = {}
     layer_owners = {}
     last = topology.pp_size - 1
     for stage in range(topology.pp_size):
-        reference = reports[grid[stage, 0, 0]][:-1]
+        dense, _, syncs, _ = reports[grid[stage, 0, 0]]
         if any(
-            reports[grid[stage, t, d]][:-1] != reference
+            (reports[grid[stage, t, d]][0], reports[grid[stage, t, d]][2])
+            != (dense, syncs)
             for t, d in product(range(topology.tp_size), range(topology.dp_cp_size))
         ):
             raise ValueError(
                 "ranks disagree on the ordered Megatron model layout or DDP sync within a PP stage"
             )
-        local_specs, parameters, local_aliases, layers, embedding_keys, *_ = reference
+        local_specs, parameters, local_aliases, layers, embedding_keys, *_ = dense
         if tied:
             expected = (
                 {_EMBEDDING} if stage == 0 else {_OUTPUT} if stage == last else set()
@@ -586,11 +822,50 @@ def _agree_inventory(reports, grid, group_reports, topology, tied, ctx):
                 )
             if specs.setdefault(name, spec) != spec:
                 raise ValueError(f"{name}: Megatron tied embedding layouts disagree")
-            owners[name] = (*owners.get(name, ()), stage)
+            existing = cast(tuple[int, ...], owners.get(name, ()))
+            owners[name] = (*existing, stage)
         for name, canonical in local_aliases:
             if name in specs or name in aliases:
                 raise ValueError(f"{name}: duplicate Megatron alias across PP stages")
             aliases[name] = canonical
+        coverage = defaultdict(list)
+        reference_paths = None
+        for ep in range(topology.ep_size):
+            expert = reports[expert_grid[stage, ep, 0, 0]][1]
+            if any(
+                reports[expert_grid[stage, ep, t, d]][1] != expert
+                for t, d in product(range(topology.etp_size), range(topology.edp_size))
+            ):
+                raise ValueError(
+                    "ranks disagree on ordered Megatron local_expert_indices or model layout within a PP/EP owner"
+                )
+            expert_specs, _, expert_aliases, _, indices = expert
+            paths = {path: total for path, (_, total) in indices.items()}
+            if reference_paths is not None and paths != reference_paths:
+                raise ValueError("Megatron MoE layer inventory disagrees across EP")
+            reference_paths = paths
+            for path, (local_indices, _) in indices.items():
+                coverage[path].extend(local_indices)
+            for name, spec in expert_specs:
+                if name in specs or name in aliases:
+                    raise ValueError(f"{name}: duplicate Megatron canonical expert key")
+                specs[name] = spec
+                owners[name] = ((stage, ep),)
+            for name, canonical in expert_aliases:
+                if name in specs or name in aliases:
+                    raise ValueError(
+                        f"{name}: duplicate Megatron canonical expert alias"
+                    )
+                aliases[name] = canonical
+        if reference_paths is not None:
+            for path, indices in coverage.items():
+                total = reference_paths[path]
+                if sorted(indices) != list(
+                    range(len(indices) if total is None else total)
+                ):
+                    raise ValueError(
+                        f"{path}: Megatron local_expert_indices must partition global experts"
+                    )
     if set(layer_owners) != set(range(len(layer_owners))):
         raise ValueError(
             "Megatron canonical layer indices must be contiguous from zero"
@@ -606,12 +881,21 @@ def _agree_inventory(reports, grid, group_reports, topology, tied, ctx):
                     "Megatron embedding group disagrees with the PP endpoints"
                 )
 
-    meshes = {
+    meshes: dict[tuple[int, ...] | tuple[tuple[int, int], ...], ComputeMesh] = {
         stages: _tensor_mesh(
             stages, grid, (topology.tp_size, topology.dp_cp_size), ctx.world_size
         )
         for stages in set(owners.values())
+        if isinstance(stages[0], int)
     }
+    for p, e in {
+        stages[0] for stages in owners.values() if isinstance(stages[0], tuple)
+    }:
+        shape = (topology.etp_size, topology.edp_size)
+        ranks = tuple(
+            expert_grid[p, e, t, d] for t, d in product(*(range(n) for n in shape))
+        )
+        meshes[((p, e),)] = runtime._local_mesh(ranks, shape, ctx.world_size)
     return specs, owners, aliases, meshes
 
 
@@ -759,7 +1043,7 @@ class MegatronAdapter:
 
     def _describe_model(self, checkpoint_state, ctx, local):
         chunks, topology, syncs = local
-        cells, group_reports = _stage_meshes(ctx, topology)
+        cells, expert_cells, group_reports = _stage_meshes(ctx, topology)
         flags = set().union(
             *gather(
                 ctx,
@@ -775,7 +1059,7 @@ class MegatronAdapter:
         tied = topology.pp_size > 1 and True in flags
         tensors, parameters, signature = runtime._collective(
             ctx,
-            lambda: _model_tensors(chunks, topology.tp_size, tied),
+            lambda: _model_tensors(chunks, topology, tied),
             label="Megatron model layout preparation",
         )
         all_meta = self.data_accessor is not None and all(
@@ -784,7 +1068,7 @@ class MegatronAdapter:
         sync_flags = tuple(sync is not None for sync in syncs)
         reports = gather(ctx, (*signature, sync_flags, all_meta))
         specs, owners, self.aliases, meshes = _agree_inventory(
-            reports, cells, group_reports, topology, tied, ctx
+            reports, cells, expert_cells, group_reports, topology, tied, ctx
         )
         shape_hints = {
             key: "padded vocabulary size changed; use the same padded vocabulary size across TP sizes"
@@ -805,6 +1089,7 @@ class MegatronAdapter:
                 gather,
                 self.loading,
                 data_accessor=self.data_accessor,
+                expert_cells=expert_cells,
             )
 
         # Peers in a PP stage must enter the same DDP gathers. Only an all-meta
