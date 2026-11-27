@@ -113,7 +113,7 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
     monkeypatch.setattr(adapter, "all_to_all_single", unexpected)
     tensors = {key: torch.zeros(2) for key in ("first", "last")}
     optimizer = SimpleNamespace(
-        topology=SimpleNamespace(dp_rank=0, dp_size=1),
+        topology=SimpleNamespace(dp_cp_rank=0, dp_cp_size=1),
         ctx=RankContext(0, 2, NoCollectives()),
         transport=(None, torch.device("cpu")),
         local={
@@ -256,9 +256,9 @@ def test_megatron_unwraps_only_supported_wrappers(tmp_path):
     model.register_parameter("bias", torch.nn.Parameter(torch.ones(2)))
     model.add_module("module", torch.nn.Linear(2, 2, bias=False))
     wrapper = DistributedDataParallel(Float16Module(model))
-    assert _unwrap_model([wrapper]) == (wrapper, model)
+    assert _unwrap_model(wrapper) == (wrapper, model)
     assert _unwrap_model(model) == (model, model)
-    MegatronCheckpointer.save(tmp_path, {"model": wrapper})
+    MegatronCheckpointer.save(tmp_path, {"model": [wrapper]})
     saved = read_manifest(tmp_path).components["model"]["tensors"]
     assert {item["id"] for item in saved} == {"bias", "module.weight"}
     with pytest.raises(NotImplementedError, match="Megatron FSDP"):
@@ -419,6 +419,28 @@ def test_megatron_phase3_gloo(tmp_path, mode, world_size):
     _run_worker(tmp_path, mode, world_size=world_size)
 
 
+def test_megatron_phase4a_gloo(tmp_path):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("PyTorch requires Gloo for the pipeline exchange test")
+    _run_worker(tmp_path, "phase4")
+
+
+def test_megatron_phase4a_rejections(tmp_path):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+    with pytest.raises(
+        NotImplementedError, match="virtual pipeline parallelism requires PP > 1"
+    ):
+        MegatronCheckpointer.save(tmp_path, {"model": [model, model]})
+    setattr(model, "config", SimpleNamespace(mtp_num_layers=1))
+    with pytest.raises(NotImplementedError, match="MTP"):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+    setattr(model, "config", SimpleNamespace(num_query_groups=3, num_attention_heads=8))
+    with pytest.raises(NotImplementedError, match="num_query_groups=3"):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+
+
 def test_real_megatron_gpt(tmp_path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("megatron.core")
@@ -553,10 +575,9 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
     from gdcp.adapters import _megatron_optimizer as adapter
     from gdtensor.builder import Replicate
 
-    param = torch.nn.Parameter(torch.zeros(8, dtype=torch.float32))
-    parameters = {"norm": param}
-    layouts = {"norm": ([8], Replicate())}
-    cells = {(0, 0): 0, (0, 1): 1, (1, 0): 2, (1, 1): 3}
+    specs = {"norm": SimpleNamespace(local_shape=(8,), tp=Replicate())}
+    owners = {"norm": (0,)}
+    cells = {(0, 0, 0): 0, (0, 0, 1): 1, (0, 1, 0): 2, (0, 1, 1): 3}
     splits = {0: (0, 3), 1: (3, 8), 2: (0, 4), 3: (4, 8)}
     reports = []
     for rank in range(4):
@@ -574,13 +595,11 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
                 (None, "cpu"),
             )
         )
-    topology = SimpleNamespace(tp_rank=0, dp_rank=0, tp_size=2, dp_size=2)
+    topology = SimpleNamespace(pp_rank=0, pp_size=1, tp_rank=0, tp_size=2, dp_cp_size=2)
     with pytest.raises(ValueError, match="different DP shard intervals"):
-        adapter._agree_reports(
-            reports[0], reports, cells, False, parameters, layouts, topology, False
-        )
+        adapter._agree_reports(reports, cells, False, specs, owners, topology, False)
     records, *_ = adapter._agree_reports(
-        reports[0], reports, cells, True, parameters, layouts, topology, False
+        reports, cells, True, specs, owners, topology, False
     )
     assert [(r["norm"].start, r["norm"].end) for r in records] == [(0, 3), (3, 8)]
 
@@ -627,8 +646,12 @@ def test_fields_orders_aliased_fp32_masters_first():
         "a_non_aliased": torch.nn.Parameter(torch.zeros(4, dtype=torch.float32)),
         "z_aliased": torch.nn.Parameter(torch.zeros(4, dtype=torch.float32)),
     }
+    opt.specs = {
+        name: SimpleNamespace(local_shape=tuple(param.shape), dtype=param.dtype)
+        for name, param in opt.parameters.items()
+    }
     opt.aliased_names = {"z_aliased"}
-    opt.topology = SimpleNamespace(dp_size=1, dp_rank=0)
+    opt.topology = SimpleNamespace(dp_cp_size=1, dp_cp_rank=0)
     schema = {
         "parameters": {
             name: {"fields": {"exp_avg": "F32", "main_param": "F32"}, "step": 1}
@@ -648,3 +671,95 @@ def test_fields_orders_aliased_fp32_masters_first():
         64,
     )
     assert legacy_order is False
+
+
+def test_megatron_extra_state_serialization_failure_no_vote_shift(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torch")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import local
+
+    from gdcp.adapters import megatron
+    from gdcp.state import RankContext
+    from gdtensor_conn.coord import ThreadCoordinator
+
+    coordinator = ThreadCoordinator(2, timeout=5)
+    current = local()
+    monkeypatch.setattr(
+        megatron,
+        "gather",
+        lambda ctx, value: [value] * ctx.world_size,
+    )
+
+    def run(rank):
+        current.value = RankContext(rank, 2, coordinator)
+        extra = {"bad": lambda x: x} if rank == 0 else {"step": 1}
+        expected = Exception if rank == 0 else RuntimeError
+        with pytest.raises(expected):
+            megatron.save_checkpoint(
+                tmp_path / "ckpt",
+                {"extra_state": extra},
+                context_fn=lambda process_group=None: current.value,
+            )
+        # Subsequent vote verifies zero shifted votes after rank-local extra_state failure.
+        assert coordinator.vote(True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+
+
+def test_megatron_rejects_mismatched_vpp_chunk_groups(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import megatron
+    from gdcp.state import RankContext
+
+    group_a, group_b = object(), object()
+    group_pp = object()
+    ranks_map = {group_a: [0, 1], group_b: [1, 0], group_pp: [0, 2]}
+    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: ranks_map[g])
+    monkeypatch.setattr(megatron, "get_world_size", lambda g: len(ranks_map[g]))
+
+    chunk0 = torch.nn.Linear(2, 2)
+    chunk1 = torch.nn.Linear(2, 2)
+    setattr(chunk0, "pg_collection", SimpleNamespace(tp=group_a, pp=group_pp))
+    setattr(chunk1, "pg_collection", SimpleNamespace(tp=group_b, pp=group_pp))
+
+    ctx = RankContext(0, 4)
+    with pytest.raises(ValueError, match="disagree on TP process group membership"):
+        megatron._topology(ctx, [(chunk0, chunk0), (chunk1, chunk1)], None)
+
+
+def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
+    from gdcp.adapters import access_checks
+
+    monkeypatch.setattr(access_checks, "_DIGEST_CHUNK", 4)
+    payload_a = bytearray(b"abcdefghijkl")
+    payload_b = bytearray(b"abcdefghijkX")
+
+    def make_component(buf):
+        seen = []
+
+        class ChunkedAccessor:
+            def read_to_buffer(self, rng, callback):
+                assert rng.size <= 4
+                seen.append((rng.global_tensor_offset, rng.size))
+                view = (ctypes.c_ubyte * rng.size).from_buffer(
+                    buf, rng.global_tensor_offset
+                )
+                return callback(ctypes.addressof(view), rng.size)
+
+        request = SimpleNamespace(ownership={"k": ((0, len(buf)),)})
+        return SimpleNamespace(
+            source_accessor=None,
+            accessor=ChunkedAccessor(),
+            data_request=request,
+        ), seen
+
+    comp_a, seen_a = make_component(payload_a)
+    comp_b, seen_b = make_component(payload_b)
+    assert seen_a == [] and seen_b == []
+    digest_a = access_checks.owned_digest(comp_a, "k")
+    digest_b = access_checks.owned_digest(comp_b, "k")
+    assert seen_a == [(0, 4), (4, 4), (8, 4)]
+    assert digest_a != digest_b

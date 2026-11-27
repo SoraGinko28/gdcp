@@ -153,16 +153,6 @@ def _submesh_entries(state, world_size):
     }
 
 
-def _submesh_report(entries, rank):
-    report = {}
-    for key, (_, component, (ranks, _)) in entries.items():
-        digest = None
-        if rank in ranks:
-            digest = owned_digest(component, key[1])
-        report[key] = (ranks, digest)
-    return report
-
-
 def _writer_mesh(key, reports, members):
     records = [report[key] for report in reports]
     groups = {ranks for ranks, _ in records}
@@ -192,8 +182,7 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
     entries = collective(ctx, lambda: _submesh_entries(state, ctx.world_size))
     if ctx.coordinator.vote(not entries):
         return
-    local = collective(ctx, lambda: _submesh_report(entries, ctx.rank))
-    reports = [{} for _ in range(ctx.world_size)]
+    local = {key: ranks for key, (_, _, (ranks, _)) in entries.items()}
     coordinator = ctx.coordinator
     device = (
         torch.cuda.device(coordinator.device_index)
@@ -201,9 +190,28 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
         else nullcontext()
     )
     with device:
-        all_gather_object(reports, local, group=coordinator.group)
-    if any(report.keys() != local.keys() for report in reports):
-        raise ValueError("ranks disagree on parameter mesh checkpoint keys")
+        memberships = [{} for _ in range(ctx.world_size)]
+        all_gather_object(memberships, local, group=coordinator.group)
+        if any(report.keys() != local.keys() for report in memberships):
+            raise ValueError("ranks disagree on parameter mesh checkpoint keys")
+        competing = {
+            key for key in local if len({report[key] for report in memberships}) > 1
+        }
+        digests = [{} for _ in memberships]
+        if competing:
+            local_digests = collective(
+                ctx,
+                lambda: {
+                    key: owned_digest(entries[key][1], key[1])
+                    for key in competing
+                    if ctx.rank in local[key]
+                },
+            )
+            all_gather_object(digests, local_digests, group=coordinator.group)
+    reports = [
+        {key: (ranks, digest.get(key)) for key, ranks in report.items()}
+        for report, digest in zip(memberships, digests, strict=True)
+    ]
     members = range(ctx.world_size)
     for key, (layout, _, (_, shape)) in entries.items():
         if metadata_hook is not None:
@@ -225,6 +233,7 @@ def build_component(
     needs_intervals=None,
     data_accessor=None,
     loading=False,
+    global_inventory=False,
 ) -> Component:
     scalar_meshes = scalar_meshes or {}
     aliases = {} if aliases is None else aliases
@@ -238,26 +247,32 @@ def build_component(
         )
         for key, tensor in tensors.items()
     ]
-    intervals = {
-        named.global_tensor_id: owned_intervals(named, "compute", ctx.rank)
-        for named in entries
-        if needs_intervals(named, tensors[named.global_tensor_id])
-    }
-    mapping = TorchAccessor(tensors, {}, intervals)
-    ownership = {
-        named.global_tensor_id: tuple(
-            (
-                int(start) * named.d_tensor.global_tensor_meta.itemsize,
-                int(end) * named.d_tensor.global_tensor_meta.itemsize,
-            )
-            for start, end in owned_intervals(named, "compute", ctx.rank)
+    logical_shapes = {key: [] for key, tensor in tensors.items() if tensor.ndim == 0}
+    tensors = dict(tensors)
+    ownership = {}
+    intervals = {}
+    for named in entries:
+        key = named.global_tensor_id
+        owned = owned_intervals(named, "compute", ctx.rank)
+        tensor = tensors[key]
+        outside_mesh = (
+            global_inventory
+            and not len(owned)
+            and ctx.rank not in _mesh(named.d_tensor.mesh)
         )
-        for named in entries
-    }
+        if outside_mesh:
+            tensors[key] = torch.empty((0,), dtype=tensor.dtype, device="meta")
+        if outside_mesh or needs_intervals(named, tensor):
+            intervals[key] = owned
+        width = named.d_tensor.global_tensor_meta.itemsize
+        ownership[key] = tuple(
+            (int(start) * width, int(end) * width) for start, end in owned
+        )
+    mapping = TorchAccessor(tensors, {}, intervals)
     request = DataAccessorRequest(
         name,
         "load" if loading else "save",
-        MappingProxyType(dict(tensors)),
+        MappingProxyType(tensors),
         MappingProxyType(ownership),
         mapping.local_offset,
     )
@@ -271,15 +286,13 @@ def build_component(
         source_accessor=mapping if data_accessor is None else None,
     )
 
-    component.logical_shapes = {
-        key: [] for key, tensor in tensors.items() if tensor.ndim == 0
-    }
+    component.logical_shapes = logical_shapes
     return component
 
 
 def _prepare_accessor(request, mapping, factory):
     if factory is None:
-        _require_readable_storage(request.tensors)
+        _require_readable_storage(request.tensors, request.ownership)
         return mapping
     accessor = factory(request)
     if not isinstance(accessor, DTensorDataAccessor):
@@ -287,9 +300,9 @@ def _prepare_accessor(request, mapping, factory):
     return accessor
 
 
-def _require_readable_storage(tensors):
+def _require_readable_storage(tensors, ownership):
     for key, tensor in tensors.items():
-        if tensor.device.type == "meta":
+        if ownership[key] and tensor.device.type == "meta":
             raise ValueError(
                 f"{key}: tensor has no readable storage; a data_accessor is required"
             )

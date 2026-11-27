@@ -7,6 +7,9 @@ from types import SimpleNamespace
 from gdtensor.builder import Err, Ok
 
 
+_DIGEST_CHUNK = 64 * 1024 * 1024
+
+
 def owned_digest(component, key):
     digest = sha256()
 
@@ -16,15 +19,20 @@ def owned_digest(component, key):
 
     accessor = component.source_accessor or component.accessor
     assert component.data_request is not None
+    chunk = max(1, _DIGEST_CHUNK)
     for start, end in component.data_request.ownership[key]:
-        result = accessor.read_to_buffer(
-            SimpleNamespace(
-                global_tensor_id=key, global_tensor_offset=start, size=end - start
-            ),
-            consume,
-        )
-        if type(result) is Err:
-            raise ValueError(f"{key}: {result.value.msg}")
+        cursor = start
+        while cursor < end:
+            size = min(chunk, end - cursor)
+            result = accessor.read_to_buffer(
+                SimpleNamespace(
+                    global_tensor_id=key, global_tensor_offset=cursor, size=size
+                ),
+                consume,
+            )
+            if type(result) is Err:
+                raise ValueError(f"{key}: {result.value.msg}")
+            cursor += size
     # Checks must not leave the default accessor's consecutive-range staging
     # session open before the executor begins reading the component again.
     if component.source_accessor is not None:

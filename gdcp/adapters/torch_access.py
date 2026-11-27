@@ -141,12 +141,12 @@ class TorchAccessor(DTensorDataAccessor):
         return _local_offset(self.spans[key], offset, size)
 
     def _buffer(self, rng, mode):
-        self._stage(rng.global_tensor_id, mode)
-        assert self._host is not None
-        data = self._host.reshape(-1).view(torch.uint8)
         offset = self.local_offset(
             rng.global_tensor_id, rng.global_tensor_offset, rng.size
         )
+        self._stage(rng.global_tensor_id, mode)
+        assert self._host is not None
+        data = self._host.reshape(-1).view(torch.uint8)
         if offset < 0 or offset + rng.size > data.numel():
             raise ValueError(
                 f"{rng.global_tensor_id}: range is outside the local tensor"
