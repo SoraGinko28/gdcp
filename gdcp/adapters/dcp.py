@@ -583,8 +583,6 @@ def _commit_failure(error, message) -> NoReturn:
 class _SaveSession(_Session, StorageSaveSession):
     def __init__(self, *args, component, coordinator=None):
         super().__init__(*args)
-        if self.rank == 0:
-            (Path(self.root) / ".metadata").unlink(missing_ok=True)
         self.coordinator = coordinator
         self.component = component
         self._named = {}
@@ -598,6 +596,8 @@ class _SaveSession(_Session, StorageSaveSession):
             coordinator=coordinator,
             named=self._named,
         )
+        if self.rank == 0:
+            (Path(self.root) / ".metadata").unlink(missing_ok=True)
         self.offsets = self.plan.offsets
         self._create_records()
 

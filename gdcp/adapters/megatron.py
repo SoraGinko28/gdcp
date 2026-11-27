@@ -28,7 +28,7 @@ from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
 from ..state import CheckpointState, RankContext
 from . import _torch_runtime as runtime
-from ._megatron_optimizer import OptimizerState
+from ._megatron_optimizer import OptimizerState, StreamingMegatronOptimizerAccessor
 from .access_checks import owned_digest
 
 
@@ -309,6 +309,14 @@ def _component_replicas(component):
 def _verify_replicas(components, ctx: RankContext, name: str):
     if ctx.world_size == 1:
         return
+    if name == "optimizer":
+        accessor = next(
+            (component.accessor for component in components if component.name == name),
+            None,
+        )
+        if isinstance(accessor, StreamingMegatronOptimizerAccessor):
+            accessor.optimizer.verify_replicas()
+            return
 
     candidates = runtime._collective(
         ctx,
@@ -342,7 +350,7 @@ def _verify_replicas(components, ctx: RankContext, name: str):
             raise ValueError(f"Megatron {name} replica differs for {ownership[0]}")
 
 
-def _validate_request(checkpoint_state, ctx, common_only, data_accessor):
+def _validate_request(checkpoint_state, ctx, common_only):
     if not isinstance(checkpoint_state, dict):
         raise TypeError("Megatron checkpoint_state must be a dict")
     unknown = checkpoint_state.keys() - {"model", "optimizer", "extra_state"}
@@ -355,10 +363,6 @@ def _validate_request(checkpoint_state, ctx, common_only, data_accessor):
         return None
     if "optimizer" in checkpoint_state and "model" not in checkpoint_state:
         raise ValueError("Megatron optimizer requires model")
-    if "optimizer" in checkpoint_state and data_accessor is not None:
-        raise NotImplementedError(
-            "data_accessor is not supported with Megatron DistributedOptimizer"
-        )
     if "model" not in checkpoint_state:
         return None
     outer, model = _unwrap_model(checkpoint_state["model"])
@@ -379,6 +383,15 @@ def _sync_parameters(sync, outer):
         reset()
 
 
+def _should_sync(tensors, data_accessor, ctx):
+    if data_accessor is None:
+        return True
+    all_meta = all(tensor.device.type == "meta" for tensor in tensors.values())
+    if ctx.coordinator is not None:
+        all_meta = ctx.coordinator.vote(all_meta)
+    return not all_meta
+
+
 class MegatronAdapter:
     def __init__(self, *, loading=False, common_only=False, data_accessor=None):
         self.loading = loading
@@ -391,9 +404,7 @@ class MegatronAdapter:
     def describe(self, checkpoint_state, ctx: RankContext) -> CheckpointState:
         local = runtime._collective(
             ctx,
-            lambda: _validate_request(
-                checkpoint_state, ctx, self.common_only, self.data_accessor
-            ),
+            lambda: _validate_request(checkpoint_state, ctx, self.common_only),
             label="Megatron model preparation",
         )
         intent = (
@@ -472,11 +483,12 @@ class MegatronAdapter:
                 ctx,
                 gather,
                 self.loading,
+                data_accessor=self.data_accessor,
             )
 
         # Shape and optimizer discovery use live references. Finish parameter
         # gathers before accessing their values or writing any load data.
-        if sync is not None:
+        if sync is not None and _should_sync(tensors, self.data_accessor, ctx):
             runtime._collective(
                 ctx,
                 lambda: _sync_parameters(sync, outer),
@@ -514,7 +526,7 @@ class MegatronAdapter:
             placeholder = runtime.build_component(
                 "optimizer", {}, {}, ctx, describe=describe
             )
-            return [placeholder, model_component]
+            return [model_component, placeholder]
         return [model_component, self.optimizer.save_component()]
 
     def optimizer_validator(self, checkpoint_state, state, ctx):

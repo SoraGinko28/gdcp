@@ -2,6 +2,8 @@
 
 import os
 import sys
+from bisect import bisect_right
+from datetime import timedelta
 from pathlib import Path
 from importlib import import_module
 from itertools import product
@@ -12,6 +14,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.distributed.distributed_c10d import (
+    barrier,
     destroy_process_group,
     get_rank,
     get_world_size,
@@ -20,20 +23,24 @@ from torch.distributed.distributed_c10d import (
 )
 from torch import nn
 
-from gdcp import MegatronCheckpointer
+from gdcp import DataAccessorRequest, MegatronCheckpointer
+from gdtensor.builder import Err, InvalidArgumentError
+from tests.support.gdcp_accessors import MemoryAccessor
+
+FORMATS = ("safetensors", "dcp", "hf")
 
 
-def rank_group(rows, rank):
+def rank_group(rows, rank, timeout):
     mine = None
     for members in rows:
-        group = new_group(members)
+        group = new_group(members, timeout=timeout)
         if rank in members:
             mine = group
     assert mine is not None
     return mine
 
 
-def parallel_groups(tp):
+def parallel_groups(tp, *, timeout=None):
     dp = get_world_size() // tp
     rank = get_rank()
     groups = {}
@@ -41,7 +48,7 @@ def parallel_groups(tp):
         ("tp", [list(range(d, tp * dp, dp)) for d in range(dp)]),
         ("dp", [list(range(t * dp, (t + 1) * dp)) for t in range(tp)]),
     ):
-        groups[axis] = rank_group(rows, rank)
+        groups[axis] = rank_group(rows, rank, timeout)
     return SimpleNamespace(**groups)
 
 
@@ -81,13 +88,15 @@ def tp_local(tensor, dim, stride, tp, rank):
     )
 
 
-def model(groups, offset):
+def model(groups, offset, *, device="cpu", wide=False):
     tp = get_world_size(groups.tp)
     rank = get_rank(groups.tp)
 
     def parameter(shape, dim=None, stride=1, dtype=torch.float32, frozen=False):
         local = tp_local(values(shape, offset), dim, stride, tp, rank)
-        result = nn.Parameter(local.to(dtype), requires_grad=not frozen)
+        result = nn.Parameter(
+            local.to(device=device, dtype=dtype), requires_grad=not frozen
+        )
         if dim is not None:
             setattr(result, "tensor_model_parallel", True)
             setattr(result, "partition_dim", dim)
@@ -97,6 +106,12 @@ def model(groups, offset):
         return result
 
     inner: Any = nn.Module()
+    if wide:
+        inner.a_wide = parameter((25, 17))
+        for index in range(12):
+            inner.register_parameter(
+                f"extra_{index}", parameter((5, 13), dtype=torch.bfloat16)
+            )
     mlp: Any = nn.Module()
     setattr(mlp, "config", SimpleNamespace(gated_linear_unit=True))
     fc1: Any = nn.Module()
@@ -117,7 +132,7 @@ def model(groups, offset):
     inner.embedding = VocabParallelEmbedding(parameter((8, 2), 0))
     inner.tied = nn.Module()
     inner.tied.weight = inner.embedding.weight
-    inner.register_buffer("counter", torch.tensor(offset))
+    inner.register_buffer("counter", torch.tensor(offset, device=device))
     return DDP(inner, groups)
 
 
@@ -228,9 +243,9 @@ def run_matrix(root, groups):
             _check_matrix_target(path, groups[tp], tp, initialized)
 
 
-def _check_matrix_target(path, groups, tp, initialized):
-    target = model(groups, 16)
-    opt = optimizer(target, not initialized or tp == 1, 0.2)
+def _check_matrix_target(path, groups, tp, initialized, *, wide=False, alias_fp32=True):
+    target = model(groups, 16, wide=wide)
+    opt = optimizer(target, not initialized or tp == 1, 0.2, alias_fp32=alias_fp32)
     slots = [
         {master: dict(state) for master, state in child.optimizer.state.items()}
         for child in opt.chained_optimizers
@@ -240,8 +255,8 @@ def _check_matrix_target(path, groups, tp, initialized):
     state = {"model": target, "optimizer": opt, "extra_state": None}
     MegatronCheckpointer.load(path, state)
     assert state["extra_state"] == {"rank": get_rank()}
-    expected = model(groups, 0)
-    expected_optimizer = optimizer(expected, initialized, 0.01)
+    expected = model(groups, 0, wide=wide)
+    expected_optimizer = optimizer(expected, initialized, 0.01, alias_fp32=alias_fp32)
     for name, param in refs.items():
         assert param.data_ptr() == pointers[name]
         torch.testing.assert_close(
@@ -559,6 +574,615 @@ def _check_reordered_groups(saved_child, loaded_child):
                 atol=0,
                 rtol=0,
             )
+
+
+def _provider_values(request, name, placeholder, reference):
+    if request.component == "optimizer":
+        key, field = name.removeprefix("state.").rsplit(".", 1)
+        full = reference[key].float()
+        if reference[key].dtype == torch.bfloat16:
+            full = full + 0.03125
+        full = (
+            full
+            + {"main_param": 0, "exp_avg": 1, "exp_avg_sq": 2, "max_exp_avg_sq": 3}[
+                field
+            ]
+        )
+    else:
+        full = reference[name]
+    raw = full.reshape(-1).view(torch.uint8)
+    packed = torch.empty_like(placeholder, device="cpu")
+    local = packed.reshape(-1).view(torch.uint8)
+    offset = 0
+    for start, end in request.ownership[name]:
+        local[offset : offset + end - start].copy_(raw[start:end])
+        offset += end - start
+    return packed
+
+
+def _check_meta_request(request):
+    assert isinstance(request, DataAccessorRequest)
+    assert request.component in ("model", "optimizer")
+    assert request.mode in ("save", "load")
+    assert request.tensors.keys() == request.ownership.keys()
+    for key, tensor in request.tensors.items():
+        runs = request.ownership[key]
+        assert isinstance(runs, tuple)
+        assert tensor.device.type == "meta"
+        assert (
+            sum(end - start for start, end in runs)
+            == tensor.numel() * tensor.element_size()
+        )
+        _check_meta_runs(request, key, runs)
+
+
+def _check_meta_runs(request, key, runs):
+    packed = 0
+    for start, end in runs:
+        assert request.local_offset(key, start, end - start) == packed
+        if end - start > 1:
+            assert request.local_offset(key, start + 1, end - start - 1) == packed + 1
+        packed += end - start
+
+
+class _MetaProvider(MemoryAccessor):
+    def __init__(self, request, storage, fail):
+        super().__init__(request, storage)
+        self.fail = fail
+
+    def read_to_buffer(self, global_range, read_to_buffer):
+        if self.broken(global_range):
+            return Err(InvalidArgumentError("provider", "injected provider failure"))
+        return super().read_to_buffer(global_range, read_to_buffer)
+
+    def write_from_buffer(self, global_range, write_from_buffer):
+        if self.broken(global_range):
+            return Err(InvalidArgumentError("provider", "injected provider failure"))
+        return super().write_from_buffer(global_range, write_from_buffer)
+
+    def broken(self, rng):
+        return (
+            self.fail
+            and get_rank() == 0
+            and self.request.component == "optimizer"
+            and rng.global_tensor_id == "state.mlp.linear_fc1.weight.main_param"
+        )
+
+
+def _meta_provider(reference, *, fail=False, differs=False):
+    requests = []
+
+    def factory(request):
+        _check_meta_request(request)
+        expected = {
+            key: _provider_values(request, key, tensor, reference)
+            for key, tensor in request.tensors.items()
+        }
+        if request.component == "optimizer":
+            assert request.tensors["state.scalar.main_param"].ndim == 0
+        if request.component == "optimizer" and differs and get_rank() == 0:
+            expected["state.norm.exp_avg"].add_(1)
+        storage = (
+            expected
+            if request.mode == "save"
+            else {key: torch.zeros_like(tensor) for key, tensor in expected.items()}
+        )
+        accessor = _MetaProvider(request, storage, fail)
+        requests.append((accessor, expected))
+        return accessor
+
+    return factory, requests
+
+
+def _meta_state(groups, initialized, lr):
+    wrapper = model(groups, 0, device="meta")
+    opt = optimizer(wrapper, initialized, lr)
+    return {"model": wrapper, "optimizer": opt}
+
+
+def _check_meta_target(path, groups, reference, initialized, *, strided):
+    state = _meta_state(groups, not initialized, 0.2)
+    sink, requests = _meta_provider(reference)
+    MegatronCheckpointer.load(path, state, data_accessor=sink)
+    assert not state["model"].synced and not state["model"].sync_reset
+    assert [accessor.request.component for accessor, _ in requests] == [
+        "model",
+        "optimizer",
+    ]
+    for accessor, expected in requests:
+        assert accessor.writes
+        for key, tensor in accessor.storage.items():
+            torch.testing.assert_close(tensor, expected[key], atol=0, rtol=0)
+    request = requests[1][0].request
+    weight = "state.mlp.linear_fc1.weight.main_param"
+    if strided:
+        assert len(request.ownership[weight]) == 2
+    if get_rank(groups.dp) > 0:
+        assert request.tensors["state.norm.main_param"].shape == (0,)
+        assert not request.ownership["state.norm.main_param"]
+
+    for index, child in enumerate(state["optimizer"].chained_optimizers):
+        assert child.grad_scaler.scale.item() == 16
+        group = child.optimizer.param_groups[0]
+        assert group["lr"] == 0.01
+        assert group["capturable" if index == 0 else "fused"]
+        for master in group["params"]:
+            _check_meta_slots(child.optimizer, master, initialized)
+
+
+def _check_meta_slots(inner, master, initialized):
+    if not initialized:
+        assert master not in inner.state
+        return
+    slots = inner.state[master]
+    assert slots["step"].ndim == 0 and slots["step"].device.type == "cpu"
+    assert slots["step"].item() == 7
+    for field in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+        assert slots[field].device.type == "meta"
+        assert slots[field].shape == master.shape
+
+
+def run_meta(root, groups):
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    reference = model(groups[1], 0).module.state_dict()
+    for fmt, initialized in product(FORMATS, (True, False)):
+        path = root / f"meta-{fmt}-{initialized}"
+        state = _meta_state(groups[2], initialized, 0.01)
+        for index, child in enumerate(state["optimizer"].chained_optimizers):
+            child.optimizer.param_groups[0]["capturable" if index == 0 else "fused"] = (
+                True
+            )
+        factory, requests = _meta_provider(reference)
+        with patch.object(
+            adapter, "all_to_all_single", side_effect=AssertionError("meta exchange")
+        ):
+            MegatronCheckpointer.save(
+                path, state, checkpoint_format=fmt, data_accessor=factory
+            )
+            _check_meta_target(path, groups[2], reference, initialized, strided=False)
+            _check_meta_target(path, groups[4], reference, initialized, strided=True)
+        assert not state["model"].synced and not state["model"].sync_reset
+        assert [accessor.request.component for accessor, _ in requests] == [
+            "model",
+            "optimizer",
+        ]
+        assert all(accessor.reads for accessor, _ in requests)
+
+        target = model(groups[1], 16)
+        opt = optimizer(target, not initialized, 0.2)
+        MegatronCheckpointer.load(path, {"model": target, "optimizer": opt})
+        torch.testing.assert_close(
+            target.module.state_dict(), reference, atol=0, rtol=0
+        )
+        expected = optimizer(model(groups[1], 0), initialized, 0.01)
+        for child, expected_child in zip(
+            opt.chained_optimizers, expected.chained_optimizers, strict=True
+        ):
+            _check_fake_child(child, expected_child, {}, initialized)
+
+        if initialized:
+            _test_meta_provider_failures(root, path, fmt, groups[2], reference)
+    _test_meta_rejections(root, groups[2], reference)
+
+
+def _test_meta_provider_failures(root, path, fmt, groups, reference):
+    factory, _ = _meta_provider(reference, fail=True)
+    message = "injected provider failure" if get_rank() == 0 else "another rank"
+    with pytest.raises(RuntimeError, match=message):
+        MegatronCheckpointer.save(
+            root / f"provider-save-fault-{fmt}",
+            _meta_state(groups, True, 0.01),
+            checkpoint_format=fmt,
+            data_accessor=factory,
+        )
+    with pytest.raises(RuntimeError, match=message):
+        MegatronCheckpointer.load(
+            path, _meta_state(groups, False, 0.2), data_accessor=factory
+        )
+
+
+def _test_meta_rejections(root, groups, reference):
+    def untouched(_):
+        pytest.fail("invalid optimizer reached provider")
+
+    model_state = model(groups, 16)
+    real = {"model": model_state, "optimizer": optimizer(model_state, True, 0.2)}
+    mixed = real if get_rank() == 0 else _meta_state(groups, True, 0.2)
+    for state in (real, mixed):
+        path = root / "rejected"
+        with pytest.raises(
+            NotImplementedError, match="requires meta optimizer tensors"
+        ):
+            MegatronCheckpointer.save(path, state, data_accessor=untouched)
+        with pytest.raises(
+            NotImplementedError, match="requires meta optimizer tensors"
+        ):
+            MegatronCheckpointer.load(
+                root / "meta-hf-True", state, data_accessor=untouched
+            )
+        assert not path.exists()
+    assert not model_state.synced
+
+    for kind in ("step", "grad_scaler", "moment"):
+        state = _meta_state(groups, True, 0.01)
+        child = state["optimizer"].chained_optimizers[0]
+        if get_rank() == 0:
+            _corrupt_meta_slot(child, kind)
+        if kind == "moment":
+            error, message = NotImplementedError, "requires meta optimizer tensors"
+        elif get_rank() == 0:
+            error, message = ValueError, f"{kind} must be concrete"
+        else:
+            error, message = (
+                RuntimeError,
+                "another rank failed during Megatron optimizer discovery",
+            )
+        with pytest.raises(error, match=message):
+            MegatronCheckpointer.save(
+                root / "invalid-meta", state, data_accessor=untouched
+            )
+    factory, _ = _meta_provider(reference, differs=True)
+    with pytest.raises(
+        ValueError, match=r"optimizer replica differs for state.norm.exp_avg"
+    ):
+        MegatronCheckpointer.save(
+            root / "different-meta-replica",
+            _meta_state(groups, True, 0.01),
+            data_accessor=factory,
+        )
+
+
+def _corrupt_meta_slot(child, kind):
+    fields = next(iter(child.optimizer.state.values()))
+    if kind == "step":
+        fields["step"] = torch.empty((), device="meta")
+    elif kind == "grad_scaler":
+        child.grad_scaler.scale = torch.empty((1,), device="meta")
+    else:
+        fields["exp_avg"] = torch.empty_like(fields["exp_avg"], device="cpu")
+
+
+def _native_state(groups, *, offset=0, lr=0.01, alias=True, wide=True):
+    wrapper = model(groups, offset, wide=wide)
+    return {
+        "model": wrapper,
+        "optimizer": optimizer(wrapper, True, lr, alias_fp32=alias),
+        "extra_state": {"rank": get_rank()},
+    }
+
+
+def _ordered_fields(original, *, interleaved):
+    def order(state, schema, *, loading):
+        fields = original(state, schema, loading=loading)
+        if loading:
+            return fields
+        if interleaved:
+            # Phase 2 wrote each parameter's moments before its main_param.
+            return dict(sorted(fields.items()))
+        scalar = "state.scalar.exp_avg_sq"
+        if scalar in fields:
+            info = fields.pop(scalar)
+            fields[scalar] = info
+        return fields
+
+    return order
+
+
+def run_streaming(root, groups):
+    from gdcp import hf
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    stream = adapter.StreamingMegatronOptimizerAccessor
+    original_exchange = stream._exchange
+    original_arm = stream._gdcp_arm
+    original_drain = stream._gdcp_drain
+    original_group = hf._group_storage_rows
+    completed = []
+
+    def arm(self):
+        assert self._send is None and self._receive is None and self._canonical is None
+        original_arm(self)
+
+    def exchange(self, window, canonical):
+        assert self._canonical is canonical
+        original_exchange(self, window, canonical)
+        largest = max(field.max_size for field in self.fields.values()) * 4
+        total = sum(field.local_size for field in self.fields.values()) * 4
+        transport = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in (self._send, self._receive)
+            if tensor is not None
+        )
+        staged = canonical.numel() * canonical.element_size() + transport
+        assert len(self.windows) > 10 and largest > 5 * adapter._WINDOW_BUDGET, (
+            self.size,
+            len(self.windows),
+            largest,
+        )
+        if self.size == 2:
+            assert largest > 10 * adapter._WINDOW_BUDGET
+        assert all(
+            hasattr(obj, key) is False
+            for obj in (self, self.optimizer)
+            for key in ("source", "destination", "staging")
+        )
+        assert transport <= 2 * adapter._WINDOW_BUDGET
+        assert staged <= largest + 2 * adapter._WINDOW_BUDGET
+        assert staged * 3 < total, (staged, total)
+        if canonical.numel() * 4 > adapter._WINDOW_BUDGET:
+            assert len(window.keys) == 1 and window.rounds > 4
+
+    def drain(self):
+        armed = self._state is adapter._StreamState.ARMED
+        original_drain(self)
+        assert self._send is None and self._receive is None and self._canonical is None
+        assert self._legacy is None
+        if armed:
+            completed.append((self.loading, self._legacy_order))
+
+    def group_rows(combined, table):
+        combined, stored = original_group(combined, table)
+        kinds = [
+            item.global_tensor_id.startswith("optimizer.")
+            for item in combined.table.named_d_tensors
+        ]
+        toggles = sum(a != b for a, b in zip(kinds, kinds[1:]))
+        assert toggles > 1, kinds
+        return combined, stored
+
+    with (
+        patch.object(adapter, "_WINDOW_BUDGET", 64),
+        patch.object(stream, "_gdcp_arm", arm),
+        patch.object(stream, "_exchange", exchange),
+        patch.object(stream, "_gdcp_drain", drain),
+        patch.object(hf, "_group_storage_rows", group_rows),
+    ):
+        _check_streaming_matrix(root, groups)
+    assert (False, False) in completed and (True, False) in completed
+    assert completed.count((True, True)) == 2
+
+
+def _save_stream_fixture(path, state, fmt, *, legacy):
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    fields = adapter.OptimizerState._fields
+    with patch.object(
+        adapter.OptimizerState, "_fields", _ordered_fields(fields, interleaved=legacy)
+    ):
+        MegatronCheckpointer.save(
+            path,
+            state,
+            checkpoint_format=fmt,
+            **({"max_shard_size": 1024} if fmt == "hf" else {}),
+        )
+
+
+def _check_streaming_matrix(root, groups):
+    for fmt in FORMATS:
+        path = root / f"windows-{fmt}"
+        _save_stream_fixture(path, _native_state(groups[2]), fmt, legacy=False)
+        for tp in (1, 2, 4):
+            _check_matrix_target(path, groups[tp], tp, True, wide=True)
+        _check_matrix_target(path, groups[2], 2, True, wide=True, alias_fp32=False)
+
+    for fmt in ("safetensors", "dcp"):
+        path = root / f"valid-legacy-{fmt}"
+        _save_stream_fixture(path, _native_state(groups[2]), fmt, legacy=True)
+        _check_matrix_target(path, groups[2], 2, True, wide=True)
+
+
+def _storage_fault(root, path, fmt, groups, *, loading):
+    from gdtensor_conn.access import StorageDataAccessor
+
+    original = StorageDataAccessor._file_offset
+    hits = 0
+    fired = False
+
+    def faulty(self, rng):
+        nonlocal hits, fired
+        file = self.index.files[rng.file_path]
+        index = bisect_right(file.starts, rng.contiguous_payload_offset) - 1
+        key = file.slots[index].pos.tensor_id
+        selected = (
+            get_rank() == 0 and key.removeprefix("optimizer.") == "state.row.main_param"
+        )
+        hits += int(selected)
+        if selected and hits == 2:
+            fired = True
+            raise OSError("injected optimizer storage fault")
+        return original(self, rng)
+
+    message = "injected optimizer storage fault" if get_rank() == 0 else "another rank"
+    with (
+        patch.object(StorageDataAccessor, "_file_offset", faulty),
+        pytest.raises(RuntimeError, match=message),
+    ):
+        if loading:
+            MegatronCheckpointer.load(path, _native_state(groups, offset=12))
+        else:
+            dst = root / f"storage-fault-{fmt}"
+            MegatronCheckpointer.save(dst, _native_state(groups), checkpoint_format=fmt)
+    assert fired == (get_rank() == 0)
+    barrier()
+
+
+def _packing_fault(path, groups, *, loading, interrupt=False):
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    stream = adapter.StreamingMegatronOptimizerAccessor
+    original_pack = stream._input
+    original_exchange = stream._exchange_round
+    rounds = 0
+    failed = False
+    failure = KeyboardInterrupt if interrupt else MemoryError
+
+    def exchange(self, *args):
+        nonlocal rounds
+        rounds += 1
+        return original_exchange(self, *args)
+
+    def faulty(self, *args):
+        nonlocal failed
+        if get_rank() == 0 and rounds == 2:
+            failed = True
+            raise failure("injected round-two packing fault")
+        return original_pack(self, *args)
+
+    message = "injected round-two packing fault" if get_rank() == 0 else "another rank"
+    error = KeyboardInterrupt if interrupt and get_rank() == 0 else RuntimeError
+    with (
+        patch.object(stream, "_exchange_round", exchange),
+        patch.object(stream, "_input", faulty),
+        pytest.raises(error, match=message),
+    ):
+        if loading:
+            MegatronCheckpointer.load(path, _native_state(groups, offset=12))
+        else:
+            MegatronCheckpointer.save(path, _native_state(groups))
+    assert failed == (get_rank() == 0)
+    assert rounds == 2
+    barrier()
+
+
+def _session_fault(path, fmt, groups, *, publishing):
+    from gdcp import backend, desc, hf
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdtensor_conn.iobackend import FileIO
+
+    stream = adapter.StreamingMegatronOptimizerAccessor
+    original_arm = stream._gdcp_arm
+    arms = 0
+
+    def arm(self):
+        nonlocal arms
+        arms += 1
+        original_arm(self)
+
+    def selected(path):
+        return get_rank() == 0 and (fmt == "hf" or "optimizer" in Path(path).parts)
+
+    real_create = FileIO.create_staging
+
+    def create(self, path, size):
+        if selected(path):
+            raise OSError("injected optimizer session fault")
+        return real_create(self, path, size)
+
+    def publish(self):
+        if selected(self.root):
+            raise OSError("injected optimizer session fault")
+        return original(self)
+
+    def write_metadata(path, data):
+        if Path(path).name == ".metadata" and selected(path):
+            raise OSError("injected optimizer session fault")
+        return original(path, data)
+
+    if not publishing:
+        owner, method, fault = FileIO, "create_staging", create
+    elif fmt == "dcp":
+        owner, method, fault = desc, "atomic_write", write_metadata
+    else:
+        owner = hf._HFSaveSession if fmt == "hf" else backend._CoordinatedSaveSession
+        method, fault = "_after_barrier", publish
+    original = getattr(owner, method)
+    message = "injected optimizer session fault" if get_rank() == 0 else "another rank"
+    with (
+        patch.object(owner, method, fault),
+        patch.object(stream, "_gdcp_arm", arm),
+        pytest.raises(RuntimeError, match=message),
+    ):
+        MegatronCheckpointer.save(path, _native_state(groups), checkpoint_format=fmt)
+    assert arms == int(publishing)
+    assert not path.exists()
+    barrier()
+
+
+def _alias_mismatch(root, fmt, groups, *, legacy):
+    source = _native_state(groups, alias=False)
+    if get_rank() == 0:
+        row = source["model"].module.row
+        child = next(
+            c
+            for c in source["optimizer"].chained_optimizers
+            if row in c.model_param_group_index_map
+        )
+        child._get_main_param_and_optimizer_states(row)["param"][0] = -0.0
+    path = root / f"mismatch-{fmt}-{legacy}"
+    _save_stream_fixture(path, source, fmt, legacy=legacy)
+    target = _native_state(groups, offset=8, lr=0.2)
+    children = target["optimizer"].chained_optimizers
+    before = []
+    for child in children:
+        state = child.optimizer.state_dict()
+        state["state"] = {
+            index: {field: tensor.clone() for field, tensor in slots.items()}
+            for index, slots in state["state"].items()
+        }
+        before.append(state)
+    masters = (
+        child._get_main_param_and_optimizer_states(parameter)["param"]
+        for child in children
+        for parameter in child.model_param_group_index_map
+        if parameter.dtype == torch.bfloat16
+    )
+    detached = [(master, master.clone()) for master in masters]
+
+    error = ValueError if get_rank() == 0 else RuntimeError
+    message = (
+        "row: checkpoint FP32 model and optimizer main_param disagree"
+        if get_rank() == 0
+        else "FP32 main_param validation"
+    )
+    with pytest.raises(error, match=message):
+        MegatronCheckpointer.load(path, target)
+
+    torch.testing.assert_close(
+        target["model"].module.state_dict(),
+        source["model"].module.state_dict(),
+        atol=0,
+        rtol=0,
+    )
+    assert not torch.signbit(target["model"].module.row[0, 0])
+    for child, previous in zip(children, before, strict=True):
+        torch.testing.assert_close(
+            child.optimizer.state_dict(), previous, atol=0, rtol=0
+        )
+        assert child.grad_scaler.scale.item() == 2
+        assert child.optimizer.param_groups[0]["lr"] == 0.2
+    assert detached
+    for master, previous in detached:
+        torch.testing.assert_close(master, previous, atol=0, rtol=0)
+
+
+def run_streaming_faults(root, groups, tp_groups):
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    with patch.object(adapter, "_WINDOW_BUDGET", 64):
+        for fmt in FORMATS:
+            _format_faults(root, fmt, groups, tp_groups)
+        _packing_fault(root / "fault-source-safetensors", tp_groups, loading=True)
+        _packing_fault(root / "packing-save", groups, loading=False)
+        _packing_fault(
+            root / "packing-interrupt", groups, loading=False, interrupt=True
+        )
+
+
+def _format_faults(root, fmt, groups, tp_groups):
+    path = root / f"fault-source-{fmt}"
+    MegatronCheckpointer.save(path, _native_state(tp_groups), checkpoint_format=fmt)
+    for loading in (False, True):
+        _storage_fault(root, path, fmt, tp_groups, loading=loading)
+    for publishing in (False, True):
+        _session_fault(
+            root / f"session-fault-{fmt}-{publishing}",
+            fmt,
+            groups,
+            publishing=publishing,
+        )
+    for legacy in (False, True):
+        _alias_mismatch(root, fmt, groups, legacy=legacy)
 
 
 def run_real(root):
@@ -883,12 +1507,30 @@ if __name__ == "__main__":
         backend = "nccl"
     else:
         backend = "gloo"
+    timeout = (
+        timedelta(seconds=30)
+        if sys.argv[2] in ("meta", "streaming", "streaming-faults")
+        else None
+    )
     init_process_group(
-        backend, init_method=(root / "store").as_uri(), rank=rank, world_size=world_size
+        backend,
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timeout,
     )
     try:
         if backend == "nccl":
             run_real(root)
+        elif sys.argv[2] == "streaming-faults":
+            run_streaming_faults(
+                root,
+                parallel_groups(1, timeout=timeout),
+                parallel_groups(2, timeout=timeout),
+            )
+        elif sys.argv[2] in ("meta", "streaming"):
+            groups = {tp: parallel_groups(tp, timeout=timeout) for tp in (1, 2, 4)}
+            (run_meta if sys.argv[2] == "meta" else run_streaming)(root, groups)
         elif world_size == 2:
             run_two_rank_regressions(root, parallel_groups(1))
         else:

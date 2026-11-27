@@ -145,6 +145,36 @@ model-only load with an active `DistributedOptimizer`, call
 `optimizer.reload_model_params()` before training to refresh the FP32 masters
 of BF16 or FP16 parameters.
 
+For training-state saves and loads with a `data_accessor` factory, every
+optimizer master and moment tensor must be on the meta device. The factory
+receives model and optimizer requests and supplies the payload bytes in
+the requests' packed local order. Optimizer requests use canonical DP
+shards, which can differ from the live Megatron shards. GDCP rejects CPU
+and CUDA optimizer tensors before invoking the factory. Save requires
+concrete step and grad scaler values. Loading into a meta optimizer restores
+its metadata and CPU step scalars, while the factory receives the tensor bytes.
+
+Native optimizer I/O exchanges bounded windows of canonical DP shards. Its
+temporary host payload memory is `O(W + largest_single_shard)`, with a
+256 MiB window budget `W`, plus up to `2 * W` of transport send/receive scratch
+on the exchange device (GPU for NCCL, host for Gloo). GDTensor also copies one
+plan range at a time into Python bytes.
+Including that copy, the host bound is `O(W + largest_piece)` (plus `2 * W`
+under Gloo), where `largest_piece` is the larger of the largest local canonical
+shard and the largest plan range.
+Wait for the save to complete before calling `optimizer.step()`.
+
+Load writes the model first, then validates FP32 masters that alias model
+parameters before updating optimizer slots. If an aliased master disagrees,
+the model contains the loaded values and the optimizer slots, groups, and
+scaler retain their previous state. A later I/O failure can leave partial
+tensor updates. Schema version 1 remains supported. Older checkpoints with
+interleaved FP32 masters and moments spool mutable canonical windows to a local
+temporary file (`GDCP_MEGATRON_SPOOL_DIR`, defaulting to `TMPDIR`; ensure it
+points to disk rather than RAM-backed `tmpfs` for large models) until
+validation passes. A crash or interrupt inside an in-flight collective relies
+on process-group timeouts to release peer ranks.
+
 Unsupported features include PP, EP, CP, MoE, GTP rematerialization,
 Megatron FSDP, non-`None` TransformerEngine `_extra_state`, TE/Apex FusedAdam,
 precision-aware optimizers, `hf_dtype`, native HF/DCP and Megatron's native

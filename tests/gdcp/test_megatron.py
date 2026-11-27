@@ -1,5 +1,6 @@
 """Megatron facade validation, TP/DP geometry and Gloo checkpoint coverage."""
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -7,6 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -88,6 +90,83 @@ def test_megatron_canonical_intervals(layout):
             assert elements(optimizer, t * dp + d) == packed[start:end]
 
 
+@pytest.mark.parametrize("loading", [False, True])
+def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
+    torch = pytest.importorskip("torch")
+    from gdcp import DataAccessorRequest
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdcp.state import RankContext
+    from gdtensor.builder import Err, Ok
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("single-DP-rank optimizer invoked a collective")
+
+    class NoCollectives:
+        def vote(self, ok: bool) -> bool:
+            unexpected()
+            return ok
+
+        def wait(self) -> None:
+            unexpected()
+
+    monkeypatch.setattr(adapter, "_WINDOW_BUDGET", 4)
+    monkeypatch.setattr(adapter, "all_to_all_single", unexpected)
+    tensors = {key: torch.zeros(2) for key in ("first", "last")}
+    optimizer = SimpleNamespace(
+        topology=SimpleNamespace(dp_rank=0, dp_size=1),
+        ctx=RankContext(0, 2, NoCollectives()),
+        transport=(None, torch.device("cpu")),
+        local={
+            key: SimpleNamespace(fields={"main_param": tensor})
+            for key, tensor in tensors.items()
+        },
+        transfers=lambda key, *_: [adapter.Transfer(key, 0, 0, 0, 0, 2)],
+        target=lambda field: tensors[field.name],
+        is_alias=lambda field: False,
+        has_aliased=False,
+    )
+    fields = {
+        key: adapter.OptimizerField(key, "main_param", 2, 2, 2) for key in tensors
+    }
+    request = DataAccessorRequest(
+        "optimizer",
+        "load" if loading else "save",
+        {key: torch.empty_like(value, device="meta") for key, value in tensors.items()},
+        dict.fromkeys(tensors, ((0, 8),)),
+        lambda _key, offset, _size: offset,
+    )
+    stream = adapter.StreamingMegatronOptimizerAccessor(
+        cast(adapter.OptimizerState, optimizer), fields, request
+    )
+    access = stream.write_from_buffer if loading else stream.read_to_buffer
+    first, last = (
+        SimpleNamespace(global_tensor_id=key, global_tensor_offset=0, size=8)
+        for key in tensors
+    )
+
+    def callback(ptr, size):
+        assert size == 8
+        if loading:
+            ctypes.memset(ptr, 0, size)
+        return Ok(None)
+
+    stream.finish()
+    stream._gdcp_abort()
+    assert type(access(first, callback)) is Err
+    stream._gdcp_prepare_order(["last", "first"])
+    stream._gdcp_prepare_order(["first", "last"])
+    stream._gdcp_arm()
+    with pytest.raises(RuntimeError, match="cannot reorder"):
+        stream._gdcp_prepare_order(["last", "first"])
+    assert type(access(first, callback)) is Ok
+    assert type(access(last, callback)) is Ok
+    assert type(access(first, callback)) is Err
+    stream._gdcp_drain()
+    stream.finish()
+    stream._gdcp_abort()
+    assert type(access(last, callback)) is Err
+
+
 def test_megatron_single_rank_rejections(tmp_path):
     torch = pytest.importorskip("torch")
     model = torch.nn.Linear(2, 2)
@@ -95,12 +174,6 @@ def test_megatron_single_rank_rejections(tmp_path):
     with pytest.raises(NotImplementedError, match="DistributedOptimizer"):
         MegatronCheckpointer.save(
             path, {"model": model, "optimizer": torch.optim.AdamW(model.parameters())}
-        )
-    with pytest.raises(NotImplementedError, match="data_accessor"):
-        MegatronCheckpointer.save(
-            path,
-            {"model": model, "optimizer": object()},
-            data_accessor=lambda request: request,
         )
     for axis in ("pp", "ep", "cp", "gtp_remat", "expt_gtp_remat"):
         setattr(model, f"{axis}_size", 2)
@@ -335,6 +408,17 @@ def test_megatron_two_rank_gloo_regressions(tmp_path):
     _run_worker(tmp_path, world_size=2)
 
 
+@pytest.mark.parametrize(
+    ("mode", "world_size"),
+    [("meta", 4), ("streaming", 4), ("streaming-faults", 4)],
+)
+def test_megatron_phase3_gloo(tmp_path, mode, world_size):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("PyTorch requires Gloo for the CPU exchange test")
+    _run_worker(tmp_path, mode, world_size=world_size)
+
+
 def test_real_megatron_gpt(tmp_path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("megatron.core")
@@ -352,3 +436,215 @@ def test_real_megatron_gpt_2gpu(tmp_path):
             "Megatron-Core 0.20.1 DistributedOptimizer requires two CUDA devices with NCCL"
         )
     _run_worker(tmp_path, "real", world_size=2)
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_admit_arm_rank_local_failure_no_vote_shift(loading):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gdcp import core
+    from gdcp.state import RankContext
+    from gdtensor_conn.coord import ThreadCoordinator
+
+    coordinator = ThreadCoordinator(2, timeout=5)
+    disarmed = []
+
+    class FakeAccessor:
+        def __init__(self, rank):
+            self.rank = rank
+            self.armed = False
+
+        def _gdcp_arm(self):
+            if self.rank == 0:
+                raise MemoryError("injected arm failure")
+            self.armed = True
+
+        def _gdcp_disarm(self):
+            if self.armed:
+                self.armed = False
+                disarmed.append(self.rank)
+
+        def _gdcp_abort(self):
+            if self.armed:
+                raise AssertionError("disarmed accessor must not cast an abort vote")
+
+    def run(rank):
+        ctx = RankContext(rank, 2, coordinator)
+        accessor = FakeAccessor(rank)
+        expected = MemoryError if rank == 0 else RuntimeError
+        with pytest.raises(expected):
+            core._admit_arm(ctx, accessor)
+        accessor._gdcp_abort()
+        # A following vote confirms both ranks remain synchronized.
+        assert coordinator.vote(True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+    assert disarmed == [1]
+
+
+def test_dcp_begin_save_rank0_unlink_failure_no_deadlock(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    from gdcp import core
+    from gdcp.adapters import dcp
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdcp.state import CheckpointState, Component, RankContext
+    from gdtensor.builder import (
+        ArrangedMesh,
+        DTensorTable,
+        Err,
+        GlobalTensorMeta,
+        NaiveDTensor,
+        NamedDTensor,
+        Replicate,
+    )
+    from gdtensor.tag import WorldSize
+    from gdtensor_conn.coord import ThreadCoordinator
+
+    real_unlink = Path.unlink
+
+    def faulty_unlink(self, missing_ok=False):
+        if self.name == ".metadata":
+            raise PermissionError("injected .metadata unlink error")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", faulty_unlink)
+    coordinator = ThreadCoordinator(2, timeout=5)
+    weight = torch.arange(4, dtype=torch.float32)
+
+    def run(rank):
+        ctx = RankContext(rank, 2, coordinator)
+        table = DTensorTable(
+            [
+                NamedDTensor(
+                    "weight",
+                    NaiveDTensor(
+                        GlobalTensorMeta([4], "F32", 4),
+                        [Replicate()],
+                        ArrangedMesh(WorldSize(2)),
+                    ),
+                )
+            ]
+        )
+        state = CheckpointState(
+            components=[
+                Component("model", table, TorchAccessor({"weight": weight}, {}))
+            ]
+        )
+        result = core.save(
+            tmp_path / "ckpt",
+            state,
+            ctx,
+            policy=dcp.DcpPolicy(),
+            backend=dcp.DcpBackend(),
+        )
+        assert type(result) is Err
+        assert coordinator.vote(True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+
+
+def test_agree_reports_allows_differing_tp_intervals_on_load():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdtensor.builder import Replicate
+
+    param = torch.nn.Parameter(torch.zeros(8, dtype=torch.float32))
+    parameters = {"norm": param}
+    layouts = {"norm": ([8], Replicate())}
+    cells = {(0, 0): 0, (0, 1): 1, (1, 0): 2, (1, 1): 3}
+    splits = {0: (0, 3), 1: (3, 8), 2: (0, 4), 3: (4, 8)}
+    reports = []
+    for rank in range(4):
+        start, end = splits[rank]
+        shard = adapter.ShardRecord(
+            0, 0, start, end, {"main_param": torch.float32}, None, False
+        )
+        reports.append(
+            (
+                {"norm": shard},
+                [[{"lr": 1e-3}]],
+                [None],
+                ["AdamW"],
+                {"norm"},
+                (None, "cpu"),
+            )
+        )
+    topology = SimpleNamespace(tp_rank=0, dp_rank=0, tp_size=2, dp_size=2)
+    with pytest.raises(ValueError, match="different DP shard intervals"):
+        adapter._agree_reports(
+            reports[0], reports, cells, False, parameters, layouts, topology, False
+        )
+    records, *_ = adapter._agree_reports(
+        reports[0], reports, cells, True, parameters, layouts, topology, False
+    )
+    assert [(r["norm"].start, r["norm"].end) for r in records] == [(0, 3), (3, 8)]
+
+
+def test_meta_grad_scaler_loads_concrete_cpu_scalar():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    class MetaScaler:
+        def __init__(self):
+            self.scale = torch.empty((1,), dtype=torch.float32, device="meta")
+            self.loaded = None
+
+        def state_dict(self):
+            return {"scale": self.scale, "growth_tracker": 0}
+
+        def load_state_dict(self, state):
+            self.loaded = state
+
+    scaler = MetaScaler()
+    with pytest.raises(ValueError, match="grad_scaler must be concrete"):
+        adapter._portable(scaler.state_dict(), "grad_scaler")
+    structure = adapter._portable(scaler.state_dict(), "grad_scaler", allow_meta=True)
+    assert structure == {"scale": None, "growth_tracker": 0}
+
+    child = SimpleNamespace(
+        optimizer=SimpleNamespace(param_groups=[]), grad_scaler=scaler
+    )
+    adapter._restore_child(child, [], {"scale": 64.0, "growth_tracker": 3})
+    assert scaler.loaded is not None
+    assert scaler.loaded["scale"].device.type == "cpu"
+    assert scaler.loaded["scale"].shape == (1,)
+    assert scaler.loaded["scale"].dtype == torch.float32
+    assert scaler.loaded["scale"].item() == 64.0
+    assert scaler.loaded["growth_tracker"] == 3
+
+
+def test_fields_orders_aliased_fp32_masters_first():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    opt = object.__new__(adapter.OptimizerState)
+    opt.parameters = {
+        "a_non_aliased": torch.nn.Parameter(torch.zeros(4, dtype=torch.float32)),
+        "z_aliased": torch.nn.Parameter(torch.zeros(4, dtype=torch.float32)),
+    }
+    opt.aliased_names = {"z_aliased"}
+    opt.topology = SimpleNamespace(dp_size=1, dp_rank=0)
+    schema = {
+        "parameters": {
+            name: {"fields": {"exp_avg": "F32", "main_param": "F32"}, "step": 1}
+            for name in opt.parameters
+        }
+    }
+    fields = opt._fields(schema, loading=True)
+    keys = list(fields)
+    assert keys[0] == "state.z_aliased.main_param"
+    _, _, legacy_order = adapter._window_plan(
+        keys,
+        fields,
+        lambda field: (
+            field.field == adapter._MASTER and field.name in opt.aliased_names
+        ),
+        64,
+        64,
+    )
+    assert legacy_order is False

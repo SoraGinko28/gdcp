@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import struct
+from collections import defaultdict
 from dataclasses import replace
 from functools import partial
 from math import prod
@@ -141,30 +142,94 @@ class _CombinedAccessor(DTensorDataAccessor):
         self.routes = routes
         self._observe = observe
         self._active: DTensorDataAccessor | None = None
+        self._writing = False
+        self._finished = False
+        self._children = tuple(
+            {id(accessor): accessor for accessor, _key in routes.values()}.values()
+        )
 
-    def _finish(self, accessor):
-        getattr(accessor, "finish", lambda: None)()
+    def _gdcp_prepare_order(self, combined_tensor_ids):
+        orders = defaultdict(list)
+        for combined_key in combined_tensor_ids:
+            accessor, key = self.routes[combined_key]
+            orders[id(accessor)].append(key)
+        for accessor in self._children:
+            getattr(accessor, "_gdcp_prepare_order", lambda _ids: None)(
+                orders[id(accessor)]
+            )
+
+    def _pause_active(self):
+        accessor = self._active
+        getattr(accessor, "_gdcp_pause", getattr(accessor, "finish", lambda: None))()
         if self._observe is not None:
             self._observe()
 
     def _call(self, method, rng, callback):
         accessor, key = self.routes[rng.global_tensor_id]
         if self._active is not accessor:
-            self._finish(self._active)
+            self._pause_active()
             self._active = accessor
+        self._finished = False
         return getattr(accessor, method)(replace(rng, global_tensor_id=key), callback)
 
     def read_to_buffer(self, global_range, read_to_buffer):
         return self._call("read_to_buffer", global_range, read_to_buffer)
 
     def write_from_buffer(self, global_range, write_from_buffer):
+        self._writing = True
         return self._call("write_from_buffer", global_range, write_from_buffer)
 
-    def finish(self):
-        accessors = {id(accessor): accessor for accessor, _key in self.routes.values()}
-        for accessor in accessors.values():
-            self._finish(accessor)
+    def _gdcp_needs_arm(self):
+        return any(hasattr(accessor, "_gdcp_arm") for accessor in self._children)
+
+    def _gdcp_arm(self):
+        for accessor in self._children:
+            getattr(accessor, "_gdcp_arm", lambda: None)()
+
+    def _gdcp_disarm(self):
         self._active = None
+        for accessor in self._children:
+            getattr(accessor, "_gdcp_disarm", lambda: None)()
+
+    def _gdcp_drain(self):
+        for accessor in self._children:
+            self._drain_child(accessor)
+
+    def _drain_child(self, accessor):
+        drain = getattr(accessor, "_gdcp_drain", None)
+        if drain is None:
+            return
+        # A rank can have no optimizer ranges, yet own native master shards.
+        # Flush the last model tensor before that rank joins optimizer exchange.
+        if self._writing and self._active is not None and self._active is not accessor:
+            self._pause_active()
+            self._active = None
+        drain()
+
+    def _gdcp_abort(self):
+        self._active = None
+        for accessor in self._children:
+            getattr(accessor, "_gdcp_abort", lambda: None)()
+
+    def _gdcp_take_validation_error(self):
+        errors = [
+            getattr(accessor, "_gdcp_take_validation_error", lambda: None)()
+            for accessor in self._children
+        ]
+        return next((error for error in errors if error is not None), None)
+
+    def finish(self):
+        if self._finished:
+            return
+        for accessor in self._children:
+            self._finish_child(accessor)
+        self._active = None
+        self._finished = True
+
+    def _finish_child(self, accessor):
+        getattr(accessor, "finish", lambda: None)()
+        if self._observe is not None:
+            self._observe()
 
 
 def _combined_entry(component, named, available):
@@ -389,7 +454,12 @@ def _save_io(ctx, combined, compute, storage):
     try:
         result = core._rank_save(ctx, compute, storage)
         _raise_io_interrupt(storage)
+        if type(result) is Err:
+            getattr(combined.accessor, "_gdcp_abort", lambda: None)()
         return result
+    except BaseException:
+        getattr(combined.accessor, "_gdcp_abort", lambda: None)()
+        raise
     finally:
         _finish_accessor(combined)
 

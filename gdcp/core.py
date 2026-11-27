@@ -30,6 +30,7 @@ from gdtensor.io import (
     rank_load_files,
     rank_save,
 )
+from gdtensor.session import StorageSaveSession
 from gdtensor_conn._geometry import _mesh, naive_of, owned_intervals
 
 from . import _hdfs, desc
@@ -217,11 +218,9 @@ def _compute_view(component, tensor_ids=None):
     if tensor_ids is not None:
         entries = {named.global_tensor_id: named for named in table.named_d_tensors}
         table = DTensorTable([entries[key] for key in tensor_ids])
-    return ComputeDTensorsView(
-        [named.global_tensor_id for named in table.named_d_tensors],
-        table,
-        component.accessor,
-    )
+    tensor_ids = [named.global_tensor_id for named in table.named_d_tensors]
+    getattr(component.accessor, "_gdcp_prepare_order", lambda _ids: None)(tensor_ids)
+    return ComputeDTensorsView(tensor_ids, table, component.accessor)
 
 
 def _prepare_save(path, state, agreement, policy, backend):
@@ -270,28 +269,103 @@ def _initialize_directories(root, names):
         seen[identity] = name
 
 
+class _AccessorSaveSession(StorageSaveSession):
+    def __init__(self, session, accessor):
+        self.session = session
+        self.accessor = accessor
+
+    def get_file_offset(self, pos):
+        return self.session.get_file_offset(pos)
+
+    def init_data_accessor(self):
+        return self.session.init_data_accessor()
+
+    def commit(self):
+        # Complete accessor collectives before the storage session starts its
+        # commit votes. A peer may have reached abort while copying a range.
+        try:
+            getattr(self.accessor, "_gdcp_drain", lambda: None)()
+        except Exception as exc:
+            self._abort_after_drain_failure()
+            return _error("save drain", exc)
+        except BaseException:
+            self._abort_after_drain_failure()
+            raise
+        return self.session.commit()
+
+    def _abort_after_drain_failure(self):
+        try:
+            self.abort()
+        except BaseException as exc:
+            _LOG.warning("session abort failed after save drain: %s", exc)
+
+    def abort(self):
+        try:
+            getattr(self.accessor, "_gdcp_abort", lambda: None)()
+        finally:
+            result = self.session.abort()
+        return result
+
+
+def _admit_arm(ctx, accessor):
+    """Collectively arm an accessor so a rank-local arm failure never shifts votes."""
+    arm = getattr(accessor, "_gdcp_arm", None)
+    if arm is None or not getattr(accessor, "_gdcp_needs_arm", lambda: True)():
+        return
+    error = None
+    try:
+        arm()
+    except BaseException as exc:
+        error = exc
+    ok = error is None
+    if ctx.coordinator is not None:
+        ok = ctx.coordinator.vote(ok)
+    if ok:
+        return
+    getattr(accessor, "_gdcp_disarm", lambda: None)()
+    if error is not None:
+        raise error
+    raise RuntimeError("another rank failed to arm checkpoint accessor")
+
+
 def _rank_save(ctx, compute, storage):
     coordinator = ctx.coordinator
-    if coordinator is None:
-        return rank_save(ctx.rank, compute, storage)
     begin_save = storage.begin_save
+    accessor = compute.data_accessor
     entered = False
 
     def begin(view, rank):
         nonlocal entered
         entered = True
-        if not coordinator.vote(True):
+        if coordinator is not None and not coordinator.vote(True):
             return _error(
                 "save plan", ValueError("another rank failed to plan its save")
             )
-        return begin_save(view, rank)
+        assert begin_save is not None
+        # begin_save is collectively agreed by all backends before arming.
+        result = begin_save(view, rank)
+        if type(result) is Err:
+            return result
+        raw_session = result.value
+        try:
+            _admit_arm(ctx, accessor)
+        except Exception as exc:
+            raw_session.abort()
+            return _error("arm save accessor", exc)
+        except BaseException:
+            raw_session.abort()
+            raise
+        return Ok(_AccessorSaveSession(raw_session, accessor))
 
     try:
         assert begin_save is not None
         return rank_save(ctx.rank, compute, replace(storage, begin_save=begin))
+    except BaseException:
+        getattr(accessor, "_gdcp_abort", lambda: None)()
+        raise
     finally:
         # A rank can fail to build or validate its plan before begin_save.
-        if not entered:
+        if not entered and coordinator is not None:
             coordinator.vote(False)
 
 
@@ -315,6 +389,8 @@ def _save_one(agreement, compute, storage):
             return _require(storage.begin_save(storage, ctx.rank)).commit()
         return Ok(None)
     result = _rank_save(ctx, compute, storage)
+    if type(result) is Err:
+        getattr(compute.data_accessor, "abort", lambda: None)()
     _raise_io_interrupt(storage)
     if type(result) is Ok:
         agreement.observe()
@@ -963,10 +1039,30 @@ def _load_rank_blob(name, files, rank, saved_world):
 def _load_one(ctx, compute, storage):
     if not storage.physical_layout.tensor_entries:
         return Ok(None)
-    result = rank_load(ctx.rank, compute, storage)
-    _raise_io_interrupt(storage)
-    if type(result) is Ok:
-        getattr(compute.data_accessor, "finish", lambda: None)()
+    accessor = compute.data_accessor
+    abort = getattr(accessor, "_gdcp_abort", lambda: None)
+    take_validation_error = getattr(
+        accessor, "_gdcp_take_validation_error", lambda: None
+    )
+    try:
+        _admit_arm(ctx, accessor)
+        result = rank_load(ctx.rank, compute, storage)
+        _raise_io_interrupt(storage)
+        if type(result) is Ok:
+            getattr(accessor, "_gdcp_drain", lambda: None)()
+            getattr(accessor, "finish", lambda: None)()
+    except BaseException as exc:
+        abort()
+        if (
+            isinstance(exc, Exception)
+            and (error := take_validation_error()) is not None
+        ):
+            raise _Failure(_LoadValidationError(error)) from exc
+        raise
+    if type(result) is Err:
+        abort()
+        if (error := take_validation_error()) is not None:
+            raise _Failure(_LoadValidationError(error))
     return result
 
 
