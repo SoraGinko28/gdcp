@@ -120,13 +120,18 @@ tensor (TP), pipeline (PP), data (DP), context (CP), and expert parallelism
 (EP, expert tensor parallelism or ETP, and expert data parallelism or EDP) on
 `megatron-core==0.20.1`. Pass one model or a list or tuple of local model
 chunks for virtual pipeline parallelism (VPP). For training-state
-checkpoints, every PP stage must supply a `DistributedOptimizer` or a
-`ChainedOptimizer` of distributed optimizers using PyTorch Adam or AdamW.
+checkpoints, every PP stage supplies a `DistributedOptimizer`,
+`Float16OptimizerWithFloat16Params`, `FP32Optimizer`, or a
+`ChainedOptimizer` wrapping these optimizers. All active children use PyTorch
+Adam or AdamW. A chain uses either distributed children or replicated children
+throughout. Use WORLD-aligned Megatron parameter groups across the checkpoint
+group, including empty local groups on stages without expert parameters.
 Pass picklable per-rank state in `extra_state`. Every rank in the checkpoint
 group participates.
 
 The adapter unwraps each `DDP(Float16Module(GPTModel))` chunk and synchronizes
-pending parameter gathers on its outer DDP wrapper. It uses each transformer
+pending distributed-optimizer parameter gathers on its outer DDP wrapper.
+It uses each transformer
 layer's global number for parameters and buffers, so the same model can be
 restored in place across different PP and VPP layouts, including uneven
 stages. Dense parameters use the PP × TP × (DP × CP) grid. Routed experts use
@@ -158,6 +163,18 @@ same target group must agree on training options. Saved children that feed
 the same target child must agree on optimizer class, grad scaler state, and
 Adam step.
 
+Distributed optimizers support `num_distributed_optimizer_instances > 1`.
+Megatron must divide each participating DP × CP or EDP group into equal,
+ordered, contiguous intra-instance groups. If EDP equals the instance count, each
+instance has a full copy of its local experts. GDCP checks the optimizer
+copies across instances and uses the same global tensors for every instance
+count. A checkpoint can move in either direction between instance counts or
+between distributed and replicated optimizers, including when TP, PP, EP,
+ETP, or DP changes (moving between `DistributedOptimizer` and `FP32Optimizer`
+requires `grad_scaler=None` on both sides). The target grad scaler must have a compatible structure.
+For `ConstantGradScaler`, configure the same fixed loss scale on both sides.
+Megatron-Core's constant scaler exposes an empty state dictionary.
+
 Keep the padded vocabulary size and parameter aliases the same on save and
 load. A GPT tied embedding uses the same checkpoint key on PP=1 and on the
 first and last stages of PP>1. The adapter checks the endpoint copies and
@@ -175,23 +192,35 @@ the latest committed step. `allow_divergent_model_replicas=True` skips model
 replica checks on save while retaining optimizer replica checks. HDFS saves
 require a single writer per physical file. A PP layout that routes shards
 from multiple stages into one file is rejected before upload. After a
-model-only load with an active `DistributedOptimizer`, call
+model-only load with an active mixed-precision optimizer, call
 `optimizer.reload_model_params()` before training to refresh the FP32 masters
 of BF16 or FP16 parameters.
 
 For training-state saves and loads with a `data_accessor` factory, every
-optimizer master and moment tensor must be on the meta device. The factory
+optimizer master and moment tensor must be on the meta device. Duck-typed
+stand-ins can expose the same optimizer and group attributes as the
+Megatron wrappers (using exact `torch.optim.Adam` or `torch.optim.AdamW`, and
+consistent `config.use_distributed_optimizer` across non-nested children). A
+stand-in for `FP32Optimizer` omits `grad_scaler` and uses its model parameters
+as the masters in its inner Adam groups. A stand-in for
+`Float16OptimizerWithFloat16Params` also provides `float16_groups`,
+`fp32_from_float16_groups`, and `fp32_from_fp32_groups`. A stand-in for
+`DistributedOptimizer` provides `gbuf_ranges`, `model_param_gbuf_map`,
+`model_param_group_index_map`, `_get_main_param_and_optimizer_states`,
+`_set_main_param_and_optimizer_states`, `data_parallel_group`, and `optimizer`. The factory
 receives model and optimizer requests and supplies the payload bytes in
 the requests' packed local order. Every rank sees the global tensor
 inventory. Keys owned by other PP stages or EP coordinates have zero-element
-meta placeholders and empty ownership. Optimizer requests use canonical
-DP × CP or EDP shards, which can differ from the live Megatron shards. GDCP
+meta placeholders and empty ownership. Distributed optimizer requests use
+canonical intra-instance DP × CP or EDP shards, which can differ from the
+live Megatron shards. Replicated optimizer requests use the full TP-local or
+ETP-local tensors on each owning rank. GDCP
 rejects CPU and CUDA optimizer tensors before invoking the factory. Save requires
 concrete step and grad scaler values. Loading into a meta optimizer restores
 its metadata and CPU step scalars, while the factory receives the tensor bytes.
 
-Optimizer I/O exchanges bounded windows of canonical shards on the dense
-or expert data-parallel communicator for each owner. Its temporary host
+Distributed optimizer I/O exchanges bounded windows of canonical shards on
+the dense or expert intra-instance communicator for each owner. Its temporary host
 payload memory is `O(W + largest_single_shard)`, with a
 256 MiB window budget `W`, plus up to `2 * W` of transport send/receive scratch
 on the exchange device (GPU for NCCL, host for Gloo; CUDA's caching allocator
@@ -200,15 +229,21 @@ plan range at a time into Python bytes.
 Including that copy, the host bound is `O(W + largest_piece)` (plus `2 * W`
 under Gloo), where `largest_piece` is the larger of the largest local canonical
 shard and the largest plan range.
+Replicated optimizer I/O accesses contiguous CPU tensors directly and stages
+CUDA tensors and FP32 alias comparisons in slices bounded by the range and
+the same 256 MiB budget. Save-time replica verification hashes each replicated
+optimizer field in 64 MiB chunks across every participating rank.
 Wait for the save to complete before calling `optimizer.step()`.
 
-Load writes the model first. It validates FP32 masters that alias model
-parameters across all pipeline stages before updating optimizer slots on
-any stage. If an aliased master disagrees, the model contains the loaded
-values and the optimizer slots, groups, and scaler retain their previous
-state. A later I/O failure can leave partial
+With the built-in optimizer accessors, load writes the model first and validates
+FP32 masters that alias model parameters across all pipeline stages before
+updating optimizer slots on any stage. If an aliased master disagrees, the model
+contains the loaded values and the optimizer slots, groups, and scaler retain
+their previous state. When a custom `data_accessor` is supplied, the external
+provider receives model and optimizer writes directly and is responsible for any
+alias protection on shared backing storage. A later I/O failure can leave partial
 tensor updates. Schema version 1 remains supported. Older checkpoints with
-interleaved FP32 masters and moments spool mutable canonical windows to a local
+interleaved FP32 masters and moments spool mutable windows or ranges to a local
 temporary file (`GDCP_MEGATRON_SPOOL_DIR`, defaulting to `TMPDIR`; ensure it
 points to disk rather than RAM-backed `tmpfs` for large models) until
 validation passes. A crash or interrupt inside an in-flight collective relies
@@ -219,8 +254,7 @@ position embedding groups larger than one rank, hierarchical CP, and dense
 and expert GTP rematerialization. Grouped expert implementations
 (`TEGroupedMLP`, `GroupedMLP`, and `InferenceGroupedMLP`) and MoE latent
 projections are not yet supported. The adapter also rejects Megatron FSDP,
-missing or non-distributed optimizers on training-state saves and loads,
-multiple distributed optimizer instances, precision-aware optimizers,
+missing optimizers on training-state saves and loads, precision-aware optimizers,
 non-`None` TransformerEngine `_extra_state`, TE/Apex FusedAdam, `hf_dtype`,
 native HF/DCP, and Megatron's native `dist_ckpt` format.
 

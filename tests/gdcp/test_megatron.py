@@ -227,6 +227,60 @@ def test_megatron_rejects_fused_adam_and_nested_chain(tmp_path):
         MegatronCheckpointer.save(tmp_path, {"model": model, "optimizer": chained})
 
 
+def test_megatron_rejects_unsupported_optimizer_contracts(tmp_path):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+
+    class Lion(torch.optim.AdamW):
+        pass
+
+    class FullyShardedOptimizer:
+        optimizer = torch.optim.AdamW(model.parameters())
+
+    for wrapper, reason in (
+        (
+            SimpleNamespace(optimizer=torch.optim.SGD(model.parameters(), lr=0.1)),
+            "Adam or AdamW",
+        ),
+        (SimpleNamespace(optimizer=Lion(model.parameters())), "Adam or AdamW"),
+        (FullyShardedOptimizer(), "FullyShardedOptimizer"),
+        (
+            SimpleNamespace(
+                optimizer=torch.optim.AdamW(model.parameters()),
+                config=SimpleNamespace(use_precision_aware_optimizer=True),
+            ),
+            "precision-aware optimizer",
+        ),
+    ):
+        with pytest.raises(NotImplementedError, match=reason):
+            MegatronCheckpointer.save(tmp_path, {"model": model, "optimizer": wrapper})
+
+
+def test_megatron_empty_optimizer_chain_round_trips(tmp_path):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+    source = {"model": model, "optimizer": SimpleNamespace(chained_optimizers=[])}
+    target = {
+        "model": torch.nn.Linear(2, 2),
+        "optimizer": SimpleNamespace(chained_optimizers=[]),
+    }
+    MegatronCheckpointer.save(tmp_path, source)
+    MegatronCheckpointer.load(tmp_path, target)
+    torch.testing.assert_close(target["model"].state_dict(), model.state_dict())
+
+
+def test_megatron_optimizer_replica_digest_requires_all_participants():
+    pytest.importorskip("torch")
+    from gdcp.adapters._megatron_optimizer import _check_replica_digests
+
+    key = ("parameter", "exp_avg", 0, 0)
+    _check_replica_digests([{key: b"digest"}, {key: b"digest"}], {key: 2})
+    with pytest.raises(
+        ValueError, match="participant count differs.*parameter.exp_avg"
+    ):
+        _check_replica_digests([{key: b"digest"}, {}], {key: 2})
+
+
 @pytest.mark.parametrize("value", [float("inf"), -float("inf"), float("nan")])
 def test_megatron_rejects_non_finite_optimizer_state(value):
     torch = pytest.importorskip("torch")
@@ -438,8 +492,24 @@ def test_megatron_phase5_gloo(tmp_path, mode, world_size):
         pytest.skip("PyTorch requires Gloo for MoE checkpointing")
     from tests.gdcp.megatron_worker import phase5_gloo_worker
 
+    _spawn_gloo(torch, phase5_gloo_worker, tmp_path, mode, world_size)
+
+
+@pytest.mark.parametrize(
+    ("mode", "world_size"), [("multi-inst", 4), ("wide-inst", 8), ("nondist", 4)]
+)
+def test_megatron_phase6_gloo(tmp_path, mode, world_size):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("PyTorch requires Gloo for Megatron optimizer checkpointing")
+    from tests.gdcp.megatron_worker import phase6_gloo_worker
+
+    _spawn_gloo(torch, phase6_gloo_worker, tmp_path, mode, world_size)
+
+
+def _spawn_gloo(torch, worker, tmp_path, mode, world_size):
     context = torch.multiprocessing.spawn(
-        phase5_gloo_worker,
+        worker,
         (str(tmp_path), world_size, mode),
         nprocs=world_size,
         join=False,
@@ -448,7 +518,7 @@ def test_megatron_phase5_gloo(tmp_path, mode, world_size):
         deadline = monotonic() + 240
         while not context.join(timeout=1):
             if monotonic() > deadline:
-                pytest.fail(f"Megatron MoE {mode} workers timed out")
+                pytest.fail(f"Megatron {mode} workers timed out")
     finally:
         for worker in context.processes:
             if worker.is_alive():
@@ -546,6 +616,30 @@ def test_real_megatron_moe_4gpu(tmp_path, case):
         pytest.skip("Megatron MoE checkpointing requires four CUDA devices with NCCL")
     pytest.importorskip("megatron.core")
     _run_worker(tmp_path, f"real-moe:{case}", timeout=240)
+
+
+@pytest.mark.parametrize(
+    ("family", "variant"),
+    [
+        ("multi-inst", "dense"),
+        ("multi-inst", "moe"),
+        ("nondist", "bf16"),
+        ("nondist", "fp16"),
+        ("nondist", "fp32-moe"),
+    ],
+)
+def test_real_megatron_optimizer_4gpu(tmp_path, family, variant):
+    torch = pytest.importorskip("torch")
+    if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
+        pytest.skip(
+            "set GDCP_RUN_MEGATRON_TESTS=1 to run the Megatron optimizer GPU matrix"
+        )
+    if torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available():
+        pytest.skip(
+            "Megatron optimizer checkpointing requires four CUDA devices with NCCL"
+        )
+    pytest.importorskip("megatron.core")
+    _run_worker(tmp_path, f"real-opt:{family}:{variant}", timeout=480)
 
 
 @pytest.mark.parametrize("loading", [False, True])
@@ -674,7 +768,7 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
             0, 0, start, end, {"main_param": torch.float32}, None, False
         )
         reports.append(
-            (
+            adapter.OptimizerReport(
                 {"norm": shard},
                 [[{"lr": 1e-3}]],
                 [None],
@@ -757,6 +851,7 @@ def test_fields_orders_aliased_fp32_masters_first():
     opt.topology = SimpleNamespace(pp_rank=0, tp_rank=0, dp_cp_size=1, dp_cp_rank=0)
     opt.owners = dict.fromkeys(opt.parameters, (0,))
     opt.domains = dict.fromkeys(opt.parameters, "dense")
+    opt.instances, opt.distributed = 1, True
     schema = {
         "parameters": {
             name: {"fields": {"exp_avg": "F32", "main_param": "F32"}, "step": 1}
@@ -888,7 +983,7 @@ def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
             0, 0, start, end, {"main_param": torch.float32}, None, False
         )
         reports.append(
-            (
+            adapter.OptimizerReport(
                 {name: shard},
                 [[{"lr": 1e-3, "is_expert_parallel": False}]],
                 [None],
@@ -915,3 +1010,65 @@ def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
         reports, cells, expert_cells, False, specs, owners, topology, False
     )
     assert canonical_check == {name}
+
+
+def test_replicated_verify_vote_allocation_failure_does_not_strand_peer():
+    pytest.importorskip("torch")
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdcp.state import RankContext
+    from gdtensor_conn.coord import ThreadCoordinator
+
+    base = ThreadCoordinator(2, timeout=5)
+    failed = [False]
+
+    class FlakyVoteCoordinator:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def vote(self, ok):
+            if self.rank == 0 and not failed[0]:
+                failed[0] = True
+                raise MemoryError("injected vote tensor OOM")
+            return base.vote(ok)
+
+    def run(rank):
+        opt = SimpleNamespace(
+            ctx=RankContext(rank, 2, FlakyVoteCoordinator(rank)),
+            has_aliased=True,
+            legacy_order=lambda *_a: False,
+        )
+        req = SimpleNamespace(mode="load")
+        acc = adapter.ReplicatedMegatronOptimizerAccessor(opt, {}, req, global_fields={})
+        acc._gdcp_prepare_order([])
+        acc._gdcp_arm()
+        expected = MemoryError if rank == 0 else RuntimeError
+        with pytest.raises(expected):
+            try:
+                acc._gdcp_drain()
+            except BaseException:
+                acc._gdcp_abort()
+                raise
+        assert base.vote(True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+
+
+def test_mixed_wrapper_rejects_unmapped_trainable_parameter():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    mapped = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    master = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    unmapped = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    inner = torch.optim.AdamW([{"params": [master, unmapped], "lr": 1e-3}])
+    child = SimpleNamespace(
+        float16_groups=[[mapped]],
+        fp32_from_float16_groups=[[master]],
+        fp32_from_fp32_groups=[[]],
+        optimizer=inner,
+    )
+    with pytest.raises(ValueError, match="missing from wrapper maps"):
+        list(adapter._replicated_parameters(child, inner, "mixed"))

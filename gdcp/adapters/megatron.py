@@ -1,6 +1,6 @@
-"""Megatron model tensors and ZeRO-1 optimizer checkpoints."""
+"""Megatron model tensors and Adam optimizer checkpoints."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ from functools import partial
 from hashlib import sha256
 from importlib import import_module
 from itertools import chain, product
+from math import prod
 from typing import Any, cast
 
 import torch
@@ -30,7 +31,11 @@ from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
 from ..state import CheckpointState, RankContext
 from . import _torch_runtime as runtime
-from ._megatron_optimizer import OptimizerState, StreamingMegatronOptimizerAccessor
+from ._megatron_optimizer import (
+    OptimizerState,
+    ReplicatedMegatronOptimizerAccessor,
+    StreamingMegatronOptimizerAccessor,
+)
 from .access_checks import owned_digest
 
 
@@ -51,6 +56,7 @@ class Topology:
     ep_members: tuple[int, ...]
     etp_members: tuple[int, ...]
     edp_members: tuple[int, ...]
+    optimizer_instances: int | None = None
 
     @property
     def tp_size(self):
@@ -110,10 +116,14 @@ class TensorSpec:
     vocab: bool
     domain: str = "dense"
 
-    def layout(self, owners, mesh, *, optimizer=False):
-        placement = Shard(0) if optimizer and self.local_shape else Replicate()
+    def layout(
+        self, owners, mesh, *, optimizer=False, replica_count=None, distributed=True
+    ):
+        placement = (
+            Shard(0) if optimizer and distributed and self.local_shape else Replicate()
+        )
         axes: list[Replicate | Shard | StridedShard] = [self.tp, placement]
-        if len(owners) > 1:
+        if (len(owners) if replica_count is None else replica_count) > 1:
             axes.insert(0, Replicate())
         dtype = torch.float32 if optimizer else self.dtype
         return NaiveDTensor(
@@ -266,18 +276,18 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
             for attr in size_attrs
         ):
             raise NotImplementedError(f"Megatron {axis.upper()} > 1 is not supported")
-    if any(
-        getattr(
-            getattr(source, "ddp_config", None),
-            "num_distributed_optimizer_instances",
-            1,
-        )
-        > 1
+    instances = [
+        count
         for source in sources
+        if (config := getattr(source, "ddp_config", None)) is not None
+        and (count := getattr(config, "num_distributed_optimizer_instances", None))
+        is not None
+    ]
+    if instances and any(
+        type(count) is not int or count < 1 or count != instances[0]
+        for count in instances
     ):
-        raise NotImplementedError(
-            "multiple Megatron distributed optimizer instances are not supported"
-        )
+        raise ValueError("Megatron DDP configurations disagree on optimizer instances")
 
     groups = {
         axis: _find_group(axis, sources, collections, mpu)
@@ -338,6 +348,7 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
         members["ep"],
         members["etp"],
         members["expt_dp"],
+        instances[0] if instances else None,
     )
     if len(chunks) > 1 and topology.pp_size == 1:
         raise NotImplementedError(
@@ -899,6 +910,14 @@ def _agree_inventory(reports, grid, expert_grid, group_reports, topology, tied, 
     return specs, owners, aliases, meshes
 
 
+def _replica_factor(layout):
+    return prod(
+        size
+        for size, placement in zip(layout.mesh.shape, layout.placements, strict=True)
+        if type(placement) is Replicate
+    )
+
+
 def _component_replicas(component):
     request = component.data_request
     assert request is not None
@@ -906,24 +925,23 @@ def _component_replicas(component):
         key = named.global_tensor_id
         intervals = request.ownership[key]
         layout = runtime.naive_of(named)
-        if intervals and any(
-            size > 1 and type(placement) is Replicate
-            for size, placement in zip(
-                layout.mesh.shape, layout.placements, strict=True
-            )
-        ):
+        if intervals and _replica_factor(layout) > 1:
             yield component, key, intervals, request.tensors[key]
 
 
 def _verify_replicas(components, ctx: RankContext, name: str):
     if ctx.world_size == 1:
         return
+    optimizer_component = None
     if name == "optimizer":
-        accessor = next(
-            (component.accessor for component in components if component.name == name),
-            None,
+        optimizer_component = next(
+            (component for component in components if component.name == name), None
         )
-        if isinstance(accessor, StreamingMegatronOptimizerAccessor):
+        accessor = getattr(optimizer_component, "accessor", None)
+        if isinstance(
+            accessor,
+            (StreamingMegatronOptimizerAccessor, ReplicatedMegatronOptimizerAccessor),
+        ):
             accessor.optimizer.verify_replicas(accessor)
             return
 
@@ -954,9 +972,34 @@ def _verify_replicas(components, ctx: RankContext, name: str):
         ctx, runtime._collective(ctx, report, label="Megatron replica digest")
     )
     first = {}
+    counts = Counter()
     for ownership, value in chain.from_iterable(record.items() for record in reports):
+        counts[ownership] += 1
         if first.setdefault(ownership, value) != value:
             raise ValueError(f"Megatron {name} replica differs for {ownership[0]}")
+    if optimizer_component is not None:
+        _check_accessor_replica_counts(optimizer_component, counts)
+
+
+def _check_accessor_replica_counts(component, counts):
+    factors = {
+        named.global_tensor_id: _replica_factor(runtime.naive_of(named))
+        for named in component.table.named_d_tensors
+    }
+    covered = Counter()
+    for (key, intervals), count in counts.items():
+        if count != factors[key]:
+            raise ValueError(
+                f"Megatron optimizer replica participant count differs for {key}"
+            )
+        covered[key] += sum(end - start for start, end in intervals)
+    for named in component.table.named_d_tensors:
+        key = named.global_tensor_id
+        meta = named.d_tensor.global_tensor_meta
+        if factors[key] > 1 and covered[key] != prod(meta.global_shape) * meta.itemsize:
+            raise ValueError(
+                f"Megatron optimizer replica participant count differs for {key}"
+            )
 
 
 def _validate_request(checkpoint_state, ctx, common_only):
@@ -985,6 +1028,9 @@ def _validate_request(checkpoint_state, ctx, common_only):
     syncs = [
         cast(Callable[..., None], sync)
         if callable(sync := getattr(outer, "start_param_sync", None))
+        and getattr(
+            getattr(outer, "ddp_config", None), "use_distributed_optimizer", True
+        )
         and getattr(
             getattr(outer, "ddp_config", None), "param_sync_via_bucket_group", True
         )
@@ -1081,7 +1127,6 @@ class MegatronAdapter:
                 parameters,
                 specs,
                 owners,
-                meshes,
                 shape_hints,
                 topology,
                 cells,
