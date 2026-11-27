@@ -1,6 +1,7 @@
 """Megatron facade validation, TP/DP geometry and Gloo checkpoint coverage."""
 
 import ctypes
+import io
 import os
 import subprocess
 import sys
@@ -220,7 +221,7 @@ def test_megatron_rejects_fused_adam_and_nested_chain(tmp_path):
     model = torch.nn.Linear(2, 2)
     distributed = SimpleNamespace(**dict.fromkeys(_OPTIMIZER_ATTRS))
     distributed.optimizer = FusedAdam(model.parameters())
-    with pytest.raises(NotImplementedError, match="TE/Apex FusedAdam is not supported"):
+    with pytest.raises(NotImplementedError, match="Adam or AdamW or TE FusedAdam"):
         MegatronCheckpointer.save(tmp_path, {"model": model, "optimizer": distributed})
     chained = SimpleNamespace(chained_optimizers=[ChainedOptimizer()])
     with pytest.raises(NotImplementedError, match="nested Megatron ChainedOptimizer"):
@@ -321,19 +322,358 @@ def test_megatron_unwraps_only_supported_wrappers(tmp_path):
         _unwrap_model(DistributedDataParallel(FullyShardedDataParallel(model)))
 
 
-def test_megatron_rejects_transformer_engine_extra_state(tmp_path):
+@pytest.mark.parametrize("fmt", ["safetensors", "dcp", "hf"])
+@pytest.mark.parametrize("carrier", ["u8", "bytesio"])
+def test_megatron_transformer_engine_extra_state(tmp_path, fmt, carrier):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import MegatronAdapter
+    from gdcp.state import RankContext
+
+    class Model(torch.nn.Linear):
+        def get_extra_state(self):
+            return self.extra
+
+        def set_extra_state(self, value):
+            self.extra = value
+
+    def make(value):
+        layer = Model(2, 2)
+        layer.extra = value
+        return torch.nn.Sequential(layer)
+
+    empty = torch.empty(0, dtype=torch.uint8) if carrier == "u8" else io.BytesIO()
+    value = (
+        torch.tensor([3, 254, 9], dtype=torch.uint8)
+        if carrier == "u8"
+        else io.BytesIO(b"\x03\xfe\x09")
+    )
+    first = make(empty)
+    adapter = MegatronAdapter()
+    component = adapter.describe({"model": first}, RankContext(0, 1, None)).components[
+        0
+    ]
+    assert component.objects == {"aliases": {}, "_gdcp_megatron_model": 1}
+    MegatronCheckpointer.save(
+        tmp_path / "empty", {"model": first}, checkpoint_format=fmt
+    )
+    active = make(value)
+    original = active[0].weight.detach().clone()
+    with pytest.raises(ValueError, match="active target TransformerEngine"):
+        MegatronCheckpointer.load(tmp_path / "empty", {"model": active})
+    torch.testing.assert_close(active[0].weight, original, atol=0, rtol=0)
+
+    MegatronCheckpointer.save(
+        tmp_path / "filled", {"model": active}, checkpoint_format=fmt
+    )
+    MegatronCheckpointer.load(tmp_path / "filled", {"model": first})
+    assert type(first[0].extra) is type(value)
+    if carrier == "u8":
+        assert first[0].extra.device.type == "cpu"
+        assert torch.equal(first[0].extra, value)
+    else:
+        assert first[0].extra.getvalue() == value.getvalue()
+
+
+@pytest.mark.parametrize("bad", ["dtype", "shape", "noncontiguous", "other"])
+def test_megatron_rejects_invalid_transformer_engine_extra_state(tmp_path, bad):
     torch = pytest.importorskip("torch")
 
     class Model(torch.nn.Linear):
         def get_extra_state(self):
-            return torch.zeros(1, dtype=torch.uint8)
+            return {
+                "dtype": torch.zeros(0),
+                "shape": torch.zeros(1, 1, dtype=torch.uint8),
+                "noncontiguous": torch.zeros(4, dtype=torch.uint8)[::2],
+                "other": {},
+            }[bad]
 
-    model = torch.nn.Module()
-    model.add_module("layer", Model(2, 2))
     with pytest.raises(
-        NotImplementedError, match=r"layer\._extra_state: TransformerEngine"
+        NotImplementedError, match="TransformerEngine _extra_state carrier"
     ):
+        MegatronCheckpointer.save(tmp_path, {"model": Model(2, 2)})
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_megatron_dense_te_layout(bias):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import Topology, _model_tensors
+    from gdtensor.builder import Replicate, Shard, StridedShard
+
+    def module(kind):
+        return type(kind, (torch.nn.Module,), {})()
+
+    def param(shape, dim=None):
+        weight = torch.nn.Parameter(torch.zeros(shape))
+        if dim is not None:
+            weight.tensor_model_parallel = True
+            weight.partition_dim = dim
+        return weight
+
+    def fused(rows):
+        layer = module("TELayerNormColumnParallelLinear")
+        layer.weight = param((rows, 8), 0)
+        layer.bias = param((rows,), 0) if bias else torch.empty(0)
+        layer.layer_norm_weight = param((8,))
+        if bias:
+            layer.layer_norm_bias = param((8,))
+        return layer
+
+    root = torch.nn.Module()
+    root.attention = torch.nn.Module()
+    root.attention.config = SimpleNamespace(
+        num_attention_heads=4, num_query_groups=2, kv_channels=2
+    )
+    root.attention.linear_qkv = fused(8)
+    root.attention.core_attention = module("TEDotProductAttention")
+    root.attention.core_attention.softmax_type = "vanilla"
+    root.mlp = torch.nn.Module()
+    root.mlp.config = SimpleNamespace(gated_linear_unit=True)
+    root.mlp.linear_fc1 = fused(12)
+    root.mlp.linear_fc2 = module("TERowParallelLinear")
+    root.mlp.linear_fc2.weight = param((8, 6), 1)
+    root.linear = module("TELinear")
+    root.linear.weight = param((8, 8))
+    root.norm = module("TENorm")
+    root.norm.weight = param((8,))
+    topology = Topology((0, 1), (0,), (0,), (0,), (0,), None, 0, (0,), (0, 1), (0,))
+
+    _, _, (dense, _), _, _, _ = _model_tensors([(root, root)], topology, False)
+    specs = dict(dense[0])
+    assert specs["attention.linear_qkv.weight"].tp == Shard(0)
+    assert specs["attention.linear_qkv.weight"].shape == [16, 8]
+    assert specs["mlp.linear_fc1.weight"].tp == StridedShard(0, 2)
+    assert specs["mlp.linear_fc2.weight"].tp == Shard(1)
+    for name in (
+        "linear.weight",
+        "norm.weight",
+        "mlp.linear_fc1.layer_norm_weight",
+        "attention.linear_qkv.layer_norm_weight",
+    ):
+        assert specs[name].tp == Replicate()
+    if bias:
+        assert specs["mlp.linear_fc1.bias"].tp == StridedShard(0, 2)
+        assert specs["mlp.linear_fc1.layer_norm_bias"].tp == Replicate()
+        assert specs["attention.linear_qkv.bias"].tp == Shard(0)
+    else:
+        assert (
+            "mlp.linear_fc1.bias" not in specs
+            and "attention.linear_qkv.bias" not in specs
+        )
+
+
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "softmax_module",
+        "softmax_config",
+        "fp8_param_gather",
+        "use_transformer_engine_op_fuser",
+        "_with_fused_impl",
+        "quantized",
+    ],
+)
+def test_megatron_rejects_unsupported_te_model(tmp_path, feature):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(2, 2)
+    model.config = SimpleNamespace()
+    if feature == "quantized":
+
+        class Float8Tensor(torch.nn.Parameter):
+            pass
+
+        model.weight = Float8Tensor(torch.zeros_like(model.weight))
+        match = "quantized parameters"
+    elif feature.startswith("softmax"):
+        setattr(
+            model if feature == "softmax_module" else model.config,
+            "softmax_type",
+            "learnable",
+        )
+        match = "vanilla softmax_type"
+    else:
+        setattr(model if feature.startswith("_") else model.config, feature, True)
+        match = "fp8_param_gather|op fuser"
+    with pytest.raises(NotImplementedError, match=match):
         MegatronCheckpointer.save(tmp_path, {"model": model})
+
+
+def test_megatron_rejects_incompatible_te_fused_adam(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from tests.gdcp.megatron_worker import FusedAdam
+
+    package = "transformer_engine.pytorch.optimizers"
+    monkeypatch.delitem(sys.modules, package, raising=False)
+    with monkeypatch.context() as absent:
+
+        def import_missing(name):
+            raise ModuleNotFoundError(
+                "No module named 'transformer_engine'", name="transformer_engine"
+            )
+
+        absent.setattr(adapter, "import_module", import_missing)
+        assert not adapter._is_te_fused_adam(
+            FusedAdam([torch.nn.Parameter(torch.ones(1))])
+        )
+    monkeypatch.setitem(sys.modules, package, SimpleNamespace(FusedAdam=object))
+    assert not adapter._is_te_fused_adam(FusedAdam([torch.nn.Parameter(torch.ones(1))]))
+    monkeypatch.setitem(sys.modules, package, SimpleNamespace(FusedAdam=FusedAdam))
+
+    model = torch.nn.Linear(2, 2)
+    inner = FusedAdam(model.parameters())
+    source = {"model": model, "optimizer": SimpleNamespace(optimizer=inner)}
+    MegatronCheckpointer.save(tmp_path / "te", source)
+    adam = torch.optim.AdamW(model.parameters())
+    torch_state = {"model": model, "optimizer": SimpleNamespace(optimizer=adam)}
+    MegatronCheckpointer.save(tmp_path / "torch", torch_state)
+    with pytest.raises(ValueError, match="incompatible saved optimizer class"):
+        MegatronCheckpointer.load(tmp_path / "te", torch_state)
+    with pytest.raises(ValueError, match="incompatible saved optimizer class"):
+        MegatronCheckpointer.load(tmp_path / "torch", source)
+    inner.adam_w_mode = 0
+    with pytest.raises(ValueError, match="incompatible saved optimizer class"):
+        MegatronCheckpointer.load(tmp_path / "te", source)
+    for option, match in (("capturable", "capturable"), ("amsgrad", "AMSGrad")):
+        with monkeypatch.context() as invalid:
+            invalid.setattr(inner, option, True, raising=False)
+            with pytest.raises(NotImplementedError, match=match):
+                MegatronCheckpointer.save(tmp_path / "invalid", source)
+    wrapper = source["optimizer"]
+    wrapper.config = SimpleNamespace(optimizer_cpu_offload=True)
+    with pytest.raises(NotImplementedError, match="CPU offload"):
+        MegatronCheckpointer.save(tmp_path / "invalid", source)
+    wrapper.config = SimpleNamespace(
+        use_precision_aware_optimizer=True,
+        use_precision_aware_optimizer_no_fp8_or_ds_fp8=True,
+    )
+    with pytest.raises(NotImplementedError, match="precision-aware optimizer"):
+        MegatronCheckpointer.save(tmp_path / "invalid", source)
+
+
+def test_megatron_torch_optimizer_preserves_phase6_schema(tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdcp.desc import read_objects
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    inner = torch.optim.AdamW(model.parameters())
+    inner.state[model.weight] = {
+        "step": torch.tensor(3.0),
+        "exp_avg": torch.full_like(model.weight, 0.125),
+        "exp_avg_sq": torch.full_like(model.weight, 0.25),
+    }
+    MegatronCheckpointer.save(
+        tmp_path,
+        {"model": model, "optimizer": SimpleNamespace(optimizer=inner)},
+        checkpoint_format="hf",
+    )
+    objects = read_objects(tmp_path / "optimizer.json")["optimizer"]
+    assert objects["_gdcp_megatron_optimizer"] == {
+        "version": 1,
+        "classes": ["AdamW"],
+        "group_counts": [1],
+        "grad_scalers": [None],
+        "parameters": {
+            "weight": {
+                "fields": {"exp_avg": "F32", "exp_avg_sq": "F32", "main_param": "F32"},
+                "step": 3.0,
+            }
+        },
+    }
+    target = torch.nn.Linear(2, 2, bias=False)
+    fresh = torch.optim.AdamW(target.parameters())
+    MegatronCheckpointer.load(
+        tmp_path, {"model": target, "optimizer": SimpleNamespace(optimizer=fresh)}
+    )
+    torch.testing.assert_close(inner.state_dict(), fresh.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("violation", "message"),
+    [
+        ("moe_use_grouped_tensor", "grouped tensor"),
+        ("moe_mlp_glu_interleave_size", "GLU interleave"),
+        ("moe_single_grouped_weight", "separate expert weights"),
+        ("moe_single_grouped_bias", "separate expert weights"),
+        ("indices", "local_expert_indices"),
+        ("num_local_experts", "num_local_experts"),
+        ("num_gemms", "num_gemms"),
+        ("missing_weight", "weight or bias slots"),
+        ("stray_bias", "weight or bias slots"),
+    ],
+)
+def test_megatron_rejects_invalid_te_grouped_layout(tmp_path, violation, message):
+    torch = pytest.importorskip("torch")
+    from tests.gdcp.megatron_worker import MoELayer, TEGroupedLinear, TEGroupedMLP
+
+    model = MoELayer()
+    model.local_expert_indices = [0, 1]
+    model.config = SimpleNamespace(num_moe_experts=2)
+    model.experts = experts = TEGroupedMLP()
+    experts.num_local_experts = 2
+    experts.linear_fc1 = first = TEGroupedLinear(2)
+    experts.linear_fc2 = TEGroupedLinear(2)
+    for linear in (first, experts.linear_fc2):
+        for i in range(2):
+            setattr(linear, f"weight{i}", torch.nn.Parameter(torch.ones(4, 4)))
+    if violation == "indices":
+        model.local_expert_indices = [0, 0]
+    elif violation == "num_local_experts":
+        experts.num_local_experts = 1
+    elif violation == "num_gemms":
+        first.num_gemms = 1
+    elif violation == "missing_weight":
+        del first.weight1
+    elif violation == "stray_bias":
+        first.bias2 = torch.nn.Parameter(torch.ones(4))
+    else:
+        setattr(model.config, violation, True)
+    with pytest.raises((ValueError, NotImplementedError), match=message):
+        MegatronCheckpointer.save(tmp_path, {"model": model})
+
+
+@pytest.mark.parametrize(
+    "violation", ["base64", "carrier", "domain", "unknown", "incomplete"]
+)
+def test_megatron_preflights_te_grouped_extra_state(violation):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import MegatronAdapter
+    from gdcp.state import RankContext
+    from tests.gdcp.megatron_worker import MoELayer, TEGroupedLinear, TEGroupedMLP
+
+    model = MoELayer()
+    model.local_expert_indices = [0, 1]
+    model.config = SimpleNamespace(num_moe_experts=2)
+    model.experts = experts = TEGroupedMLP()
+    experts.num_local_experts = 2
+    experts.linear_fc1 = TEGroupedLinear(2)
+    experts.linear_fc2 = TEGroupedLinear(2)
+    for linear in (experts.linear_fc1, experts.linear_fc2):
+        for i in range(2):
+            setattr(linear, f"weight{i}", torch.nn.Parameter(torch.ones(4, 4)))
+    experts.linear_fc1.extra = io.BytesIO(b"abcd")
+    ctx = RankContext(0, 1)
+    state = {"model": model}
+    model_objects = MegatronAdapter().describe(state, ctx).components[0].objects
+    entries = model_objects["te_extra_state"]
+    keys = list(entries)
+    assert len(keys) == 2
+    experts.linear_fc1.extra = io.BytesIO()
+    target = MegatronAdapter(loading=True)
+    target.describe(state, ctx)
+    if violation == "base64":
+        entries[keys[0]]["b64"] = "!!!"
+    elif violation == "carrier":
+        entries[keys[0]]["fmt"] = "pickle"
+    elif violation == "domain":
+        entries[keys[0]]["domain"] = "dense"
+    elif violation == "unknown":
+        entries["unknown._extra_state"] = entries[keys[0]]
+    else:
+        del entries[keys[0]]
+    with pytest.raises(ValueError, match="TransformerEngine|TEGroupedLinear"):
+        target.prepare_restore(state, {"model": model_objects})
+    assert experts.linear_fc1.extra.getvalue() == b""
+    assert experts.linear_fc1.loaded_keys is None
 
 
 @pytest.mark.parametrize(
@@ -507,6 +847,16 @@ def test_megatron_phase6_gloo(tmp_path, mode, world_size):
     _spawn_gloo(torch, phase6_gloo_worker, tmp_path, mode, world_size)
 
 
+@pytest.mark.parametrize("mode", ["model", "standard", "precision"])
+def test_megatron_phase7_gloo(tmp_path, mode):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Megatron TransformerEngine stand-ins require Gloo")
+    from tests.gdcp.megatron_worker import phase7_gloo_worker
+
+    _spawn_gloo(torch, phase7_gloo_worker, tmp_path, mode, 4)
+
+
 def _spawn_gloo(torch, worker, tmp_path, mode, world_size):
     context = torch.multiprocessing.spawn(
         worker,
@@ -528,7 +878,7 @@ def _spawn_gloo(torch, worker, tmp_path, mode, world_size):
 
 
 @pytest.mark.parametrize(
-    "expert_type", ["TEGroupedMLP", "GroupedMLP", "InferenceGroupedMLP", "UnknownMLP"]
+    "expert_type", ["GroupedMLP", "InferenceGroupedMLP", "UnknownMLP"]
 )
 def test_megatron_rejects_nonsequential_experts(tmp_path, expert_type):
     torch = pytest.importorskip("torch")
@@ -536,7 +886,7 @@ def test_megatron_rejects_nonsequential_experts(tmp_path, expert_type):
     model.moe = torch.nn.Module()
     model.moe.local_expert_indices = [0]
     model.moe.experts = type(expert_type, (torch.nn.Module,), {})()
-    with pytest.raises(NotImplementedError, match=f"SequentialMLP, got {expert_type}"):
+    with pytest.raises(NotImplementedError, match=f"TEGroupedMLP, got {expert_type}"):
         MegatronCheckpointer.save(tmp_path, {"model": model})
 
 
@@ -640,6 +990,25 @@ def test_real_megatron_optimizer_4gpu(tmp_path, family, variant):
         )
     pytest.importorskip("megatron.core")
     _run_worker(tmp_path, f"real-opt:{family}:{variant}", timeout=480)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["te-dense-std", "te-grouped-moe", "te-precision-aware", "te-extra-state-gpu"],
+)
+def test_real_megatron_te_4gpu(tmp_path, mode):
+    torch = pytest.importorskip("torch")
+    if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
+        pytest.skip(
+            "set GDCP_RUN_MEGATRON_TESTS=1 to run the TransformerEngine GPU matrix"
+        )
+    if torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available():
+        pytest.skip(
+            "Megatron TransformerEngine checkpointing requires four CUDA devices with NCCL"
+        )
+    pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+    pytest.importorskip("megatron.core")
+    _run_worker(tmp_path, mode, timeout=480)
 
 
 @pytest.mark.parametrize("loading", [False, True])
@@ -1072,3 +1441,238 @@ def test_mixed_wrapper_rejects_unmapped_trainable_parameter():
     )
     with pytest.raises(ValueError, match="missing from wrapper maps"):
         list(adapter._replicated_parameters(child, inner, "mixed"))
+
+
+def test_megatron_rejects_active_te_extra_on_noop_shim_and_bad_pickle(tmp_path):
+    import base64
+    import pickle
+
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import MegatronAdapter, _validate_te_extra_payload
+    from gdcp.state import RankContext
+
+    # Astra P0-3: Megatron's non-TE ColumnParallelLinear no-op setter must not
+    # silently swallow active FP8 _extra_state.
+    class FakeShim(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+        def get_extra_state(self):
+            return None
+
+        def set_extra_state(self, state):
+            pass
+
+    FakeShim.__module__ = "megatron.core.tensor_parallel.layers"
+
+    class FakeTEMLP(torch.nn.Module):
+        def __init__(self, payload):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
+            self._payload = payload
+
+        def get_extra_state(self):
+            return self._payload
+
+        def set_extra_state(self, state):
+            self._payload = state
+
+    FakeTEMLP.__module__ = "transformer_engine.pytorch.module.linear"
+
+    valid_bytes = pickle.dumps({"recipe": "delayed", "scale": [1.0, 2.0]})
+    source_mod = FakeTEMLP(torch.tensor(list(valid_bytes), dtype=torch.uint8))
+    MegatronCheckpointer.save(tmp_path / "valid-te", {"model": source_mod})
+
+    shim = FakeShim()
+    before_shim = shim.weight.detach().clone()
+    with pytest.raises(ValueError, match="no TransformerEngine _extra_state setter"):
+        MegatronCheckpointer.load(tmp_path / "valid-te", {"model": shim})
+    assert torch.equal(shim.weight, before_shim)
+
+    # Astra P1-1: Malformed or disallowed pickle globals must fail in preflight
+    # BEFORE any model weights are mutated. Also verify protocol-4 BINGET reuse
+    # of module names across memoized non-string objects (e.g. OrderedDict + deque).
+    from collections import OrderedDict, deque
+
+    nested_valid = pickle.dumps(
+        {
+            "margin": 0,
+            "first": OrderedDict(a=1),
+            "second": deque([1, 2]),
+        },
+        protocol=4,
+    )
+    _validate_te_extra_payload("ok", "u8", valid_bytes)
+    _validate_te_extra_payload("ok-proto4", "u8", nested_valid)
+    with pytest.raises(ValueError, match="malformed|truncated"):
+        _validate_te_extra_payload("bad", "u8", b"\x80\x04not-a-pickle")
+    evil = pickle.dumps((os.system, ("echo hi",)))
+    with pytest.raises(ValueError, match="disallowed"):
+        _validate_te_extra_payload("evil", "u8", evil)
+
+    target_mod = FakeTEMLP(torch.empty(0, dtype=torch.uint8))
+    target_mod.weight.data.fill_(7.0)
+    before = target_mod.weight.detach().clone()
+    ctx = RankContext(0, 1)
+    adapter = MegatronAdapter(loading=True)
+    adapter.describe({"model": target_mod}, ctx)
+    bad_objects = {
+        "model": {
+            "_gdcp_megatron_model": 1,
+            "aliases": {},
+            "te_extra_state": {
+                "_extra_state": {
+                    "mode": "replicated",
+                    "domain": "dense",
+                    "fmt": "u8",
+                    "b64": base64.b64encode(evil).decode("ascii"),
+                }
+            },
+        }
+    }
+    with pytest.raises(ValueError, match="disallowed"):
+        adapter.prepare_restore({"model": target_mod}, bad_objects)
+    assert torch.equal(target_mod.weight, before)
+    assert target_mod._payload.numel() == 0
+
+
+def test_megatron_rejects_grouped_extra_without_merge_hook():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import _apply_grouped_extra, _supports_active_extra_state
+
+    class NoHookGrouped(torch.nn.Module):
+        def get_extra_state(self):
+            return torch.empty(0, dtype=torch.uint8)
+
+        def set_extra_state(self, state):
+            self.extra = state
+
+    mod = NoHookGrouped()
+    assert not _supports_active_extra_state(mod, grouped=True)
+    with pytest.raises(ValueError, match="did not consume extra state keys"):
+        _apply_grouped_extra(
+            mod,
+            "fc1",
+            {
+                "_extra_state": torch.tensor([1, 2], dtype=torch.uint8),
+                "_extra_state1": torch.tensor([3, 4], dtype=torch.uint8),
+            },
+        )
+
+
+def test_megatron_te_clock_rejects_active_none_vs_step_and_packs_windows(
+    tmp_path, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from tests.gdcp.megatron_worker import FusedAdam
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.optimizers",
+        SimpleNamespace(FusedAdam=FusedAdam),
+    )
+
+    # Astra P1-2: two active groups with step=None vs step=5 must be rejected
+    # on save (under distributed/chained contract) and on load.
+    p1 = torch.nn.Parameter(torch.ones(2, 2))
+    p2 = torch.nn.Parameter(torch.ones(2, 2))
+    inner = FusedAdam([{"params": [p1], "lr": 1e-3}, {"params": [p2], "lr": 2e-3}])
+    inner.param_groups[1]["step"] = 5
+    report = adapter.OptimizerReport(
+        shards={},
+        groups=[[{"lr": 1e-3}, {"lr": 2e-3}]],
+        scalers=[None],
+        classes=["TEFusedAdamW"],
+        domains={},
+        transport_ids={},
+        child_domains=["dense"],
+        distributed=True,
+        instances=1,
+        encodings=[
+            {
+                "master_weights": False,
+                "store_param_remainders": False,
+                "exp_avg_dtype": "F32",
+                "exp_avg_sq_dtype": "F32",
+            }
+        ],
+        group_clocks=[[(True, None), (True, 5)]],
+        chained=False,
+    )
+    with pytest.raises(ValueError, match="inconsistent group clocks"):
+        adapter._agree_group_clocks([report], {0: report})
+
+    # Globally empty group (has_params=False) alongside stepped active group passes.
+    empty_ok = adapter.OptimizerReport(
+        shards={},
+        groups=[[{"lr": 1e-3}, {"lr": 2e-3}]],
+        scalers=[None],
+        classes=["TEFusedAdamW"],
+        domains={},
+        transport_ids={},
+        child_domains=["dense"],
+        distributed=True,
+        instances=1,
+        encodings=report.encodings,
+        group_clocks=[[(False, None), (True, 5)]],
+        chained=True,
+    )
+    assert adapter._agree_group_clocks([empty_ok], {0: empty_ok}) == {
+        (0, 0): None,
+        (0, 1): 5,
+    }
+
+    # Opus P1-1: mixed BF16 + I16 fields pack by dtype instead of fragmenting per param.
+    fields = {}
+    for i in range(60):
+        name = f"layer.{i}.weight"
+        for field_name, dtype in (
+            ("exp_avg", torch.bfloat16),
+            ("exp_avg_sq", torch.bfloat16),
+            ("main_param_remainder", torch.int16),
+        ):
+            key = f"state.{name}.{field_name}"
+            fields[key] = adapter.OptimizerField(
+                name, field_name, 1024, 1024, 1024, "dense", ((0, -1),), dtype
+            )
+    sorted_fields = dict(
+        sorted(
+            fields.items(),
+            key=lambda e: (
+                2,
+                e[1].domain,
+                e[1].owner_key,
+                adapter.runtime._DTYPES[e[1].dtype],
+                e[1].name,
+                e[1].field,
+            ),
+        )
+    )
+    windows, _, _ = adapter._window_plan(
+        list(sorted_fields),
+        sorted_fields,
+        lambda _f: (),
+        adapter._WINDOW_BUDGET,
+        adapter._WINDOW_BUDGET,
+    )
+    assert len(windows) == 2
+
+
+def test_megatron_te_group_options_reject_torch_only_keys(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tests.gdcp.megatron_worker import FusedAdam
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.optimizers",
+        SimpleNamespace(FusedAdam=FusedAdam),
+    )
+    model = torch.nn.Linear(2, 2)
+    inner = FusedAdam(model.parameters())
+    inner.param_groups[0]["foreach"] = True
+    with pytest.raises(NotImplementedError, match="foreach"):
+        MegatronCheckpointer.save(
+            tmp_path, {"model": model, "optimizer": SimpleNamespace(optimizer=inner)}
+        )

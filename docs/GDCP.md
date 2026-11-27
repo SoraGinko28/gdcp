@@ -122,10 +122,11 @@ tensor (TP), pipeline (PP), data (DP), context (CP), and expert parallelism
 chunks for virtual pipeline parallelism (VPP). For training-state
 checkpoints, every PP stage supplies a `DistributedOptimizer`,
 `Float16OptimizerWithFloat16Params`, `FP32Optimizer`, or a
-`ChainedOptimizer` wrapping these optimizers. All active children use PyTorch
-Adam or AdamW. A chain uses either distributed children or replicated children
-throughout. Use WORLD-aligned Megatron parameter groups across the checkpoint
-group, including empty local groups on stages without expert parameters.
+`ChainedOptimizer` wrapping these optimizers. Active children can use PyTorch
+Adam, AdamW, or supported TransformerEngine FusedAdam modes. A chain uses
+either distributed children or replicated children throughout. Use WORLD-aligned
+Megatron parameter groups across the checkpoint group, including empty local
+groups on stages without expert parameters.
 Pass picklable per-rank state in `extra_state`. Every rank in the checkpoint
 group participates.
 
@@ -145,8 +146,9 @@ TP shards, including when attention output gating is enabled.
 SwiGLU checkpoint tensors preserve the separate gate and value slices of the
 first MLP projection across TP sizes.
 
-The adapter supports `SequentialMLP` routed experts, `SharedExpertMLP` including its
-optional gate, and `TopKRouter` parameters and persistent buffers. Routed
+The adapter supports `SequentialMLP` and `TEGroupedMLP` routed experts,
+`SharedExpertMLP` including its optional gate, and `TopKRouter` parameters and
+persistent buffers. Routed
 experts are checkpointed by global expert index, using ETP for their weight
 and bias layouts and EDP for replicas. Shared experts and routers retain
 dense TP and DP × CP ownership. Keep the global expert count and model
@@ -162,6 +164,60 @@ and keeps the target's expert routing flags. Saved groups that feed the
 same target group must agree on training options. Saved children that feed
 the same target child must agree on optimizer class, grad scaler state, and
 Adam step.
+
+### TransformerEngine support
+
+The adapter loads TransformerEngine only when it needs to identify a TE
+`FusedAdam` instance. Importing `gdcp` and using it with PyTorch optimizers
+requires neither TransformerEngine nor CUDA. The CUDA test matrix targets
+Megatron-Core 0.20.1 and TransformerEngine 2.17 on four GPUs.
+
+| Component | Supported checkpoint state |
+| --- | --- |
+| `TELayerNormColumnParallelLinear`, `TERowParallelLinear`, `TELinear`, `TENorm` | Ordinary model parameters. Fused layer norm weights and biases are replicated across TP. |
+| `TEDotProductAttention` | Vanilla softmax. |
+| `TEGroupedMLP` | Separate `weight{i}` and optional `bias{i}` tensors. Each expert uses the same canonical name as its `SequentialMLP` counterpart. The first SwiGLU projection saves strided gate and value slices along ETP. |
+| Standard TE `FusedAdam` | FP32 masters and moments with `DistributedOptimizer`, `Float16OptimizerWithFloat16Params`, or `FP32Optimizer`. |
+| Precision-aware TE `FusedAdam` | `DistributedOptimizer` with TE-owned FP32 masters, FP32 or BF16 moments, and optional native I16 remainders for BF16 model parameters. FP32 model parameters still use an FP32 master when remainders are enabled. |
+
+The model inventory keeps raw names for ordinary TE layers. A checkpoint
+requires compatible canonical parameter and buffer names on both sides.
+For precision-aware training, set `use_precision_aware_optimizer=True`, use
+the Megatron path with `use_precision_aware_optimizer_no_fp8_or_ds_fp8=True`,
+and configure `main_params_dtype=torch.float32`. Keep the optimizer's master
+and moment encoding settings consistent across restore. GDCP stores FP32
+masters as `main_param` and I16 remainders as `main_param_remainder`. It streams
+native optimizer bytes in dtype-homogeneous windows using the same global
+collective order. A meta `data_accessor` receives the same field names and
+native dtypes without invoking TE kernels.
+
+PyTorch Adam and AdamW use optimizer schema version 1. TE FusedAdam uses
+optimizer schema version 2 with class `TEFusedAdam` or `TEFusedAdamW`,
+native encoding, and a clock per logical parameter group. The group clock
+and the presence of per-parameter moments are independent. Restore sets
+the saved clock on empty local groups as well. Restore requires the same
+optimizer class and TE Adam update mode.
+
+TE `._extra_state` entries live in `model.objects["te_extra_state"]` for
+`safetensors`, `dcp`, and `hf`. An empty entry (`None`, an empty one-dimensional
+`uint8` tensor, or an empty `io.BytesIO`) uses no checkpoint space. Active
+entries preserve their carrier type and bytes. If every owning replica has
+identical bytes and carrier type, the entry can follow its layer or expert
+to any compatible topology. Divergent entries retain their dense
+`(TP, DP × CP)` or expert `(ETP, EDP)` coordinates and require the same grid
+dimensions at restore. PP placement and expert ownership can change if
+those dimensions still match. A replica group must agree on whether its
+state is active. Restore checks saved keys, the target's active histories,
+and grouped expert slot completeness before copying tensor payloads, then
+applies the metadata after tensor loading. Grouped linears split and merge
+their payloads in local expert slot order using the TE checkpoint codec.
+
+Unsupported TE modes include quantized or grouped parameter tensors,
+`fp8_param_gather`, non-vanilla attention softmax, the TE op fuser, GLU
+interleave, and grouped experts with a single packed weight or bias.
+The optimizer rejects Apex FusedAdam, capturable FusedAdam, AMSGrad, CPU
+offload, `HybridDeviceOptimizer`, layer-wise optimizers, and precision-aware
+encodings with FP16 or FP8 moments or non-FP32 masters.
 
 Distributed optimizers support `num_distributed_optimizer_instances > 1`.
 Megatron must divide each participating DP × CP or EDP group into equal,
@@ -199,8 +255,8 @@ of BF16 or FP16 parameters.
 For training-state saves and loads with a `data_accessor` factory, every
 optimizer master and moment tensor must be on the meta device. Duck-typed
 stand-ins can expose the same optimizer and group attributes as the
-Megatron wrappers (using exact `torch.optim.Adam` or `torch.optim.AdamW`, and
-consistent `config.use_distributed_optimizer` across non-nested children). A
+Megatron wrappers using a supported inner optimizer class and consistent
+`config.use_distributed_optimizer` across non-nested children. A
 stand-in for `FP32Optimizer` omits `grad_scaler` and uses its model parameters
 as the masters in its inner Adam groups. A stand-in for
 `Float16OptimizerWithFloat16Params` also provides `float16_groups`,
@@ -217,7 +273,8 @@ live Megatron shards. Replicated optimizer requests use the full TP-local or
 ETP-local tensors on each owning rank. GDCP
 rejects CPU and CUDA optimizer tensors before invoking the factory. Save requires
 concrete step and grad scaler values. Loading into a meta optimizer restores
-its metadata and CPU step scalars, while the factory receives the tensor bytes.
+its metadata, including PyTorch step scalars on CPU or TE group clocks as
+Python integers, while the factory receives the tensor bytes.
 
 Distributed optimizer I/O exchanges bounded windows of canonical shards on
 the dense or expert intra-instance communicator for each owner. Its temporary host
@@ -252,11 +309,10 @@ on process-group timeouts to release peer ranks.
 Unsupported features include VPP with PP=1, Multi-Token Prediction (MTP),
 position embedding groups larger than one rank, hierarchical CP, and dense
 and expert GTP rematerialization. Grouped expert implementations
-(`TEGroupedMLP`, `GroupedMLP`, and `InferenceGroupedMLP`) and MoE latent
+(`GroupedMLP` and `InferenceGroupedMLP`) and MoE latent
 projections are not yet supported. The adapter also rejects Megatron FSDP,
-missing optimizers on training-state saves and loads, precision-aware optimizers,
-non-`None` TransformerEngine `_extra_state`, TE/Apex FusedAdam, `hf_dtype`,
-native HF/DCP, and Megatron's native `dist_ckpt` format.
+missing optimizers on training-state saves and loads, `hf_dtype`, native HF/DCP,
+and Megatron's native `dist_ckpt` format.
 
 ## Custom tensor data access
 

@@ -1,5 +1,6 @@
 """Multi-rank Megatron checkpoint workers for Gloo and CUDA/NCCL."""
 
+import io
 import os
 import sys
 from bisect import bisect_right
@@ -1858,6 +1859,8 @@ def _phase5_state(
     precision=None,
     phase6=False,
     tied=False,
+    expert_bias=True,
+    reverse_pipeline=False,
 ):
     tp, etp, ep, pp = (
         get_world_size(group)
@@ -1895,10 +1898,12 @@ def _phase5_state(
         layer.config = SimpleNamespace(gated_linear_unit=True)
         layer.linear_fc1 = nn.Module()
         layer.linear_fc1.weight = parameter((16, 8), shift, 0, 2, routed=routed)
-        layer.linear_fc1.bias = parameter((16,), shift + 3, 0, 2, routed=routed)
+        if not routed or expert_bias:
+            layer.linear_fc1.bias = parameter((16,), shift + 3, 0, 2, routed=routed)
         layer.linear_fc2 = nn.Module()
         layer.linear_fc2.weight = parameter((8, 8), shift + 5, 1, routed=routed)
-        layer.linear_fc2.bias = parameter((8,), shift + 7, routed=routed)
+        if not routed or expert_bias:
+            layer.linear_fc2.bias = parameter((8,), shift + 7, routed=routed)
         return layer
 
     model.decoder = nn.Module()
@@ -1914,7 +1919,8 @@ def _phase5_state(
         else:
             model.output_layer = nn.Module()
             model.output_layer.weight = weight
-    for number in range(1, 3) if pp == 1 else (stage + 1,):
+    number_on_stage = pp - stage if reverse_pipeline else stage + 1
+    for number in range(1, 3) if pp == 1 else (number_on_stage,):
         layer: Any = nn.Module()
         layer.layer_number = number
         if number == 1:
@@ -2840,6 +2846,606 @@ def phase6_gloo_worker(rank, root, world_size, mode):
         destroy_process_group()
 
 
+class FusedAdam(torch.optim.Optimizer):
+    """CPU stand-in with TE's raw optimizer state and group clock layout."""
+
+    __module__ = "transformer_engine.pytorch.optimizers.fused_adam"
+
+    def __init__(self, groups, *, precision=False, remainders=False):
+        super().__init__(groups, {"bias_correction": True})
+        self.adam_w_mode = 1
+        self.capturable = False
+        self.master_weights = precision
+        self.master_weight_dtype = torch.float32
+        self.store_param_remainders = remainders
+        self.exp_avg_dtype = torch.bfloat16 if precision else torch.float32
+        self.exp_avg_sq_dtype = self.exp_avg_dtype
+        self.name_to_dtype_map = {
+            "master_param": self.master_weight_dtype,
+            "exp_avg": self.exp_avg_dtype,
+            "exp_avg_sq": self.exp_avg_sq_dtype,
+        }
+        self._scales = {}
+
+    def _initialize_state(
+        self, param, state_name, zero_buffer, store_param_remainders=False
+    ):
+        assert param.device.type != "meta"
+        dtype = self.name_to_dtype_map[state_name]
+        allocate = torch.zeros_like if zero_buffer else torch.empty_like
+        self.state[param][state_name] = allocate(
+            param, dtype=torch.int16 if store_param_remainders else dtype
+        )
+
+
+class TEGroupedMLP(nn.Module):
+    pass
+
+
+class TEGroupedLinear(nn.Module):
+    def __init__(self, count):
+        super().__init__()
+        self.num_gemms = count
+        self.extra = torch.empty(0, dtype=torch.uint8)
+        self.loaded_keys = None
+        self.register_load_state_dict_pre_hook(self._merge)
+
+    def get_extra_state(self):
+        return self.extra
+
+    def set_extra_state(self, state):
+        self.extra = state
+
+    def _split_extra_state(self, state):
+        raw = (
+            state.getvalue() if isinstance(state, io.BytesIO) else bytes(state.tolist())
+        )
+        pairs = [raw[i : i + 2] for i in range(0, len(raw), 2)]
+        return (
+            [io.BytesIO(pair) for pair in pairs]
+            if isinstance(state, io.BytesIO)
+            else [torch.tensor(list(pair), dtype=torch.uint8) for pair in pairs]
+        )
+
+    def _merge(self, module, state, prefix, *args):
+        keys = [
+            prefix + ("_extra_state" if i == 0 else f"_extra_state{i}")
+            for i in range(self.num_gemms)
+        ]
+        self.loaded_keys = tuple(state)
+        parts = [state.pop(key) for key in keys]
+        if isinstance(parts[0], io.BytesIO):
+            state[keys[0]] = io.BytesIO(b"".join(part.getvalue() for part in parts))
+        else:
+            state[keys[0]] = torch.cat(parts)
+
+
+class _TEExtraState(nn.Module):
+    def __init__(self, value):
+        super().__init__()
+        self.extra = value
+
+    def get_extra_state(self):
+        return self.extra
+
+    def set_extra_state(self, state):
+        self.extra = state
+
+
+def _phase7_no_unscale(*args):
+    raise AssertionError("discovery requested unscaled optimizer state")
+
+
+def _phase7_state(
+    groups,
+    *,
+    grouped=True,
+    native=None,
+    initialized=True,
+    clock=5,
+    extra=None,
+    extra_replica=None,
+    expert_extra_replica=False,
+    dummy=False,
+    kind="distributed",
+    **options,
+):
+    precision = torch.bfloat16 if native is not None or kind == "mixed" else None
+    state = _phase5_state(
+        groups,
+        initialized=False,
+        kind=kind,
+        precision=precision,
+        phase6=True,
+        **options,
+    )
+    model = state["model"].module
+    for layer in model.decoder.layers:
+        if layer.layer_number == 1 and extra_replica is not None:
+            layer.te = _TEExtraState(extra_replica)
+        if layer.layer_number != 2 or not grouped:
+            continue
+        moe = layer.mlp
+        original = moe.experts.local_experts
+        indices = moe.local_expert_indices
+        moe.experts = TEGroupedMLP()
+        moe.experts.config = SimpleNamespace(gated_linear_unit=True)
+        moe.experts.num_local_experts = len(indices)
+        for field in ("linear_fc1", "linear_fc2"):
+            fc = TEGroupedLinear(len(indices))
+            for i, expert in enumerate(original):
+                linear = getattr(expert, field)
+                for slot, param in linear.named_parameters():
+                    setattr(fc, f"{slot}{i}", param)
+            if extra is not None:
+                replica = get_rank(groups.expt_dp) if expert_extra_replica else 0
+                raw = bytes(
+                    value
+                    for index in indices
+                    for value in (index + 1, len(field) + replica)
+                )
+                fc.extra = (
+                    io.BytesIO(raw)
+                    if extra == "bytesio"
+                    else torch.tensor(list(raw), dtype=torch.uint8)
+                )
+            setattr(moe.experts, field, fc)
+
+    names = {id(param): name for name, param in model.named_parameters()}
+    for child in _phase5_children(state):
+        old = child.optimizer
+        param_by_main = {}
+        if kind == "distributed":
+            for param, (group, index) in child.model_param_group_index_map.items():
+                main = old.param_groups[group]["params"][index]
+                if native is not None:
+                    span = child.gbuf_ranges[0][torch.float32][0]["param_map"][param][
+                        "param"
+                    ]
+                    main = param.detach().view(-1)[span.start : span.end]
+                    old.param_groups[group]["params"][index] = main
+                param_by_main[main] = param
+            child._get_main_param_and_optimizer_states = _phase7_no_unscale
+        else:
+            param_by_main = child.model_by_master
+        child.config = SimpleNamespace(
+            use_distributed_optimizer=kind == "distributed",
+            use_precision_aware_optimizer=native is not None,
+            use_precision_aware_optimizer_no_fp8_or_ds_fp8=native is not None,
+            main_params_dtype=torch.float32,
+        )
+        if kind == "distributed":
+            child.grad_scaler = None
+        supported = (
+            "params",
+            "lr",
+            "betas",
+            "eps",
+            "weight_decay",
+            "is_expert_parallel",
+        )
+        child.optimizer = inner = FusedAdam(
+            [{key: group[key] for key in supported} for group in old.param_groups],
+            precision=native is not None,
+            remainders=native is True,
+        )
+        for group in inner.param_groups:
+            if clock is not None and group["params"] or dummy:
+                group["step"] = 91 if dummy else clock
+            for main in group["params"]:
+                if main not in param_by_main:
+                    assert not main.requires_grad
+                    continue
+                name = names[id(param_by_main[main])]
+                if not dummy and (not initialized or name.endswith(".norm")):
+                    continue
+                if clock is None and not dummy:
+                    slots = {
+                        "exp_avg": torch.zeros_like(main, dtype=inner.exp_avg_dtype),
+                        "exp_avg_sq": torch.zeros_like(
+                            main, dtype=inner.exp_avg_sq_dtype
+                        ),
+                    }
+                else:
+                    slots = {
+                        "exp_avg": main.detach().to(inner.exp_avg_dtype) + 1,
+                        "exp_avg_sq": main.detach().to(inner.exp_avg_sq_dtype) + 2,
+                    }
+                if native is not None:
+                    dtype = (
+                        torch.int16
+                        if native and main.dtype == torch.bfloat16
+                        else torch.float32
+                    )
+                    slots["master_param"] = (main.detach().float() * 8 + 3).to(dtype)
+                    inner._scales[main] = {
+                        key: torch.full(
+                            [1],
+                            3 if dummy else 1,
+                            dtype=torch.float32,
+                            device=main.device,
+                        )
+                        for key in ("exp_avg", "exp_avg_sq")
+                    }
+                inner.state[main] = slots
+    return state
+
+
+def _phase7_check(target, expected, clock):
+    got = target["model"].module.state_dict()
+    reference = expected["model"].module.state_dict()
+    assert got.keys() == reference.keys()
+    for name, value in got.items():
+        if isinstance(value, io.BytesIO):
+            assert value.getvalue() == reference[name].getvalue()
+        else:
+            assert torch.equal(
+                value.reshape(-1).view(torch.uint8),
+                reference[name].reshape(-1).view(torch.uint8),
+            ), name
+    forbidden = {
+        "amsgrad",
+        "fused",
+        "foreach",
+        "capturable",
+        "maximize",
+        "differentiable",
+        "decoupled_weight_decay",
+    }
+    for child, before in zip(
+        _phase5_children(target), _phase5_children(expected), strict=True
+    ):
+        inner, wanted = child.optimizer, before.optimizer
+        for group, ref_group in zip(
+            inner.param_groups, wanted.param_groups, strict=True
+        ):
+            assert not forbidden.intersection(group)
+            assert group.get("step") == clock
+            assert group["lr"] == ref_group["lr"]
+            for main, ref in zip(group["params"], ref_group["params"], strict=True):
+                assert (main in inner.state) == (ref in wanted.state)
+                assert (main in inner._scales) == (ref in wanted._scales)
+                assert torch.equal(main, ref)
+                for key, slot in wanted.state.get(ref, {}).items():
+                    actual = inner.state[main][key]
+                    assert actual.dtype == slot.dtype and torch.equal(
+                        actual.reshape(-1).view(torch.uint8),
+                        slot.reshape(-1).view(torch.uint8),
+                    )
+                for scale in inner._scales.get(main, {}).values():
+                    assert torch.equal(scale, torch.ones_like(scale))
+
+
+def _phase7_model_roundtrips(root, layouts):
+    split, wider, merged, pipeline, changed_grid = layouts
+    for index, fmt in enumerate(FORMATS):
+        carrier = "bytesio" if index == 1 else "u8"
+        bias = index != 1
+        source = _phase7_state(split, extra=carrier, expert_bias=bias)
+        path = root / f"model-{fmt}"
+        MegatronCheckpointer.save(
+            path, {"model": source["model"]}, checkpoint_format=fmt
+        )
+        for layout in (wider, merged):
+            target = _phase7_state(layout, offset=13, expert_bias=bias)
+            MegatronCheckpointer.load(path, {"model": target["model"]})
+            wanted = _phase7_state(layout, extra=carrier, expert_bias=bias)
+            for layer in target["model"].module.decoder.layers:
+                if layer.layer_number == 2:
+                    fc = layer.mlp.experts.linear_fc1
+                    assert fc.loaded_keys == tuple(
+                        "_extra_state" if i == 0 else f"_extra_state{i}"
+                        for i in range(fc.num_gemms)
+                    )
+            actual = target["model"].module.state_dict()
+            for name, value in wanted["model"].module.state_dict().items():
+                if isinstance(value, io.BytesIO):
+                    assert actual[name].getvalue() == value.getvalue()
+                else:
+                    assert torch.equal(actual[name], value), name
+
+        plain = _phase7_state(merged, grouped=False, expert_bias=bias)
+        empty_path = root / f"plain-{fmt}"
+        MegatronCheckpointer.save(
+            empty_path, {"model": plain["model"]}, checkpoint_format=fmt
+        )
+        target = _phase7_state(split, offset=17, expert_bias=bias)
+        MegatronCheckpointer.load(empty_path, {"model": target["model"]})
+        expected = _phase7_state(split, expert_bias=bias)["model"].module.state_dict()
+        assert all(
+            torch.equal(tensor, expected[name])
+            for name, tensor in target["model"].module.state_dict().items()
+        )
+
+    sentinel = torch.tensor(
+        [1 + get_rank(pipeline.tp), 7 + get_rank(pipeline.dp)], dtype=torch.uint8
+    )
+    payload = _phase7_state(pipeline, extra_replica=sentinel)
+    path = root / "per-replica"
+    MegatronCheckpointer.save(path, {"model": payload["model"]})
+    moved = _phase7_state(
+        pipeline, reverse_pipeline=True, offset=41, extra_replica=None
+    )
+    for layer in moved["model"].module.decoder.layers:
+        if layer.layer_number == 1:
+            layer.te = _TEExtraState(None)
+    MegatronCheckpointer.load(path, {"model": moved["model"]})
+    for layer in moved["model"].module.decoder.layers:
+        if layer.layer_number == 1:
+            assert torch.equal(layer.te.extra, sentinel)
+
+    changed = _phase7_state(
+        changed_grid, offset=51, extra_replica=torch.empty(0, dtype=torch.uint8)
+    )
+    before = [p.detach().clone() for p in changed["model"].parameters()]
+    with pytest.raises(ValueError, match="replica grid differs"):
+        MegatronCheckpointer.load(path, {"model": changed["model"]})
+    assert all(
+        torch.equal(p, old)
+        for p, old in zip(changed["model"].parameters(), before, strict=True)
+    )
+
+    mixed = _phase7_state(
+        split,
+        extra_replica=sentinel
+        if get_rank() == 0
+        else torch.empty(0, dtype=torch.uint8),
+    )
+    with pytest.raises(ValueError, match="empty and active TransformerEngine"):
+        MegatronCheckpointer.save(root / "mixed-replicas", {"model": mixed["model"]})
+
+
+def _phase7_expert_extra(root, source_groups, target_groups, changed_groups):
+    options = {"extra": "bytesio", "expert_extra_replica": True}
+    source = _phase7_state(source_groups, **options)
+    path = root / "expert-extra"
+    MegatronCheckpointer.save(path, {"model": source["model"]}, checkpoint_format="dcp")
+    target = _phase7_state(target_groups, offset=11)
+    MegatronCheckpointer.load(path, {"model": target["model"]})
+    expected = _phase7_state(target_groups, **options)["model"].module.state_dict()
+    for name, value in target["model"].module.state_dict().items():
+        reference = expected[name]
+        if isinstance(value, io.BytesIO):
+            assert value.getvalue() == reference.getvalue()
+        else:
+            assert torch.equal(value, reference)
+    changed = _phase7_state(changed_groups)
+    with pytest.raises(ValueError, match="replica grid differs"):
+        MegatronCheckpointer.load(path, {"model": changed["model"]})
+
+
+def _phase7_standard(root, split, pipeline, merged):
+    for kind, fmt in zip(("distributed", "fp32", "mixed"), FORMATS, strict=True):
+        for clock in (None, 5):
+            path = root / f"{kind}-{clock}"
+            source = _phase7_state(split, kind=kind, clock=clock)
+            target = _phase7_state(pipeline, kind=kind, offset=9, lr=0.2, dummy=True)
+            MegatronCheckpointer.save(path, source, checkpoint_format=fmt)
+            MegatronCheckpointer.load(path, target)
+            expected = _phase7_state(pipeline, kind=kind, clock=clock)
+            _phase7_check(target, expected, clock)
+            if kind == "distributed" and clock == 5:
+                joined = _phase7_state(merged, offset=17, lr=0.2, dummy=True)
+                MegatronCheckpointer.load(path, joined)
+                assert len(_phase5_children(joined)) == 1
+                _phase7_check(joined, _phase7_state(merged), clock)
+                MegatronCheckpointer.save(
+                    root / "merged-child", joined, checkpoint_format="hf"
+                )
+                MegatronCheckpointer.load(root / "merged-child", target)
+                _phase7_check(target, expected, clock)
+    bad = _phase7_state(split)
+    if get_rank() == 0:
+        _phase5_children(bad)[0].optimizer.param_groups[0]["step"] = 6
+    with pytest.raises(ValueError, match="conflicting active clocks"):
+        MegatronCheckpointer.save(root / "bad-clock", bad)
+
+
+def _phase7_precision(root, split, wider, pipeline):
+    from gdcp.adapters import _megatron_optimizer as adapter
+
+    original_exchange = adapter.StreamingMegatronOptimizerAccessor._exchange
+    seen = set()
+
+    def exchange(stream, window, canonical):
+        original_exchange(stream, window, canonical)
+        size = canonical.numel() * canonical.element_size()
+        scratch = sum(
+            t.numel() * t.element_size()
+            for t in (stream._send, stream._receive)
+            if t is not None
+        )
+        assert scratch <= 2 * adapter._WINDOW_BUDGET
+        if size > adapter._WINDOW_BUDGET:
+            assert len(window.keys) == 1 and window.rounds > 1
+        assert all(stream.fields[key].dtype == canonical.dtype for key in window.keys)
+        seen.add(canonical.dtype)
+
+    with (
+        patch.object(adapter, "_WINDOW_BUDGET", 32),
+        patch.object(adapter.StreamingMegatronOptimizerAccessor, "_exchange", exchange),
+    ):
+        for remainders, fmt in product((False, True), FORMATS):
+            # A dense-only PP rank with no trainable tensors must still finish the plan.
+            options = {"native": remainders, "empty_dense_stage": fmt == "dcp"}
+            source = _phase7_state(split, **options)
+            layout = pipeline if fmt == "dcp" else wider
+            target = _phase7_state(
+                layout,
+                offset=23,
+                lr=0.2,
+                dummy=fmt != "hf",
+                initialized=False,
+                **options,
+            )
+            path = root / f"precision-{remainders}-{fmt}"
+            MegatronCheckpointer.save(path, source, checkpoint_format=fmt)
+            MegatronCheckpointer.load(path, target)
+            _phase7_check(target, _phase7_state(layout, **options), 5)
+            wrong = _phase7_state(
+                layout,
+                native=not remainders,
+                empty_dense_stage=fmt == "dcp",
+                offset=43,
+                dummy=True,
+            )
+            before = [p.detach().clone() for p in wrong["model"].parameters()]
+            with pytest.raises(
+                ValueError, match="incompatible saved optimizer encoding"
+            ):
+                MegatronCheckpointer.load(path, wrong)
+            assert all(
+                torch.equal(p, expected)
+                for p, expected in zip(wrong["model"].parameters(), before, strict=True)
+            )
+    assert seen == {torch.bfloat16, torch.float32, torch.int16}
+
+    from safetensors.torch import load_file
+
+    reference = load_file(root / "precision-True-hf" / "model.safetensors")
+    for fmt in FORMATS:
+        reads = []
+
+        def factory(request):
+            _check_meta_request(request)
+            expected = {}
+            for key, placeholder in request.tensors.items():
+                full = reference[
+                    f"optimizer.{key}" if request.component == "optimizer" else key
+                ]
+                assert full.dtype == placeholder.dtype
+                flat = full.reshape(-1).view(torch.uint8)
+                packed = torch.empty_like(placeholder, device="cpu")
+                raw = packed.reshape(-1).view(torch.uint8)
+                offset = 0
+                for start, end in request.ownership[key]:
+                    count = end - start
+                    raw[offset : offset + count].copy_(flat[start:end])
+                    offset += count
+                expected[key] = packed
+            accessor = MemoryAccessor(
+                request,
+                expected
+                if request.mode == "save"
+                else {key: torch.zeros_like(value) for key, value in expected.items()},
+            )
+            if request.mode == "load":
+                reads.append((accessor, expected))
+            return accessor
+
+        source = _phase7_state(split, native=True, device="meta")
+        target = _phase7_state(pipeline, native=True, device="meta", initialized=False)
+        path = root / f"meta-{fmt}"
+        MegatronCheckpointer.save(
+            path, source, checkpoint_format=fmt, data_accessor=factory
+        )
+        MegatronCheckpointer.load(path, target, data_accessor=factory)
+        assert len(reads) == 2
+        for accessor, expected in reads:
+            assert all(
+                torch.equal(
+                    value.reshape(-1).view(torch.uint8),
+                    expected[key].reshape(-1).view(torch.uint8),
+                )
+                for key, value in accessor.storage.items()
+            )
+        for child in _phase5_children(target):
+            assert child.optimizer.param_groups[0]["step"] == 5
+            for slots in child.optimizer.state.values():
+                assert all(tensor.device.type == "meta" for tensor in slots.values())
+
+
+def _phase7_faults(root, split):
+    from gdcp.adapters import _megatron_optimizer as opt_adapter
+    from gdcp.adapters import megatron as model_adapter
+
+    # Astra P0-1: failing byte-view prep in _exchange_round must abort cleanly
+    # before peers enter all_to_all_single.
+    source = _phase7_state(split, native=True)
+    original_round_peers = opt_adapter._round_peers
+    triggered = [False]
+
+    def failing_view(self, *args, **kwargs):
+        if get_rank() == 0 and not triggered[0] and args == (torch.uint8,):
+            triggered[0] = True
+            raise MemoryError("injected byte-view OOM")
+        return original_view(self, *args, **kwargs)
+
+    original_view = torch.Tensor.view
+    # Trigger failure only inside _exchange_round via a narrow patch on _round_peers
+    # returning a bad receiver or via patching Tensor.view during save.
+    with patch.object(opt_adapter, "_round_peers", original_round_peers):
+        with patch.object(torch.Tensor, "view", failing_view):
+            with pytest.raises((MemoryError, RuntimeError)):
+                MegatronCheckpointer.save(
+                    root / "fault-byte-view", source, checkpoint_format="hf"
+                )
+
+    # Astra P0-2: rank-local failure inside _encode_extra_objects must stay
+    # inside a collective boundary without shifting subsequent optimizer votes.
+    active = _phase7_state(split, extra="u8", native=True)
+    original_encode = model_adapter._encode_extra_objects
+
+    def failing_encode(*args, **kwargs):
+        if get_rank() == 0:
+            raise MemoryError("injected extra encoding OOM")
+        return original_encode(*args, **kwargs)
+
+    with patch.object(model_adapter, "_encode_extra_objects", failing_encode):
+        with pytest.raises((MemoryError, RuntimeError)):
+            MegatronCheckpointer.save(
+                root / "fault-extra-encode", active, checkpoint_format="hf"
+            )
+    # Confirm subsequent healthy save+load still succeeds cleanly on all ranks.
+    MegatronCheckpointer.save(root / "fault-recovery", active, checkpoint_format="hf")
+
+
+def phase7_gloo_worker(rank, root, world_size, mode):
+    torch.set_num_threads(1)
+    timeout = timedelta(seconds=45)
+    root = Path(root)
+    init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timeout,
+    )
+    try:
+        with patch.dict(
+            sys.modules,
+            {
+                "transformer_engine.pytorch.optimizers": SimpleNamespace(
+                    FusedAdam=FusedAdam
+                )
+            },
+        ):
+            split = phase5_groups(1, 2, 2, 2, timeout)
+            pipeline = phase5_groups(2, 1, 2, 1, timeout)
+            if mode == "standard":
+                merged = phase5_groups(1, 2, 1, 2, timeout)
+                _phase7_standard(root, split, pipeline, merged)
+            else:
+                wider = phase5_groups(1, 1, 4, 1, timeout)
+                if mode == "precision":
+                    _phase7_precision(root, split, wider, pipeline)
+                    _phase7_faults(root, split)
+                else:
+                    merged = phase5_groups(1, 2, 1, 2, timeout)
+                    changed = phase5_groups(2, 2, 1, 2, timeout)
+                    _phase7_model_roundtrips(
+                        root, (split, wider, merged, pipeline, changed)
+                    )
+                    _phase7_expert_extra(
+                        root,
+                        phase5_groups(1, 1, 2, 1, timeout),
+                        phase5_groups(2, 1, 1, 1, timeout),
+                        wider,
+                    )
+    finally:
+        destroy_process_group()
+
+
 def run_real(root):
     from importlib.metadata import version
 
@@ -3312,6 +3918,17 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
 
     from gdcp.desc import read_objects
 
+    def fp32_master(fields, key):
+        # TE rounds the high half into BF16. Undo the carry from the signed low half.
+        name = key.removeprefix("optimizer.state.").removesuffix(
+            ".main_param_remainder"
+        )
+        high = fields[name].view(torch.int16).to(torch.int32)
+        low = fields[key].to(torch.int32)
+        return (((high - (low < 0).to(torch.int32)) << 16) | (low & 0xFFFF)).view(
+            torch.float32
+        )
+
     error = None
     if get_rank() == 0:
         try:
@@ -3322,7 +3939,12 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
                 mixed = optimizer_precision in (torch.bfloat16, torch.float16)
                 if mixed:
                     model_keys = [k for k in baseline if not k.startswith("optimizer.")]
-                    opt_keys = [k for k in baseline if k.startswith("optimizer.")]
+                    opt_keys = [
+                        k
+                        for k in baseline
+                        if k.startswith("optimizer.")
+                        and baseline[k].dtype != torch.int16
+                    ]
                     torch.testing.assert_close(
                         {k: actual[k] for k in model_keys},
                         {k: baseline[k] for k in model_keys},
@@ -3335,6 +3957,14 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
                         atol=0.01,
                         rtol=0.15,
                     )
+                    for key in baseline:
+                        if key.endswith(".main_param_remainder"):
+                            torch.testing.assert_close(
+                                fp32_master(actual, key),
+                                fp32_master(baseline, key),
+                                atol=0.002,
+                                rtol=0.08,
+                            )
                 else:
                     torch.testing.assert_close(actual, baseline, atol=2e-5, rtol=2e-3)
                 # Also verify persisted Adam step and grad scaler state in optimizer.json.
@@ -3348,9 +3978,19 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
                     scaler == expected_scaler
                     for scaler in s_first["grad_scalers"] + s_second["grad_scalers"]
                 )
-                assert {
-                    k: v["step"] for k, v in s_second["parameters"].items()
-                } == {k: v["step"] for k, v in s_first["parameters"].items()}
+                assert {k: v["step"] for k, v in s_second["parameters"].items()} == {
+                    k: v["step"] for k, v in s_first["parameters"].items()
+                }
+                if s_first["version"] == 2:
+
+                    def clocks(metadata):
+                        return {
+                            name: group["step"]
+                            for group in metadata["param_groups"]
+                            for name in group["params"]
+                        }
+
+                    assert clocks(m_first) == clocks(m_second)
             else:
                 for name in actual:
                     assert torch.equal(
@@ -3365,18 +4005,156 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
         raise AssertionError(box[0])
 
 
-def run_real_moe(root, case="all", *, optimizer_case=None):
+def _phase7_check_real_clocks(state, clock, *, precision_aware, active_only=False):
+    for child in _phase5_children(state):
+        inner = child.optimizer
+        for group in inner.param_groups:
+            if group["params"] or not active_only:
+                assert group.get("step") == clock
+            for main in group["params"]:
+                slots = inner.state.get(main, {})
+                if not slots:
+                    continue
+                assert "step" not in slots
+                if precision_aware:
+                    dtype = (
+                        torch.int16 if main.dtype == torch.bfloat16 else torch.float32
+                    )
+                    assert slots["master_param"].dtype == dtype
+                    assert set(inner._scales[main]) == {"exp_avg", "exp_avg_sq"}
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        assert slots[key].dtype == torch.bfloat16
+                        assert torch.equal(
+                            inner._scales[main][key],
+                            torch.ones_like(inner._scales[main][key]),
+                        )
+
+
+def _phase7_gpu_extra_modules(wrapped):
+    model = wrapped.module.module
+    yield model.decoder.layers[0].self_attention.linear_qkv, 1, None
+    moe = model.decoder.layers[1].mlp
+    fc = moe.experts.linear_fc1
+    yield fc, fc.num_gemms, tuple(moe.local_expert_indices)
+
+
+def _phase7_gpu_extra_expected(state, count, experts, *, replicated):
+    if replicated and experts is not None:
+        slots = state.scale.numel() // count
+        rows = torch.arange(
+            slots, dtype=state.scale.dtype, device=state.scale.device
+        ).unsqueeze(1)
+        cols = torch.tensor(
+            [10 * (idx + 1) for idx in experts],
+            dtype=state.scale.dtype,
+            device=state.scale.device,
+        ).unsqueeze(0)
+        scale = (rows + cols).reshape(-1)
+        amax = (rows + cols + 100).reshape(-1).expand_as(state.amax_history)
+        return scale, amax
+    delta = 0 if replicated else get_rank()
+    sequence = torch.arange(
+        state.scale.numel(), dtype=state.scale.dtype, device=state.scale.device
+    )
+    return sequence + 1 + delta, (sequence + 17 + delta).expand_as(state.amax_history)
+
+
+def _phase7_gpu_extra_save(root, wrapped, *, replicated=False):
+    from transformer_engine.common.recipe import DelayedScaling
+    from transformer_engine.pytorch import fp8_autocast
+
+    modules = list(_phase7_gpu_extra_modules(wrapped))
+    for module, _, _ in modules:
+        extra = module.get_extra_state()
+        assert extra.dtype == torch.uint8 and extra.numel() == 0
+    if not replicated:
+        MegatronCheckpointer.save(
+            root / "empty-extra", {"model": wrapped}, checkpoint_format="hf"
+        )
+
+    with fp8_autocast(
+        enabled=True,
+        fp8_recipe=DelayedScaling(amax_history_len=4, reduce_amax=False),
+    ):
+        for module, count, _ in modules:
+            module.init_fp8_metadata(num_gemms=count)
+    # Write deterministic scale/amax outside fp8_autocast so exit-time hooks
+    # cannot clobber per-rank or replicated sentinels.
+    for module, count, experts in modules:
+        for direction in ("scaling_fwd", "scaling_bwd"):
+            state = module.fp8_meta[direction]
+            scale, amax = _phase7_gpu_extra_expected(
+                state, count, experts, replicated=replicated
+            )
+            state.scale.copy_(scale)
+            state.amax_history.copy_(amax)
+    for module, count, _ in modules:
+        raw = module.get_extra_state()
+        assert raw.dtype == torch.uint8 and raw.numel() > 0
+        if count > 1:
+            assert len(module._split_extra_state(raw)) == count
+    name = "replicated-extra" if replicated else "active-extra"
+    MegatronCheckpointer.save(root / name, {"model": wrapped}, checkpoint_format="dcp")
+
+
+def _phase7_gpu_extra_load(root, wrapped, *, replicated=False):
+    def check_all_ranks(fn):
+        error = None
+        try:
+            fn()
+        except BaseException as exc:
+            error = f"rank {get_rank()} {type(exc).__name__}: {exc}"
+        gathered = [None] * get_world_size()
+        all_gather_object(gathered, error)
+        failures = [msg for msg in gathered if msg is not None]
+        if failures:
+            raise AssertionError("; ".join(failures))
+
+    if not replicated:
+        MegatronCheckpointer.load(root / "empty-extra", {"model": wrapped})
+        check_all_ranks(
+            lambda: [
+                (_ for _ in ()).throw(AssertionError("expected empty extra_state"))
+                if module.get_extra_state().numel() != 0
+                else None
+                for module, _, _ in _phase7_gpu_extra_modules(wrapped)
+            ]
+        )
+    name = "replicated-extra" if replicated else "active-extra"
+    MegatronCheckpointer.load(root / name, {"model": wrapped})
+
+    def verify():
+        for module, count, experts in _phase7_gpu_extra_modules(wrapped):
+            assert module.get_extra_state().numel() > 0
+            assert module.fp8_meta["num_gemms"] == count
+            for direction in ("scaling_fwd", "scaling_bwd"):
+                state = module.fp8_meta[direction]
+                scale, amax = _phase7_gpu_extra_expected(
+                    state, count, experts, replicated=replicated
+                )
+                torch.testing.assert_close(state.scale, scale, atol=0, rtol=0)
+                torch.testing.assert_close(state.amax_history, amax, atol=0, rtol=0)
+
+    check_all_ranks(verify)
+    if not replicated:
+        with pytest.raises(ValueError, match="active target TransformerEngine"):
+            MegatronCheckpointer.load(root / "empty-extra", {"model": wrapped})
+
+
+def run_real_moe(root, case="all", *, optimizer_case=None, te_case=None):
     from importlib.metadata import version
 
     assert version("megatron-core") == "0.20.1"
+    if te_case is not None:
+        assert version("transformer-engine") == "2.17.0"
+    initial_pgs = set(torch.distributed.distributed_c10d._world.pg_map)
     parallel = import_module("megatron.core.parallel_state")
     ddp = import_module("megatron.core.distributed")
     optim = import_module("megatron.core.optimizer")
     schedule = import_module("megatron.core.pipeline_parallel.schedules")
     GPTModel = import_module("megatron.core.models.gpt").GPTModel
-    block_spec = import_module(
-        "megatron.core.models.gpt.gpt_layer_specs"
-    ).get_gpt_decoder_block_spec
+    gpt_specs = import_module("megatron.core.models.gpt.gpt_layer_specs")
+    AttnBackend = import_module("megatron.core.transformer.enums").AttnBackend
     TransformerConfig = import_module("megatron.core.transformer").TransformerConfig
     Float16Module = import_module("megatron.core.transformer.module").Float16Module
     seed_cuda = import_module(
@@ -3397,6 +4175,8 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
         moe=True,
     ):
         pp, tp, ep, etp = layout
+        te = te_case is not None
+        precision_aware = te_case == "precision-aware"
         parallel.initialize_model_parallel(
             tensor_model_parallel_size=tp,
             pipeline_model_parallel_size=pp,
@@ -3424,13 +4204,14 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
             num_moe_experts=4 if moe else None,
             moe_ffn_hidden_size=64,
             moe_layer_freq=[0, 1] if moe else [0, 0],
-            moe_grouped_gemm=False,
+            moe_grouped_gemm=te and moe,
             moe_router_topk=4,
             moe_router_score_function="sigmoid",
             moe_router_enable_expert_bias=moe,
             moe_token_dispatcher_type="allgather",
-            moe_shared_expert_intermediate_size=None if bias or not moe else 32,
-            moe_shared_expert_gate=moe and not bias,
+            moe_shared_expert_intermediate_size=None if te or bias or not moe else 32,
+            moe_shared_expert_gate=moe and not bias and not te,
+            moe_use_grouped_tensor=False,
             gated_linear_unit=True,
             activation_func=torch.nn.functional.silu,
             add_bias_linear=bias,
@@ -3439,10 +4220,17 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
             attention_dropout=0,
             hidden_dropout=0,
             masked_softmax_fusion=False,
+            **({"attention_backend": AttnBackend.unfused} if te else {}),
         )
         stage = parallel.get_pipeline_model_parallel_rank()
-        spec = block_spec(config, use_transformer_engine=False, pp_rank=stage)
-        if config.sequence_parallel:
+        spec = (
+            gpt_specs.get_gpt_layer_with_transformer_engine_spec()
+            if te and not moe
+            else gpt_specs.get_gpt_decoder_block_spec(
+                config, use_transformer_engine=te, pp_rank=stage
+            )
+        )
+        if config.sequence_parallel and not te:
             from megatron.core.transformer.torch_norm import WrappedTorchNorm
 
             class _SequenceParallelLayerNorm(torch.nn.LayerNorm):
@@ -3476,7 +4264,9 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
         ).to(device)
         for layer in module.decoder.layers:
             if moe and layer.layer_number == 2:
-                assert type(layer.mlp.experts).__name__ == "SequentialMLP"
+                assert type(layer.mlp.experts).__name__ == (
+                    "TEGroupedMLP" if te else "SequentialMLP"
+                )
         if dtype != torch.float32:
             module = Float16Module(config, module)
         wrapped = ddp.DistributedDataParallel(
@@ -3484,11 +4274,15 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
             ddp.DistributedDataParallelConfig(
                 use_distributed_optimizer=distributed,
                 num_distributed_optimizer_instances=instances,
-                grad_reduce_in_fp32=True,
+                grad_reduce_in_fp32=not precision_aware,
             ),
             module,
         )
-        with patch.object(optim, "USING_PYTORCH_OPTIMIZER", True):
+        with (
+            nullcontext()
+            if te
+            else patch.object(optim, "USING_PYTORCH_OPTIMIZER", True)
+        ):
             optimizer = optim.get_megatron_optimizer(
                 optim.OptimizerConfig(
                     lr=lr,
@@ -3499,6 +4293,18 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
                     params_dtype=dtype,
                     initial_loss_scale=16 if seed == 425 else 2,
                     loss_scale_window=2,
+                    **(
+                        {
+                            "use_precision_aware_optimizer": True,
+                            "main_params_dtype": torch.float32,
+                            "main_grads_dtype": torch.bfloat16,
+                            "exp_avg_dtype": torch.bfloat16,
+                            "exp_avg_sq_dtype": torch.bfloat16,
+                            "store_param_remainders": True,
+                        }
+                        if precision_aware
+                        else {}
+                    ),
                 ),
                 [wrapped],
                 use_gloo_process_groups=False,
@@ -3506,11 +4312,17 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
         children = optimizer.chained_optimizers
         assert len(children) == (2 if moe and (ep != 1 or tp != etp) else 1)
         for index, child in enumerate(children):
+            if te:
+                from transformer_engine.pytorch.optimizers import (
+                    FusedAdam as RealFusedAdam,
+                )
+
+                assert type(child.optimizer) is RealFusedAdam
             assert all(
                 group["is_expert_parallel"] == bool(index)
                 for group in child.optimizer.param_groups
             )
-        if pp == 2 and stage == 0:
+        if pp == 2 and stage == 0 and len(children) > 1:
             assert not children[1].gbuf_ranges
         return {"model": wrapped, "optimizer": optimizer}
 
@@ -3563,6 +4375,107 @@ def run_real_moe(root, case="all", *, optimizer_case=None):
         torch.cuda.empty_cache()
         torch.distributed.barrier()
         parallel.destroy_model_parallel()
+        leaked = [
+            pg
+            for pg in list(torch.distributed.distributed_c10d._world.pg_map)
+            if pg not in initial_pgs
+        ]
+        for pg in leaked:
+            destroy_process_group(pg)
+
+    if te_case is not None:
+        if te_case == "extra-state-gpu":
+            layout = (1, 1, 2, 1)
+            source = make(layout, bias=False, seed=425, lr=0.001, dtype=torch.bfloat16)
+            _phase7_gpu_extra_save(root, source["model"])
+            del source
+            teardown()
+            target = make(layout, bias=False, seed=913, lr=0.05, dtype=torch.bfloat16)
+            _phase7_gpu_extra_load(root, target["model"])
+            del target
+            teardown()
+            # Also exercise real TE grouped split/merge down to 1 local expert (EP=4).
+            source = make(layout, bias=False, seed=425, lr=0.001, dtype=torch.bfloat16)
+            _phase7_gpu_extra_save(root, source["model"], replicated=True)
+            del source
+            teardown()
+            single = make(
+                (1, 1, 4, 1), bias=False, seed=913, lr=0.05, dtype=torch.bfloat16
+            )
+            _phase7_gpu_extra_load(root, single["model"], replicated=True)
+            del single
+            teardown()
+            return
+
+        moe = te_case != "dense-std"
+        configurations = {
+            "dense-std": ((1, 2, 1, 2), ((1, 1, 1, 1), (2, 2, 1, 2))),
+            "grouped-moe": ((1, 2, 2, 2), ((1, 1, 4, 1), (1, 2, 1, 2), (2, 1, 1, 2))),
+            "precision-aware": ((1, 2, 2, 2), ((1, 2, 2, 2), (1, 1, 4, 1))),
+        }
+        source_layout, targets = configurations[te_case]
+        formats = FORMATS if te_case == "dense-std" else ("hf",)
+        source = make(
+            source_layout,
+            bias=False,
+            seed=425,
+            lr=0.001,
+            dtype=torch.bfloat16,
+            moe=moe,
+        )
+        step(source)
+        if te_case == "precision-aware":
+            for child in _phase5_children(source):
+                assert "_scales" in vars(child.optimizer)
+        for fmt in formats:
+            MegatronCheckpointer.save(
+                root / f"first-{fmt}", source, checkpoint_format=fmt
+            )
+        expected_loss = step(source)
+        MegatronCheckpointer.save(root / "next", source, checkpoint_format="hf")
+        del source
+        teardown()
+
+        for index, layout in enumerate(targets):
+            target = make(
+                layout, bias=False, seed=913, lr=0.05, dtype=torch.bfloat16, moe=moe
+            )
+            same_cold = te_case == "precision-aware" and layout == source_layout
+            if te_case == "precision-aware" and not same_cold:
+                step(target)
+                step(target)
+            for fmt in formats:
+                MegatronCheckpointer.load(root / f"first-{fmt}", target)
+                _phase7_check_real_clocks(
+                    target, 1, precision_aware=te_case == "precision-aware"
+                )
+                loaded = root / f"loaded-{index}-{fmt}"
+                MegatronCheckpointer.save(loaded, target, checkpoint_format="hf")
+                _compare_hf_checkpoints(root / "first-hf", loaded)
+                loss = step(target)
+                if same_cold:
+                    torch.testing.assert_close(loss, expected_loss, atol=0, rtol=0)
+                else:
+                    torch.testing.assert_close(
+                        loss, expected_loss, atol=0.035, rtol=0.015
+                    )
+                _phase7_check_real_clocks(
+                    target,
+                    2,
+                    precision_aware=te_case == "precision-aware",
+                    active_only=True,
+                )
+                after = root / f"target-next-{index}-{fmt}"
+                MegatronCheckpointer.save(after, target, checkpoint_format="hf")
+                _compare_hf_checkpoints(
+                    root / "next",
+                    after,
+                    trained=not same_cold,
+                    optimizer_precision=torch.bfloat16,
+                )
+            del target
+            teardown()
+        return
 
     if optimizer_case is not None:
         family, variant = optimizer_case
@@ -3704,7 +4617,9 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
-    if sys.argv[2] == "real" or sys.argv[2].startswith(("real-moe:", "real-opt:")):
+    if sys.argv[2] == "real" or sys.argv[2].startswith(
+        ("real-moe:", "real-opt:", "te-")
+    ):
         torch.cuda.set_device(rank)
         backend = "nccl"
     else:
@@ -3723,7 +4638,9 @@ if __name__ == "__main__":
     )
     try:
         if backend == "nccl":
-            if sys.argv[2].startswith("real-opt:"):
+            if sys.argv[2].startswith("te-"):
+                run_real_moe(root, te_case=sys.argv[2].removeprefix("te-"))
+            elif sys.argv[2].startswith("real-opt:"):
                 _, family, variant = sys.argv[2].split(":")
                 run_real_moe(root, optimizer_case=(family, variant))
             elif sys.argv[2].startswith("real-moe:"):
