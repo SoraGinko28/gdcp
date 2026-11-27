@@ -595,6 +595,9 @@ def run_real(root):
         model_parallel_cuda_manual_seed(425)
 
     def make(tp, lr, query_groups, *, fp16=False):
+        seed = 425 if lr == 0.001 else 913
+        torch.manual_seed(seed)
+        model_parallel_cuda_manual_seed(seed)
         dtype = torch.float16 if fp16 else torch.bfloat16
         config = TransformerConfig(
             num_layers=1,
@@ -660,7 +663,7 @@ def run_real(root):
         else:
             loss = model(tokens, tokens, mask, labels=(tokens + 1)).mean()
         opt.scale_loss(loss).backward()
-        model.finish_grad_sync()
+        ddp.finalize_model_grads([model])
         assert opt.step()[0]
         return loss.detach()
 
