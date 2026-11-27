@@ -266,7 +266,15 @@ def file_size(path):
     return path.stat().st_size
 
 
-def localize(path, stack, *, latest=False, manifest_only=False, selective=False):
+def localize(
+    path,
+    stack,
+    *,
+    latest=False,
+    manifest_only=False,
+    selective=False,
+    allow_native_formats=True,
+):
     target = checkpoint_path(path)
     if not isinstance(target, HdfsPath):
         return target, {}
@@ -277,14 +285,18 @@ def localize(path, stack, *, latest=False, manifest_only=False, selective=False)
         _download_file(client, remote / desc.MANIFEST_NAME, local / desc.MANIFEST_NAME)
     else:
         cache = _ReadCache(client, remote, local)
-        _stage_metadata(cache, selective, stack)
+        _stage_metadata(
+            cache, selective, stack, allow_native_formats=allow_native_formats
+        )
     return local, {"HDFS revision": str(HdfsPath(target.authority, remote))}
 
 
-def _stage_metadata(cache, selective, stack):
+def _stage_metadata(cache, selective, stack, *, allow_native_formats=True):
     root = cache.root
     markers = (desc.MANIFEST_NAME, desc.HF_COMMITTED_NAME)
-    if not selective or not any(root / name in cache.sizes for name in markers):
+    if not selective or (
+        allow_native_formats and not any(root / name in cache.sizes for name in markers)
+    ):
         for file in cache.sizes:
             cache.fetch(file)
         return

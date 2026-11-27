@@ -356,7 +356,10 @@ def _check_core_node(node, file, forbidden):
 
 def test_gdcp_torch_imports_are_confined_to_framework_adapter_and_accessor():
     allowed = {
+        "adapters/_megatron_optimizer.py",
+        "adapters/_torch_runtime.py",
         "adapters/fsdp2.py",
+        "adapters/megatron.py",
         "adapters/torch_access.py",
         "adapters/torch_placements.py",
         "adapters/optimizer_state.py",

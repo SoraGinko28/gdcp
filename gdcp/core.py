@@ -189,12 +189,20 @@ def _agree_load(state, ctx, format_options):
     return _agree(ctx, prepare)
 
 
-def _read_agreement(stack, path, state, ctx, options_for, *, latest=False):
+def _read_agreement(
+    stack, path, state, ctx, options_for, *, latest=False, allow_native_formats=True
+):
     local = None
 
     def options():
         nonlocal local
-        local, identity = _hdfs.localize(path, stack, latest=latest, selective=True)
+        local, identity = _hdfs.localize(
+            path,
+            stack,
+            latest=latest,
+            selective=True,
+            allow_native_formats=allow_native_formats,
+        )
         return {**options_for(local), **identity}
 
     agreed = _agree_load(state, ctx, options)
@@ -797,6 +805,9 @@ def _strict_tensor(component, tensor_id, named, saved):
     if list(meta.global_shape) != saved["shape"] or logical != saved.get(
         "logical_shape", saved["shape"]
     ):
+        hint = component.shape_hints.get(tensor_id)
+        if hint and logical and saved["shape"] and logical[0] != saved["shape"][0]:
+            raise _Failure(_LoadValidationError(ValueError(f"{tensor_id}: {hint}")))
         raise ValueError(f"{component.name}: shape mismatch for {tensor_id}")
     if meta.dtype != saved["dtype"] or meta.itemsize != saved["itemsize"]:
         raise ValueError(f"{component.name}: dtype mismatch for {tensor_id}")

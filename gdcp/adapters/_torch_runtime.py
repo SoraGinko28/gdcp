@@ -92,6 +92,8 @@ def _context(process_group=None) -> RankContext:
 
 def _unwrap(result):
     if type(result) is Err:
+        if isinstance(result.value, core._LoadValidationError):
+            raise result.value.cause
         raise RuntimeError(result.value.msg)
     return result.value
 
@@ -401,9 +403,10 @@ def save_checkpoint(
 
     snapshot, components, keys = _unwrap(core._agree(ctx, describe))
 
+    if isinstance(root, _hdfs.HdfsPath):
+        collective_fn(ctx, _hdfs.require_client)
+
     def materialize():
-        if isinstance(root, _hdfs.HdfsPath):
-            _hdfs.require_client()
         state, metadata, replaced_model = prepare_save_state(
             checkpoint_state,
             snapshot,
@@ -476,7 +479,14 @@ def _save_agreement_options(route, max_shard_size, dtype):
     return {"dispatch": route, **options}
 
 
-def _load_format(root, state):
+def _native_formats(root):
+    native_dcp = _hdfs.is_file(root / ".metadata") or any(
+        _hdfs.is_file(root / name / ".metadata") for name in ("model", "optimizer")
+    )
+    return hf._has_native_files(root), native_dcp
+
+
+def _load_format(root, state, *, allow_native_formats: bool = True):
     core._require_not_pending(root)
     marker = desc._completion_marker(root)
     if marker == desc.MANIFEST_NAME:
@@ -487,10 +497,9 @@ def _load_format(root, state):
         return "dcp" if "distcp" in formats else "safetensors"
     if marker == desc.HF_COMMITTED_NAME:
         return "hf"
-    native_hf = hf._has_native_files(root)
-    native_dcp = (root / ".metadata").is_file() or any(
-        (root / name / ".metadata").is_file() for name in ("model", "optimizer")
-    )
+    if not allow_native_formats:
+        return None
+    native_hf, native_dcp = _native_formats(root)
     if native_hf and native_dcp:
         raise ValueError("ambiguous checkpoint format: native HF and DCP files")
     if native_hf:
@@ -510,14 +519,24 @@ def _latest_step(root):
 
 
 def _load_agreement_options(
-    path, state, preflight, validate_groups, common_only, custom_accessor=False
+    path,
+    state,
+    preflight,
+    validate_groups,
+    common_only,
+    custom_accessor=False,
+    *,
+    allow_native_formats: bool = True,
 ):
-    fmt = _load_format(path, state)
+    fmt = _load_format(path, state, allow_native_formats=allow_native_formats)
     options = {"custom data accessor": custom_accessor}
+    if fmt is None and not allow_native_formats and any(_native_formats(path)):
+        message = f"{path}: native HF/DCP formats are not supported; expected a GDCP checkpoint"
+        raise core._Failure(core._LoadValidationError(ValueError(message)))
     if fmt is None and path.is_dir() and not desc.STEP_DIRECTORY.fullmatch(path.name):
         path = _latest_step(path)
         options["generation"] = path.name
-        fmt = _load_format(path, state)
+        fmt = _load_format(path, state, allow_native_formats=allow_native_formats)
     if fmt is None:
         raise ValueError(
             f"missing checkpoint completion marker or native format files in {path}"
@@ -547,6 +566,7 @@ def load_checkpoint(
     _preflight=None,
     context_fn=_context,
     adapter_factory,
+    allow_native_formats: bool = True,
     collective_fn=_collective,
     finish_fn=_finish,
 ):
@@ -555,12 +575,13 @@ def load_checkpoint(
         loading=True, common_only=common_only, data_accessor=data_accessor
     )
 
-    def prepare():
+    def prepare_target():
         if _preflight is not None:
             _preflight()
-        return _hdfs.checkpoint_path(path), adapter.describe(checkpoint_state, ctx)
+        return _hdfs.checkpoint_path(path)
 
-    root, state = collective_fn(ctx, prepare)
+    root = collective_fn(ctx, prepare_target)
+    state = collective_fn(ctx, lambda: adapter.describe(checkpoint_state, ctx))
 
     def preflight(objects):
         adapter.prepare_restore(checkpoint_state, objects)
@@ -588,8 +609,10 @@ def load_checkpoint(
                     validate_groups,
                     common_only,
                     data_accessor is not None,
+                    allow_native_formats=allow_native_formats,
                 ),
                 latest=True,
+                allow_native_formats=allow_native_formats,
             )
         )
         path = local / options.get("generation", "")
@@ -623,8 +646,6 @@ def load_checkpoint(
                 validate_groups=validate_groups,
                 optional_rank_state=common_only,
             )
-    if type(result) is Err and isinstance(result.value, core._LoadValidationError):
-        raise result.value.cause
     _unwrap(result)
     collective_fn(ctx, lambda: finish_fn(state))
     collective_fn(ctx, lambda: adapter.restore(checkpoint_state, state))

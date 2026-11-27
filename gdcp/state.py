@@ -28,6 +28,7 @@ class Component:
     data_request: DataAccessorRequest | None = field(default=None, repr=False)
     # Export conversions retain the source accessor for replica validation.
     source_accessor: DTensorDataAccessor | None = field(default=None, repr=False)
+    shape_hints: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass

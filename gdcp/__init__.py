@@ -1,7 +1,7 @@
-"""Framework-neutral checkpoints over GDTensor, with an FSDP2 facade."""
+"""Framework-neutral GDTensor checkpoints with FSDP2 and Megatron facades."""
 
 from .access import DataAccessorRequest
-from .checkpointer import FSDP2Checkpointer
+from .checkpointer import FSDP2Checkpointer, MegatronCheckpointer
 from .core import inspect, load, save
 
 
@@ -39,6 +39,7 @@ def load_hf(path, model_or_state, **kwargs):
 __all__ = [
     "DataAccessorRequest",
     "FSDP2Checkpointer",
+    "MegatronCheckpointer",
     "inspect",
     "load",
     "save",

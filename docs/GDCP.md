@@ -1,4 +1,4 @@
-# GDCP v1: FSDP2 checkpoints
+# GDCP v1 checkpoints
 
 `gdcp.FSDP2Checkpointer` saves one FSDP2 module, its PyTorch optimizer, and
 arbitrary picklable per-rank extra state. All members of the checkpoint process group call save/load with the same
@@ -112,6 +112,43 @@ the packed local buffer. Storage remains a single logical copy in global order
 with the existing row-sharded disk layout. Ownership work scales with runs,
 rather than enumerating every element. Private PyTorch placement access is
 isolated in `gdcp/adapters/torch_placements.py`.
+
+## Megatron-Core checkpoints
+
+`gdcp.MegatronCheckpointer.save(path, state)` and `.load(path, state)` support
+tensor and data parallelism (TP × DP) on `megatron-core==0.20.1`. Pass a
+`model` and, for training-state checkpoints, its `DistributedOptimizer` or a
+`ChainedOptimizer` of distributed optimizers using PyTorch Adam or AdamW.
+Pass picklable per-rank state in `extra_state`. Every rank in the checkpoint
+group participates. The adapter unwraps `DDP(Float16Module(GPTModel))` and
+synchronizes pending parameter gathers on the outer DDP wrapper. Loading
+restores live parameters and optimizer shards in place and can change TP and
+DP sizes for a compatible model.
+
+GQA requires `num_query_groups` to be at least the TP size and divisible by
+it on both layouts. Set `expert_tensor_parallel_size=1` for dense models.
+SwiGLU checkpoint tensors preserve the separate gate and
+value slices of the first MLP projection across TP sizes. Keep the padded
+vocabulary size and tied parameter aliases the same on save and load. Tied
+embedding weights are stored once.
+
+Set `checkpoint_format` to `safetensors` (default), `dcp`, or `hf`. All three
+are GDCP checkpoint formats. `hf` uses safetensors and preserves Megatron's
+parameter layout and fully qualified names. Load these training checkpoints
+with `MegatronCheckpointer` using the GDCP completion marker.
+Hugging Face Transformers requires a separate weight conversion.
+`global_steps=N` saves to `global_step_N` unless
+`ignore_append_global_steps_to_folder=True`. Loading the run directory selects
+the latest committed step. `allow_divergent_model_replicas=True` skips model
+replica checks on save while retaining optimizer replica checks. After a
+model-only load with an active `DistributedOptimizer`, call
+`optimizer.reload_model_params()` before training to refresh the FP32 masters
+of BF16 or FP16 parameters.
+
+Unsupported features include PP, EP, CP, MoE, GTP rematerialization,
+Megatron FSDP, non-`None` TransformerEngine `_extra_state`, TE/Apex FusedAdam,
+precision-aware optimizers, `hf_dtype`, native HF/DCP and Megatron's native
+`dist_ckpt` format.
 
 ## Custom tensor data access
 

@@ -181,7 +181,7 @@ def _combined_entry(component, named, available):
 
 
 def _combined(state, available=None, *, optimizer_tensors=None, observe=None):
-    entries, routes, logical, objects = [], {}, {}, {}
+    entries, routes, logical, objects, shape_hints = [], {}, {}, {}, {}
     other_keys = optimizer_keys = available
     if available is not None and optimizer_tensors is not None:
         other_keys = available - optimizer_tensors
@@ -194,6 +194,7 @@ def _combined(state, available=None, *, optimizer_tensors=None, observe=None):
             key = entry.global_tensor_id
             entries.append(entry)
             routes[key] = component.accessor, named.global_tensor_id
+            shape_hints[key] = component.shape_hints.get(named.global_tensor_id)
             logical[key] = component.logical_shapes.get(
                 named.global_tensor_id,
                 list(named.d_tensor.global_tensor_meta.global_shape),
@@ -204,6 +205,9 @@ def _combined(state, available=None, *, optimizer_tensors=None, observe=None):
         "hf", DTensorTable(entries), _CombinedAccessor(routes, observe)
     )
     combined.logical_shapes = logical
+    combined.shape_hints = {
+        key: hint for key, hint in shape_hints.items() if hint is not None
+    }
     return combined, objects
 
 
@@ -576,7 +580,7 @@ def _add_header_file(root, filename, weight_map, headers):
 
 
 def _has_native_files(root):
-    return (root / HF_INDEX_NAME).is_file() or (root / _SINGLE_FILE).is_file()
+    return _hdfs.is_file(root / HF_INDEX_NAME) or _hdfs.is_file(root / _SINGLE_FILE)
 
 
 def _read_completion_marker(root):
@@ -806,11 +810,21 @@ def _load_prepare(path, state, ctx, validate_groups):
         if saved["itemsize"] is None:
             raise ValueError(f"unsupported dtype {saved['dtype']} for {key}")
         logical = combined.logical_shapes.get(key, list(meta.global_shape))
-        if (
+        mismatch = (
             logical != saved["shape"]
             or meta.dtype != saved["dtype"]
             or meta.itemsize != saved["itemsize"]
+        )
+        hint = combined.shape_hints.get(key)
+        if (
+            mismatch
+            and hint
+            and logical
+            and saved["shape"]
+            and logical[0] != saved["shape"][0]
         ):
+            raise core._Failure(core._LoadValidationError(ValueError(f"{key}: {hint}")))
+        if mismatch:
             raise ValueError(f"HF shape/dtype mismatch for {key}")
         entries.append(
             NamedDTensor(
