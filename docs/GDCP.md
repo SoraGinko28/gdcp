@@ -231,11 +231,60 @@ requires `grad_scaler=None` on both sides). The target grad scaler must have a c
 For `ConstantGradScaler`, configure the same fixed loss scale on both sides.
 Megatron-Core's constant scaler exposes an empty state dictionary.
 
-Keep the padded vocabulary size and parameter aliases the same on save and
-load. A GPT tied embedding uses the same checkpoint key on PP=1 and on the
-first and last stages of PP>1. The adapter checks the endpoint copies and
-their optimizer shards on save, including when Megatron packs those shards
-at different bucket offsets. Untied output weights have their own key.
+A GPT tied embedding uses the same checkpoint key on PP=1 and on the first
+and last stages of PP>1. The adapter checks the endpoint copies and their
+optimizer shards on save, including when Megatron packs those shards at
+different bucket offsets. Untied output weights have their own key.
+Parameter aliases must match on save and load.
+
+### Vocabulary padding across TP sizes
+
+The default `unpadded_vocab_size=None` uses the existing Megatron model
+schema (version 1) and requires the same padded vocabulary size on save and
+load. Pass the positive, unpadded vocabulary size on both calls to enable
+schema version 2. Every rank in the checkpoint group must pass the same
+value, including pipeline stages that hold no vocabulary parameters.
+
+```python
+MegatronCheckpointer.save(path, source_state, unpadded_vocab_size=53)
+MegatronCheckpointer.load(path, target_state, unpadded_vocab_size=53)
+```
+
+| Saved model | Load option | Result |
+| --- | --- | --- |
+| Version 1 | `None` | Loads with the original padded vocabulary size. |
+| Version 1 | An integer | Rejected. |
+| Version 2 with size `V` | The same `V` | Loads with any supported TP layout whose padded vocabulary size is at least `V`. |
+| Version 2 with size `V` | `None` or a different integer | Rejected. |
+
+The vocabulary table covers `embedding.word_embeddings.weight`, untied
+`output_layer.weight`, and `output_layer.bias` when present. These dense
+tensors must use stride-1 row sharding, or may be replicated with TP=1.
+They must have the same physical padded row count within each model. Position
+embeddings keep their original checkpoint layout. Setting `V` equal to the
+padded row count is valid and still produces version 2. Common-state-only
+loads can read either version and require `unpadded_vocab_size=None`.
+
+GDCP saves rows `[0, V)` of the vocabulary tensors and their optimizer
+fields. Replica checks compare those rows. A native load restores those rows
+and zeros the physical padding in model parameters and optimizer slots,
+including ranks that hold only padding. For FP32 masters that share model
+storage, GDCP verifies the canonical master bytes before applying model or
+optimizer writes. During that verification, other model weights are staged
+in preallocated temporary files (honoring `GDCP_MEGATRON_SPOOL_DIR`) and
+mutable optimizer writes are spooled.
+
+With a custom `data_accessor`, GDCP presents vocabulary model entries as
+meta tensors with the canonical TP-local row count, which can be zero. The
+request's ownership ranges address the unpadded global tensor. Distributed
+optimizer entries use the same canonical vocabulary with the additional
+intra-instance DP shard. The external accessor owns the bytes and handles
+any redistribution into physical storage and padding initialization.
+
+A change in padded vocabulary size can change cross-entropy when padded
+logits participate in the softmax denominator. For continuation comparisons,
+use a reference on the same target topology and with the same padding, or
+mask padded logits consistently.
 
 Set `checkpoint_format` to `safetensors` (default), `dcp`, or `hf`. All three
 are GDCP checkpoint formats. `hf` uses safetensors and preserves Megatron's

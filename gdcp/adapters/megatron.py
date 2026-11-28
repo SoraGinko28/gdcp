@@ -4,6 +4,7 @@ import base64
 import binascii
 import enum
 import io
+import os
 import pickle
 import pickletools
 import re
@@ -17,6 +18,7 @@ from hashlib import sha256
 from importlib import import_module
 from itertools import chain, product
 from math import prod
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import torch
@@ -37,7 +39,9 @@ from gdtensor.builder import (
 )
 from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
+from ..checkpointer import _validate_unpadded_vocab_size
 from ..state import CheckpointState, RankContext
+from . import _megatron_optimizer as optim
 from . import _torch_runtime as runtime
 from ._megatron_optimizer import (
     OptimizerState,
@@ -50,6 +54,7 @@ from .access_checks import owned_digest
 _ABSENT = object()
 _EMBEDDING = "embedding.word_embeddings.weight"
 _OUTPUT = "output_layer.weight"
+_VOCAB_SLOTS = {_EMBEDDING, _OUTPUT, "output_layer.bias"}
 _TE_EXTRA = "te_extra_state"
 _EXTRA_SUFFIX = re.compile(r"^_extra_state\d*$")
 _QUANTIZED_PARAMETERS = {
@@ -160,6 +165,7 @@ class TensorSpec:
     tp: Replicate | Shard | StridedShard
     vocab: bool
     domain: str = "dense"
+    vocab_padded_rows: int | None = None
 
     def layout(
         self,
@@ -1260,7 +1266,7 @@ def _prepare_extra_restore(saved, entries, owners, bindings):
     return pending
 
 
-def _model_tensors(chunks, topology, tied, loading=False):
+def _model_tensors(chunks, topology, tied, loading=False, unpadded_vocab_size=None):
     tensors: dict[str, Tensor] = {}
     parameters: dict[str, nn.Parameter] = {}
     canonical, domains = {}, {}
@@ -1346,6 +1352,18 @@ def _model_tensors(chunks, topology, tied, loading=False):
                         f"{raw}: Megatron parameter alias crosses dense and expert owners"
                     )
                 canonical.setdefault(id(parameter), names[raw])
+        vocab_slots = {}
+        if unpadded_vocab_size is not None:
+            for raw, parameter in raw_parameters.items():
+                if raw not in names:
+                    continue
+                name = canonical[id(parameter)]
+                if id(parameter) in vocab and raw not in _VOCAB_SLOTS:
+                    raise NotImplementedError(
+                        f"{raw}: unsupported VocabParallelEmbedding slot for unpadded_vocab_size"
+                    )
+                if raw in _VOCAB_SLOTS:
+                    vocab_slots[name] = raw
         chunk_signatures.append(
             (
                 tuple(layers.items()),
@@ -1413,6 +1431,27 @@ def _model_tensors(chunks, topology, tied, loading=False):
                 gated,
                 topology.etp_size if raw in routed else topology.tp_size,
             )
+            padded_rows = None
+            if name in vocab_slots:
+                slot = vocab_slots[name]
+                valid_dim = (
+                    tensor.ndim == 1 if slot.endswith(".bias") else tensor.ndim >= 2
+                )
+                vocab_tp = placement == Shard(0) or (
+                    type(placement) is Replicate and topology.tp_size == 1
+                )
+                if raw in routed or not vocab_tp or not valid_dim:
+                    raise ValueError(
+                        f"{name}: unpadded_vocab_size requires a dense vocabulary tensor "
+                        "with stride-1 row sharding and the expected weight or bias rank"
+                    )
+                padded_rows = tensor.shape[0]
+                if unpadded_vocab_size > padded_rows * topology.tp_size:
+                    raise ValueError(
+                        f"{name}: unpadded_vocab_size={unpadded_vocab_size} exceeds "
+                        f"padded vocabulary size {padded_rows * topology.tp_size}"
+                    )
+                shape[0] = unpadded_vocab_size
             specs[name] = TensorSpec(
                 tuple(tensor.shape),
                 tensor.dtype,
@@ -1425,6 +1464,7 @@ def _model_tensors(chunks, topology, tied, loading=False):
                     or getattr(parameter, "is_embedding_or_output_parameter", False)
                 ),
                 "expert" if raw in routed else "dense",
+                padded_rows,
             )
     return (
         tensors,
@@ -1725,11 +1765,185 @@ def _sync_parameters(chunks, syncs):
             reset()
 
 
+def _vocab_metadata(specs, rows):
+    keys = sorted(
+        key for key, spec in specs.items() if spec.vocab_padded_rows is not None
+    )
+    if not keys:
+        raise ValueError("unpadded_vocab_size requires at least one vocabulary tensor")
+    if len({specs[key].vocab_padded_rows for key in keys}) != 1:
+        raise ValueError(
+            "Megatron vocabulary tensors disagree on padded vocabulary size"
+        )
+    return {"unpadded_vocab_size": rows, "keys": keys}
+
+
+def _local_vocab_rows(spec, tp_size):
+    return (
+        tp_size == 1
+        or spec.shape[0] == 1
+        or (spec.vocab_padded_rows == -(-spec.shape[0] // tp_size))
+    )
+
+
+def _flat_slice(tensor, start, count):
+    if tensor.is_contiguous():
+        return tensor.view(-1).narrow(0, start, count), None
+    indices = torch.unravel_index(
+        torch.arange(start, start + count, device=tensor.device), tensor.shape
+    )
+    return tensor[indices], indices
+
+
+def _vocab_model_transfers(key, spec, stages, topology, cells, loading):
+    rows, *tail = spec.shape
+    width = prod(tail)
+    padded = spec.vocab_padded_rows
+    assert padded is not None
+    tp = topology.tp_size
+    for stage, dp_rank in product(stages, range(topology.dp_cp_size)):
+        physical, canonical = [], []
+        for t in range(tp):
+            rank = cells[stage, t, dp_rank]
+            physical.append(
+                (
+                    rank,
+                    *optim._physical_vocab_interval(
+                        rows, width, padded, t, 0, padded * width
+                    ),
+                )
+            )
+            canonical.append((rank, *optim._vocab_interval(rows, width, tp, t)))
+        yield from optim._vocab_transfers(key, physical, canonical, loading=loading)
+
+
+@torch.no_grad()
+def _exchange_model_vocab(
+    ctx, topology, cells, owners, specs, physical, canonical, *, loading
+):
+    transport = optim._vocab_transport(ctx)
+    for key, spec in specs.items():
+        padded = spec.vocab_padded_rows
+        if padded is None:
+            continue
+        rows = spec.shape[0]
+        start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
+        source, target = (
+            (canonical.get(key), physical.get(key))
+            if loading
+            else (physical.get(key), canonical.get(key))
+        )
+        if _local_vocab_rows(spec, topology.tp_size):
+            if loading:
+                runtime._collective(
+                    ctx,
+                    lambda: (
+                        target.narrow(0, 0, end - start).copy_(source)
+                        if target is not None
+                        else None
+                    ),
+                    label="Megatron vocabulary model copy",
+                )
+            continue
+        limit = max(1, optim._WINDOW_BUDGET // spec.dtype.itemsize)
+        batches = iter(
+            optim._batches(
+                _vocab_model_transfers(
+                    key, spec, owners[key], topology, cells, loading
+                ),
+                limit,
+            )
+        )
+        pending = None
+
+        def consume(item, payload):
+            assert target is not None
+            dest, indices = _flat_slice(target, item.output_offset, item.count)
+            if indices is None:
+                dest.copy_(payload)
+            else:
+                target[indices] = payload.to(target.device)
+
+        def prepare_round():
+            if pending is not None:
+                optim._unpack_exchange(pending, consume)
+            batch = next(batches, None)
+            if batch is None:
+                return None
+            sends = sum(item.count for item in batch if item.sender == transport.rank)
+            receives = sum(
+                item.count for item in batch if item.receiver == transport.rank
+            )
+            send = torch.empty(sends, dtype=spec.dtype, device=transport.device)
+            receive = torch.empty(receives, dtype=spec.dtype, device=transport.device)
+            return optim._pack_exchange(
+                transport,
+                batch,
+                lambda item: _flat_slice(source, item.input_offset, item.count)[0],
+                send,
+                receive,
+            )
+
+        guard = (
+            torch.cuda.device(transport.device)
+            if transport.device.type == "cuda"
+            else nullcontext()
+        )
+        with guard:
+            while True:
+                pending = runtime._collective(
+                    ctx, prepare_round, label="Megatron vocabulary model exchange"
+                )
+                if pending is None:
+                    break
+                optim._exchange_packed(transport, pending)
+
+
+def _allocate_spool_tensor(
+    path: str, shape: tuple[int, ...], dtype: torch.dtype
+) -> Tensor:
+    numel = prod(shape)
+    nbytes = numel * dtype.itemsize
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if nbytes > 0:
+            fallocate = getattr(os, "posix_fallocate", None)
+            if fallocate is not None:
+                fallocate(fd, 0, nbytes)
+            else:
+                remaining = nbytes
+                zeros = b"\x00" * min(remaining, 1024 * 1024)
+                while remaining > 0:
+                    chunk = zeros if remaining >= len(zeros) else b"\x00" * remaining
+                    written = os.write(fd, chunk)
+                    if written <= 0:
+                        raise OSError("incomplete write reserving model staging file")
+                    remaining -= written
+    finally:
+        os.close(fd)
+    return torch.from_file(path, shared=True, size=numel, dtype=dtype).view(shape)
+
+
 class MegatronAdapter:
-    def __init__(self, *, loading=False, common_only=False, data_accessor=None):
+    def __init__(
+        self,
+        *,
+        loading=False,
+        common_only=False,
+        data_accessor=None,
+        unpadded_vocab_size: int | None = None,
+    ):
         self.loading = loading
         self.common_only = common_only
         self.data_accessor = data_accessor
+        self.unpadded_vocab_size = unpadded_vocab_size
+        self.vocab_metadata: dict[str, Any] | None = None
+        self.vocab_staging: dict[str, Tensor] = {}
+        self.model_spool: TemporaryDirectory[str] | None = None
+        self.model_staging: dict[str, Tensor] = {}
+        self.model_targets: dict[str, Tensor] = {}
+        self.staging_accessor = None
+        self.commit_vocab = None
         self.optimizer: OptimizerState | None = None
         self.aliases: dict[str, str] = {}
         self.extra: Any = _ABSENT
@@ -1740,9 +1954,15 @@ class MegatronAdapter:
         self.sync_model = None
 
     def describe(self, checkpoint_state, ctx: RankContext) -> CheckpointState:
+        def prepare():
+            self.unpadded_vocab_size = _validate_unpadded_vocab_size(
+                self.unpadded_vocab_size, common_only=self.common_only
+            )
+            return _validate_request(checkpoint_state, ctx, self.common_only)
+
         local = runtime._collective(
             ctx,
-            lambda: _validate_request(checkpoint_state, ctx, self.common_only),
+            prepare,
             label="Megatron model preparation",
         )
         intent = (
@@ -1751,14 +1971,19 @@ class MegatronAdapter:
             self.common_only,
             self.data_accessor is not None,
             self.loading,
+            self.unpadded_vocab_size,
         )
         if any(other != intent for other in gather(ctx, intent)):
             raise ValueError(
-                "ranks disagree on Megatron checkpoint components or DDP wrappers"
+                "ranks disagree on Megatron checkpoint components, DDP wrappers, or unpadded_vocab_size"
             )
         state = CheckpointState(framework="megatron")
         if local is not None:
             state.components.extend(self._describe_model(checkpoint_state, ctx, local))
+        elif self.unpadded_vocab_size is not None:
+            raise ValueError(
+                "unpadded_vocab_size requires at least one vocabulary tensor"
+            )
         if "extra_state" in checkpoint_state or self.common_only:
             state.rank_state["extra_state"] = (
                 b""
@@ -1786,7 +2011,9 @@ class MegatronAdapter:
         tensors, parameters, signature, extra, local_raw, self.te_extra_bindings = (
             runtime._collective(
                 ctx,
-                lambda: _model_tensors(chunks, topology, tied, self.loading),
+                lambda: _model_tensors(
+                    chunks, topology, tied, self.loading, self.unpadded_vocab_size
+                ),
                 label="Megatron model layout preparation",
             )
         )
@@ -1813,6 +2040,9 @@ class MegatronAdapter:
             "aliases": self.aliases,
             "_gdcp_megatron_model": 1,
         }
+        if self.unpadded_vocab_size is not None:
+            self.vocab_metadata = _vocab_metadata(specs, self.unpadded_vocab_size)
+            model_objects.update(_gdcp_megatron_model=2, vocab=self.vocab_metadata)
         if self.loading:
             self.te_extra_entries, self.te_extra_owners = extra_entries, extra_owners
         elif extra_writers:
@@ -1839,7 +2069,7 @@ class MegatronAdapter:
         shape_hints = {
             key: "padded vocabulary size changed; use the same padded vocabulary size across TP sizes"
             for key, spec in specs.items()
-            if spec.vocab
+            if spec.vocab and self.unpadded_vocab_size is None
         }
         if "optimizer" in checkpoint_state:
             self.optimizer = OptimizerState(
@@ -1875,6 +2105,11 @@ class MegatronAdapter:
             else:
                 runtime._collective(ctx, sync_model, label="Megatron parameter sync")
 
+        if self.vocab_metadata is not None:
+            tensors = self._stage_model_vocab(
+                tensors, specs, owners, cells, topology, ctx
+            )
+
         def describe(key, _value, _ctx, _mesh):
             stages = owners[key]
             return specs[key].layout(stages, meshes[stages])
@@ -1903,6 +2138,8 @@ class MegatronAdapter:
             label="Megatron model access preparation",
         )
         model_component.shape_hints = shape_hints
+        if self.commit_vocab is not None:
+            self.staging_accessor = model_component.source_accessor
         if self.optimizer is None:
             return [model_component]
         if self.loading:
@@ -1911,6 +2148,137 @@ class MegatronAdapter:
             )
             return [model_component, placeholder]
         return [model_component, self.optimizer.save_component()]
+
+    def _stage_model_vocab(self, tensors, specs, owners, cells, topology, ctx):
+        vocab_meta = self.vocab_metadata
+        assert vocab_meta is not None
+
+        def allocate():
+            for key in vocab_meta["keys"]:
+                if key not in tensors:
+                    continue
+                live, spec = tensors[key], specs[key]
+                rows, *tail = spec.shape
+                start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
+                if self.data_accessor is not None:
+                    staging = torch.empty(
+                        (end - start, *tail), dtype=live.dtype, device="meta"
+                    )
+                elif not self.loading and _local_vocab_rows(spec, topology.tp_size):
+                    staging = live.narrow(0, 0, end - start)
+                else:
+                    staging = live.new_empty((end - start, *tail))
+                self.vocab_staging[key] = staging
+
+            if (
+                self.loading
+                and self.data_accessor is None
+                and self.optimizer is not None
+                and self.optimizer.has_aliased
+            ):
+                # Keep all model weights intact until the aliased master verdict.
+                # Back non-vocabulary staging with preallocated files to avoid SIGBUS.
+                spool_dir = os.environ.get("GDCP_MEGATRON_SPOOL_DIR") or None
+                self.model_spool = TemporaryDirectory(
+                    prefix="gdcp-megatron-model-", dir=spool_dir
+                )
+                for index, (key, live) in enumerate(tensors.items()):
+                    if key in self.vocab_staging:
+                        continue
+                    self.model_targets[key] = live
+                    self.model_staging[key] = _allocate_spool_tensor(
+                        f"{self.model_spool.name}/{index}",
+                        tuple(live.shape),
+                        live.dtype,
+                    )
+                self.optimizer.model_staging = self.model_staging
+                self.optimizer.vocab_staging = self.vocab_staging
+
+        runtime._collective(ctx, allocate, label="Megatron vocabulary model staging")
+        if self.data_accessor is None:
+            exchange = partial(
+                _exchange_model_vocab,
+                ctx,
+                topology,
+                cells,
+                owners,
+                specs,
+                tensors,
+                self.vocab_staging,
+                loading=self.loading,
+            )
+            if self.loading:
+
+                def commit():
+                    exchange()
+
+                    def apply():
+                        with torch.no_grad():
+                            for key in self.vocab_staging:
+                                target = tensors[key]
+                                rows = specs[key].shape[0]
+                                start = topology.tp_rank * target.shape[0]
+                                valid = max(0, min(rows - start, target.shape[0]))
+                                target.narrow(0, valid, target.shape[0] - valid).zero_()
+                            for key, live in self.model_targets.items():
+                                live.copy_(self.model_staging[key])
+
+                    runtime._collective(
+                        ctx, apply, label="Megatron vocabulary model commit"
+                    )
+
+                self.commit_vocab = commit
+            else:
+                exchange()
+        return runtime._collective(
+            ctx,
+            lambda: tensors | self.vocab_staging | self.model_staging,
+            label="Megatron vocabulary inventory merge",
+        )
+
+    def validate_vocab(self, model_objects):
+        version = model_objects.get("_gdcp_megatron_model")
+        requested = self.unpadded_vocab_size
+        if version == 1:
+            if requested is not None:
+                raise ValueError(
+                    "Megatron checkpoint was saved without unpadded_vocab_size"
+                )
+            return
+        if type(version) is not int or version != 2:
+            raise ValueError(
+                "checkpoint lacks GDCP Megatron model schema version 1 or 2"
+            )
+        saved = model_objects.get("vocab")
+        if (
+            not isinstance(saved, dict)
+            or saved.keys() != {"unpadded_vocab_size", "keys"}
+            or type(saved["unpadded_vocab_size"]) is not int
+            or saved["unpadded_vocab_size"] < 1
+        ):
+            raise ValueError("invalid GDCP Megatron vocabulary metadata")
+        rows = saved["unpadded_vocab_size"]
+        if requested != rows:
+            raise ValueError(
+                f"Megatron checkpoint was saved with unpadded_vocab_size={rows}. "
+                f"Load with unpadded_vocab_size={rows} (received {requested!r})"
+            )
+        if saved != self.vocab_metadata:
+            raise ValueError("Megatron vocabulary keys differ from the checkpoint")
+
+    def release_model_staging(self):
+        self.commit_vocab = None
+        if self.staging_accessor is not None:
+            # The source mapping and the accessor request share this inventory.
+            for key in chain(self.vocab_staging, self.model_staging):
+                self.staging_accessor.tensors.pop(key, None)
+            self.staging_accessor = None
+        self.vocab_staging.clear()
+        self.model_staging.clear()
+        self.model_targets.clear()
+        if self.model_spool is not None:
+            self.model_spool.cleanup()
+            self.model_spool = None
 
     def optimizer_validator(self, checkpoint_state, state, ctx):
         if self.optimizer is None:
@@ -1921,8 +2289,7 @@ class MegatronAdapter:
         if "model" not in checkpoint_state or self.common_only:
             return
         model_objects = objects.get("model", {})
-        if model_objects.get("_gdcp_megatron_model") != 1:
-            raise ValueError("checkpoint lacks GDCP Megatron model schema version 1")
+        self.validate_vocab(model_objects)
         if model_objects.get("aliases", {}) != self.aliases:
             raise ValueError(
                 "Megatron tied parameter aliases do not match the checkpoint"
@@ -1948,9 +2315,18 @@ class MegatronAdapter:
 
 
 def _prepare_save_state(
-    checkpoint_state, ctx, route, dtype, data_accessor, check_model
+    checkpoint_state,
+    ctx,
+    route,
+    dtype,
+    data_accessor,
+    check_model,
+    *,
+    unpadded_vocab_size=None,
 ):
-    state = MegatronAdapter(data_accessor=data_accessor).describe(checkpoint_state, ctx)
+    state = MegatronAdapter(
+        data_accessor=data_accessor, unpadded_vocab_size=unpadded_vocab_size
+    ).describe(checkpoint_state, ctx)
     return state, None, None
 
 
@@ -1968,12 +2344,21 @@ def _verify_objects(state: CheckpointState, ctx: RankContext):
         raise ValueError("ranks disagree on Megatron checkpoint component objects")
 
 
-def save_checkpoint(path, checkpoint_state, global_steps=None, **kwargs):
+def save_checkpoint(
+    path,
+    checkpoint_state,
+    global_steps=None,
+    *,
+    unpadded_vocab_size: int | None = None,
+    **kwargs,
+):
     return runtime.save_checkpoint(
         path,
         checkpoint_state,
         global_steps,
-        prepare_save_state=_prepare_save_state,
+        prepare_save_state=partial(
+            _prepare_save_state, unpadded_vocab_size=unpadded_vocab_size
+        ),
         verify_model_replicas=partial(_verify_replicas, name="model"),
         verify_optimizer_replicas=lambda state, ctx: _verify_replicas(
             state.components, ctx, "optimizer"
@@ -1989,6 +2374,7 @@ def load_checkpoint(
     checkpoint_state,
     common_only=False,
     *,
+    unpadded_vocab_size: int | None = None,
     process_group=None,
     data_accessor=None,
     _preflight=None,
@@ -1998,7 +2384,10 @@ def load_checkpoint(
 ):
     ctx = context_fn(process_group)
     adapter = MegatronAdapter(
-        loading=True, common_only=common_only, data_accessor=data_accessor
+        loading=True,
+        common_only=common_only,
+        data_accessor=data_accessor,
+        unpadded_vocab_size=unpadded_vocab_size,
     )
 
     def prepare_target():
@@ -2007,83 +2396,107 @@ def load_checkpoint(
         return runtime._hdfs.checkpoint_path(path)
 
     root = collective_fn(ctx, prepare_target)
-    state = collective_fn(ctx, lambda: adapter.describe(checkpoint_state, ctx))
-    validate_groups = adapter.optimizer_validator(checkpoint_state, state, ctx)
+    try:
+        state = collective_fn(ctx, lambda: adapter.describe(checkpoint_state, ctx))
+        validate_groups = adapter.optimizer_validator(checkpoint_state, state, ctx)
 
-    def preflight(objects):
-        runtime._collective(
-            ctx,
-            lambda: adapter.prepare_restore(checkpoint_state, objects),
-            label="Megatron model checkpoint metadata",
-        )
-        if adapter.sync_model is not None:
+        def preflight(objects):
+            runtime._collective(
+                ctx,
+                lambda: adapter.prepare_restore(checkpoint_state, objects),
+                label="Megatron model checkpoint metadata",
+            )
+            if adapter.sync_model is not None and adapter.model_spool is None:
+                runtime._collective(
+                    ctx, adapter.sync_model, label="Megatron parameter sync"
+                )
+            return adapter.prepare_rank_state
+
+        def load_options(local):
+            options = runtime._load_agreement_options(
+                local,
+                state,
+                preflight,
+                validate_groups,
+                common_only,
+                data_accessor is not None,
+                allow_native_formats=False,
+            )
+            if state.components:
+                selected = local / options.get("generation", "")
+                if options["dispatch"] == "hf":
+                    objects, _ = runtime.hf._load_objects(selected, {"model"})
+                    model_objects = objects.get("model", {})
+                else:
+                    # Manifest formats compare exact object keys before preflight.
+                    manifest = runtime.desc.read_manifest(
+                        selected, _validate_components=False
+                    )
+                    model = manifest.components.get("model")
+                    model_objects = {}
+                    if model is not None and model["objects"] is not None:
+                        filename = model["objects"]
+                        runtime.desc._safe_relative(filename)
+                        model_objects = runtime.desc.read_objects(
+                            runtime._hdfs.local_file(selected / "model" / filename)
+                        )
+                        if _TE_EXTRA in model_objects:
+                            state.components[0].objects[_TE_EXTRA] = None
+                runtime.core._validate_load_call(
+                    lambda: adapter.validate_vocab(model_objects)
+                )
+            return options
+
+        with ExitStack() as stack:
+            local, options = runtime._unwrap(
+                runtime.core._read_agreement(
+                    stack,
+                    root,
+                    state,
+                    ctx,
+                    load_options,
+                    latest=True,
+                    allow_native_formats=False,
+                )
+            )
+            selected = local / options.get("generation", "")
+            if options["dispatch"] == "hf":
+                result = runtime.hf._load_agreed(
+                    selected,
+                    state,
+                    ctx,
+                    preflight=preflight,
+                    validate_groups=validate_groups,
+                    optional_rank_state=common_only,
+                )
+            else:
+                backend = None
+                if options["dispatch"] == "dcp":
+                    from .dcp import DcpBackend
+
+                    backend = DcpBackend()
+                result = runtime.core._load_agreed(
+                    selected,
+                    state,
+                    ctx,
+                    backend=backend,
+                    preflight=preflight,
+                    validate_groups=validate_groups,
+                    optional_rank_state=common_only,
+                )
+        runtime._unwrap(result)
+        collective_fn(ctx, lambda: finish_fn(state))
+        if adapter.sync_model is not None and adapter.model_spool is not None:
             runtime._collective(
                 ctx, adapter.sync_model, label="Megatron parameter sync"
             )
-        return adapter.prepare_rank_state
-
-    def load_options(local):
-        options = runtime._load_agreement_options(
-            local,
-            state,
-            preflight,
-            validate_groups,
-            common_only,
-            data_accessor is not None,
-            allow_native_formats=False,
-        )
-        if options["dispatch"] != "hf" and state.components:
-            # Manifest formats compare exact object keys before running preflight.
-            selected = local / options.get("generation", "")
-            manifest = runtime.desc.read_manifest(selected, _validate_components=False)
-            model = manifest.components.get("model")
-            if model is not None and model["objects"] is not None:
-                filename = model["objects"]
-                runtime.desc._safe_relative(filename)
-                objects = runtime.desc.read_objects(
-                    runtime._hdfs.local_file(selected / "model" / filename)
-                )
-                if _TE_EXTRA in objects:
-                    state.components[0].objects[_TE_EXTRA] = None
-        return options
-
-    with ExitStack() as stack:
-        local, options = runtime._unwrap(
-            runtime.core._read_agreement(
-                stack,
-                root,
-                state,
+        if adapter.commit_vocab is not None:
+            adapter.commit_vocab()
+            runtime._collective(
                 ctx,
-                load_options,
-                latest=True,
-                allow_native_formats=False,
+                adapter.release_model_staging,
+                label="Megatron vocabulary staging cleanup",
             )
-        )
-        selected = local / options.get("generation", "")
-        if options["dispatch"] == "hf":
-            result = runtime.hf._load_agreed(
-                selected,
-                state,
-                ctx,
-                preflight=preflight,
-                validate_groups=validate_groups,
-                optional_rank_state=common_only,
-            )
-        else:
-            backend = None
-            if options["dispatch"] == "dcp":
-                from .dcp import DcpBackend
-
-                backend = DcpBackend()
-            result = runtime.core._load_agreed(
-                selected,
-                state,
-                ctx,
-                backend=backend,
-                preflight=preflight,
-                validate_groups=validate_groups,
-                optional_rank_state=common_only,
-            )
-    runtime._unwrap(result)
-    collective_fn(ctx, lambda: finish_fn(state))
-    collective_fn(ctx, lambda: adapter.restore(checkpoint_state, state))
+        collective_fn(ctx, lambda: adapter.restore(checkpoint_state, state))
+    finally:
+        adapter.release_model_staging()

@@ -103,8 +103,19 @@ def canonical_interval(shape, dp_size: int, dp_rank: int) -> tuple[int, int]:
     if not shape:
         return 0, 1
     rows, width = shape[0], prod(shape[1:])
-    chunk = -(-rows // dp_size)
-    return min(dp_rank * chunk, rows) * width, min((dp_rank + 1) * chunk, rows) * width
+    start, end = _chunk(rows, dp_size, dp_rank)
+    return start * width, end * width
+
+
+def _chunk(rows, size, rank):
+    chunk = -(-rows // size)
+    return min(rank * chunk, rows), min((rank + 1) * chunk, rows)
+
+
+def _vocab_interval(rows, width, tp_size, tp_rank, dp_size=1, dp_rank=0):
+    start, end = _chunk(rows, tp_size, tp_rank)
+    left, right = _chunk(end - start, dp_size, dp_rank)
+    return (start + left) * width, (start + right) * width
 
 
 def _portable(value, label="optimizer state", *, allow_meta=False):
@@ -183,6 +194,31 @@ class Transfer:
     input_offset: int
     output_offset: int
     count: int
+
+
+def _vocab_transfers(key, physical, canonical, *, loading):
+    """Intersect ordered (group rank, start, end) intervals in flat coordinates."""
+    physical = (interval for interval in physical if interval[1] < interval[2])
+    canonical = (interval for interval in canonical if interval[1] < interval[2])
+    actual, logical = next(physical, None), next(canonical, None)
+    while actual is not None and logical is not None:
+        sender, p_start, p_end = actual
+        receiver, c_start, c_end = logical
+        start, end = max(p_start, c_start), min(p_end, c_end)
+        if start < end:
+            source, target = start - p_start, start - c_start
+            if loading:
+                sender, receiver, source, target = receiver, sender, target, source
+            yield Transfer(key, sender, receiver, source, target, end - start)
+        if p_end <= c_end:
+            actual = next(physical, None)
+        if c_end <= p_end:
+            logical = next(canonical, None)
+
+
+def _physical_vocab_interval(rows, width, padded_rows, tp_rank, start, end):
+    base = tp_rank * padded_rows * width
+    return min(base + start, rows * width), min(base + end, rows * width)
 
 
 def _batches(transfers, size: int):
@@ -959,9 +995,12 @@ def _replica_expectations(layouts, specs, replicated, distributed):
             for row_index, row in enumerate(rows):
                 tp = 0 if type(specs[name].tp) is Replicate else row_index // instances
                 by_tp[tp].append(row)
-        canonical = distributed and any(
-            len({_interval_signature(name, row) for row in rows}) > 1
-            for rows in by_tp.values()
+        canonical = getattr(specs[name], "vocab_padded_rows", None) is not None or (
+            distributed
+            and any(
+                len({_interval_signature(name, row) for row in rows}) > 1
+                for rows in by_tp.values()
+            )
         )
         if canonical:
             canonical_check.add(name)
@@ -1219,6 +1258,47 @@ def _round_peers(batch, rank, size):
     return sends, receives, send_sizes, receive_sizes
 
 
+def _pack_exchange(transport, batch, source, send, receive):
+    sends, receives, send_sizes, receive_sizes = _round_peers(
+        batch, transport.rank, transport.size
+    )
+    offset = 0
+    for item in chain.from_iterable(sends):
+        send.narrow(0, offset, item.count).copy_(source(item))
+        offset += item.count
+    payload = send.narrow(0, 0, offset)
+    output = receive.narrow(0, 0, sum(receive_sizes))
+    if send.dtype != torch.float32:
+        # NCCL has no int16 datatype. Transport native field bits as bytes.
+        width = send.element_size()
+        payload = payload.view(torch.uint8)
+        send_sizes = [size * width for size in send_sizes]
+        receive_sizes = [size * width for size in receive_sizes]
+    return (
+        payload,
+        output,
+        output.view(payload.dtype),
+        send_sizes,
+        receive_sizes,
+        receives,
+    )
+
+
+def _exchange_packed(transport, packed):
+    payload, _, receive, send_sizes, receive_sizes, _ = packed
+    all_to_all_single(
+        receive, payload, receive_sizes, send_sizes, group=transport.group
+    )
+
+
+def _unpack_exchange(packed, consume):
+    _, output, _, _, _, receives = packed
+    offset = 0
+    for item in chain.from_iterable(receives):
+        consume(item, output.narrow(0, offset, item.count))
+        offset += item.count
+
+
 @dataclass(frozen=True)
 class OptimizerField:
     name: str
@@ -1229,6 +1309,7 @@ class OptimizerField:
     domain: str = "dense"
     owner_key: tuple[tuple[int, int], ...] = ()
     dtype: torch.dtype = torch.float32
+    transport: str = "dp"
 
 
 @dataclass(frozen=True)
@@ -1239,13 +1320,14 @@ class Window:
     rounds: int
     domain: str
     dtype: torch.dtype
+    transport: str = "dp"
 
 
 def _window_plan(tensor_ids, fields, verifies, window_limit, round_limit):
     windows: list[Window] = []
     locations: dict[str, tuple[int, int]] = {}
     keys: list[str] = []
-    current = ((), "dense", (), torch.float32)
+    current = ((), "dense", (), torch.float32, "dp")
     maximum = local = transferred = 0
     mutable_seen = legacy_order = False
 
@@ -1253,13 +1335,21 @@ def _window_plan(tensor_ids, fields, verifies, window_limit, round_limit):
         dtype = current[3]
         rounds = -(-transferred // max(1, round_limit // dtype.itemsize))
         windows.append(
-            Window(tuple(keys), bool(current[0]), local, rounds, current[1], dtype)
+            Window(
+                tuple(keys),
+                bool(current[0]),
+                local,
+                rounds,
+                current[1],
+                dtype,
+                current[4],
+            )
         )
 
     for key in tensor_ids:
         field = fields[key]
         verify = verifies(field)
-        boundary = (verify, field.domain, field.owner_key, field.dtype)
+        boundary = (verify, field.domain, field.owner_key, field.dtype, field.transport)
         nbytes = field.max_size * field.dtype.itemsize
         legacy_order |= bool(verify) and mutable_seen
         mutable_seen |= not verify
@@ -1297,6 +1387,21 @@ class Transport:
                     torch.cuda.current_device() if index is None else index, group
                 )
         return cls(group, device, rank, size, coordinator)
+
+
+def _vocab_transport(ctx):
+    coordinator = ctx.coordinator
+    if isinstance(coordinator, NcclCoordinator):
+        device = torch.device("cuda", coordinator.device_index)
+    else:
+        device = torch.device("cpu")
+    return Transport(
+        getattr(coordinator, "group", None),
+        device,
+        ctx.rank,
+        ctx.world_size,
+        coordinator,
+    )
 
 
 @dataclass(frozen=True)
@@ -1342,6 +1447,20 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         for domain, (group, device) in optimizer.transports.items():
             _, rank, size = optimizer._coordinates(domain)
             self.transports[domain] = Transport.build(group, device, rank, size)
+        if any(field.transport == "vocab" for field in self.global_fields.values()):
+            self.transports["vocab"] = _vocab_transport(optimizer.ctx)
+        defer_all = self.loading and bool(
+            getattr(optimizer, "vocab_mode", False)
+            and getattr(optimizer, "has_aliased", False)
+        )
+        if (getattr(optimizer, "vocab_names", ()) or defer_all) and not getattr(
+            optimizer, "distributed", True
+        ):
+            local = Transport(None, torch.device("cpu"), 0, 1, None)
+            for field in self.global_fields.values():
+                self.transports.setdefault(field.domain, local)
+        self._alias_digests = []
+        self._defer_verdict = defer_all
         self.world_coordinator = optimizer.ctx.coordinator
         self.window_limit = _WINDOW_BUDGET
         self.round_limit = self.window_limit
@@ -1383,11 +1502,12 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         )
         self.windows, self.locations = [], {}
         for window in global_windows:
-            if window.keys[0] not in self.fields:
+            owns = window.keys[0] in self.fields
+            if not owns and window.transport != "vocab":
                 continue
             local_size = 0
-            verifies = self._verifies(self.fields[window.keys[0]])
-            for key in window.keys:
+            verifies = owns and self._verifies(self.fields[window.keys[0]])
+            for key in window.keys if owns else ():
                 field = self.fields[key]
                 assert verifies == self._verifies(field)
                 self.locations[key] = (len(self.windows), local_size)
@@ -1400,15 +1520,22 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
                     window.rounds,
                     window.domain,
                     window.dtype,
+                    window.transport,
                 )
             )
 
         self._world_verify_pending = self.loading and self.optimizer.has_aliased
-        self._legacy_order = self._world_verify_pending and self.optimizer.legacy_order(
-            tensor_ids, self.global_fields
+        self._legacy_order = self._defer_verdict or (
+            self._world_verify_pending
+            and self.optimizer.legacy_order(tensor_ids, self.global_fields)
         )
         events = [
-            TransferEvent(window, self.transports[window.domain])
+            TransferEvent(
+                window,
+                self.transports[
+                    "vocab" if window.transport == "vocab" else window.domain
+                ],
+            )
             for window in self.windows
         ]
         if self._world_verify_pending:
@@ -1438,6 +1565,8 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
                 self._advance(index)
                 assert self._canonical is not None
                 for key in window.keys:
+                    if key not in self.fields:
+                        continue
                     field = self.fields[key]
                     _, start = self.locations[key]
                     report[field.name, field.field] = _shard_digest(
@@ -1450,7 +1579,10 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         return report
 
     def _verifies(self, field):
-        return self.loading and self.optimizer.is_alias(field)
+        # Vocabulary aliases are verified locally in canonical space before replay.
+        return (
+            self.loading and not self._defer_verdict and self.optimizer.is_alias(field)
+        )
 
     def _gdcp_arm(self):
         if self._state is not _StreamState.UNARMED or len(self.locations) != len(
@@ -1469,6 +1601,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
     def _settle(self):
         self._state = _StreamState.SETTLED
         self._canonical = self._send = self._receive = None
+        self._alias_digests.clear()
         if self._legacy is not None:
             legacy, self._legacy = self._legacy, None
             legacy.close()
@@ -1479,7 +1612,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
 
     def _next_round(self, window):
         self.round_pos += 1
-        if self.round_pos == window.rounds:
+        if self.round_pos == window.rounds + (window.transport == "vocab"):
             self._next_event()
 
     def _gdcp_abort(self):
@@ -1508,8 +1641,9 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             raise RuntimeError("another rank aborted Megatron optimizer streaming")
         self._advance(len(self.windows))
         if self._world_verify_pending:
+            self._verify_alias_digests()
             self._vote_verification()
-        if self._legacy is not None:
+        if self._legacy_order:
             self._replay_legacy(self._legacy)
         assert self.event_pos == len(self.schedule)
         self._settle()
@@ -1555,9 +1689,38 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
     def _flush_window(self, canonical):
         window = self.windows[self._current]
         if self._legacy_order and not window.verifies:
-            self._stage_legacy(canonical)
+            if self._defer_verdict:
+                self._digest_alias_window(window, canonical)
+            if window.rounds:
+                self._stage_legacy(canonical)
             return
         self._exchange(window, canonical)
+
+    def _digest_alias_window(self, window, canonical):
+        for key in window.keys:
+            field = self.fields.get(key)
+            if field is None:
+                continue
+            if not self.optimizer.is_alias(field) or not field.local_size:
+                continue
+            _, start = self.locations[key]
+            model_offset = self.optimizer.alias_model_offset(field)
+            limit = max(1, self.round_limit // field.dtype.itemsize)
+            for offset in range(0, field.local_size, limit):
+                count = min(limit, field.local_size - offset)
+                digest = _shard_digest(canonical.narrow(0, start + offset, count))
+                self._alias_digests.append(
+                    (field.name, model_offset + offset, count, digest)
+                )
+
+    def _verify_alias_digests(self):
+        if self._mismatch is not None:
+            return
+        for name, offset, count, digest in self._alias_digests:
+            model = self.optimizer.staged_model(name).view(-1).narrow(0, offset, count)
+            if _shard_digest(model) != digest:
+                self._master_mismatch(name)
+                break
 
     def _open_window(self):
         if self._current == len(self.windows):
@@ -1591,9 +1754,12 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             offset += written
 
     def _replay_legacy(self, legacy):
-        legacy.seek(0)
+        if legacy is not None:
+            legacy.seek(0)
         for window in (item for item in self.windows if not item.verifies):
-            self._canonical = self._read_legacy_window(legacy, window)
+            if window.rounds:
+                assert legacy is not None
+                self._canonical = self._read_legacy_window(legacy, window)
             self._exchange(window, self._canonical)
             self._canonical = None
 
@@ -1652,7 +1818,9 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         transfers = (
             item
             for key in window.keys
-            for item in self.optimizer.transfers(key, self.fields[key], self.loading)
+            for item in self.optimizer.transfers(
+                key, self.global_fields[key], self.loading
+            )
         )
         return _batches(transfers, max(1, self.round_limit // window.dtype.itemsize))
 
@@ -1661,11 +1829,12 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         event = self.schedule[self.event_pos]
         assert isinstance(event, TransferEvent) and event.window is window
         transport = event.transport
-        if self._staging_domain != window.domain or (
+        staging_domain = "vocab" if window.transport == "vocab" else window.domain
+        if self._staging_domain != staging_domain or (
             self._send is not None and self._send.dtype != window.dtype
         ):
             self._send = self._receive = None
-            self._staging_domain = window.domain
+            self._staging_domain = staging_domain
         if window.rounds == 0:
             self._next_event()
             return
@@ -1674,6 +1843,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
                 self._next_round(window)
                 for item in batch:
                     self._unpack(item, self._input(item, canonical), canonical)
+            self._finish_vocab_exchange(event)
             return
         guard = (
             torch.cuda.device(transport.device)
@@ -1682,6 +1852,12 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         )
         with guard:
             self._exchange_peers(event, canonical)
+            self._finish_vocab_exchange(event)
+
+    def _finish_vocab_exchange(self, event):
+        if event.window.transport == "vocab":
+            self._exchange_vote(event.transport)
+            self._next_round(event.window)
 
     def _exchange_peers(self, event, canonical):
         rank, device = event.transport.rank, event.transport.device
@@ -1715,45 +1891,29 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
 
     def _exchange_round(self, event, batch, canonical, send, receive):
         transport = event.transport
-        sends, receives, send_sizes, receive_sizes = _round_peers(
-            batch, transport.rank, transport.size
+        packed = _pack_exchange(
+            transport, batch, lambda item: self._input(item, canonical), send, receive
         )
-        offset = 0
-        for item in chain.from_iterable(sends):
-            send.narrow(0, offset, item.count).copy_(self._input(item, canonical))
-            offset += item.count
-        payload = send.narrow(0, 0, offset)
-        output = receive.narrow(0, 0, sum(receive_sizes))
-        if event.window.dtype == torch.float32:
-            send_buf, recv_buf = payload, output
-            send_counts, recv_counts = send_sizes, receive_sizes
-        else:
-            # NCCL has no int16 datatype. Transport native field bits as bytes.
-            width = event.window.dtype.itemsize
-            send_buf, recv_buf = payload.view(torch.uint8), output.view(torch.uint8)
-            send_counts = [size * width for size in send_sizes]
-            recv_counts = [size * width for size in receive_sizes]
-        assert transport.coordinator is not None
-        if not transport.coordinator.vote(True):
+        self._exchange_vote(transport)
+        _exchange_packed(transport, packed)
+        self._next_round(event.window)
+        _unpack_exchange(
+            packed, lambda item, payload: self._unpack(item, payload, canonical)
+        )
+
+    def _exchange_vote(self, transport):
+        if transport.coordinator is not None and not transport.coordinator.vote(True):
             # All peers saw the same failed vote and skip the rest of this event.
             self._next_event()
             self._aborted = True
             raise RuntimeError("another rank aborted Megatron optimizer streaming")
-        all_to_all_single(
-            recv_buf, send_buf, recv_counts, send_counts, group=transport.group
-        )
-        self._next_round(event.window)
-        offset = 0
-        for item in chain.from_iterable(receives):
-            self._unpack(item, output.narrow(0, offset, item.count), canonical)
-            offset += item.count
 
     def _input(self, item, canonical):
         if self.loading:
             _, start = self.locations[item.key]
             return canonical.narrow(0, start + item.input_offset, item.count)
         field = self.fields[item.key]
-        tensor = self.optimizer.local[field.name].fields[field.field].detach()
+        tensor = self.optimizer.local[field.name].fields[field.field].detach().view(-1)
         return tensor.narrow(0, item.input_offset, item.count)
 
     def _unpack(self, item, payload, canonical):
@@ -1763,20 +1923,24 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             return
         field = self.fields[item.key]
         if self.optimizer.is_alias(field):
-            self._compare_master(field, item, payload)
+            if not self._defer_verdict:
+                self._compare_master(field, item, payload)
             return
-        target = self.optimizer.target(field)
+        target = self.optimizer.target(field).view(-1)
         target.narrow(0, item.output_offset, item.count).copy_(payload)
 
     def _compare_master(self, field, item, payload):
         shard = self.optimizer.local[field.name]
-        target = shard.master.narrow(0, item.output_offset, item.count)
+        target = shard.master.view(-1).narrow(0, item.output_offset, item.count)
         if self._mismatch is None and not torch.equal(
             payload.to(target.device).view(torch.int32), target.view(torch.int32)
         ):
-            self._mismatch = ValueError(
-                f"{field.name}: checkpoint FP32 model and optimizer main_param disagree"
-            )
+            self._master_mismatch(field.name)
+
+    def _master_mismatch(self, name):
+        self._mismatch = ValueError(
+            f"{name}: checkpoint FP32 model and optimizer main_param disagree"
+        )
 
 
 class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
@@ -2428,6 +2592,34 @@ class OptimizerState:
             label="Megatron optimizer metadata agreement",
         )
         self.aliased_names = set().union(*self.owner_aliases.values())
+        self.vocab_mode = any(
+            spec.vocab_padded_rows is not None for spec in specs.values()
+        )
+        self.vocab_names = {
+            name for name in self.domains if specs[name].vocab_padded_rows is not None
+        }
+        self.vocab_aliases = self.vocab_names & self.aliased_names
+        self.model_staging = {}
+        self.vocab_staging = {}
+        self.vocab_records = runtime._collective(
+            self.ctx,
+            lambda: (
+                {
+                    coords: (
+                        rank,
+                        {
+                            name: record
+                            for name, record in all_reports[rank].shards.items()
+                            if name in self.vocab_names
+                        },
+                    )
+                    for coords, rank in cells.items()
+                }
+                if self.vocab_names and data_accessor is None
+                else {}
+            ),
+            label="Megatron optimizer vocabulary records",
+        )
         self.has_aliased = bool(self.aliased_names)
         self.children = [children[index] for index in active_children]
         self.inners = [inners[index] for index in active_children]
@@ -2672,6 +2864,7 @@ class OptimizerState:
             return (
                 phase,
                 info.domain,
+                info.transport,
                 info.owner_key,
                 runtime._DTYPES[info.dtype],
                 info.name,
@@ -2706,7 +2899,7 @@ class OptimizerState:
 
     def _parameter_fields(self, name, fields, loading):
         domain = self.domains[name]
-        _, rank, size = self._coordinates(domain)
+        tp_rank, rank, size = self._coordinates(domain)
         # Dense owners have no EP coordinate.
         owner_key = tuple(
             (owner, -1) if isinstance(owner, int) else owner
@@ -2714,7 +2907,27 @@ class OptimizerState:
         )
         shape = self.specs[name].local_shape
         numel = prod(shape)
-        if self.distributed:
+        vocab = getattr(self.specs[name], "vocab_padded_rows", None) is not None
+        alias_transferred = 0
+        if vocab:
+            rows, *tail = self.specs[name].shape
+            tp_size = self.topology.tp_size
+            width = prod(tail)
+            dp_size, dp_rank = (size, rank) if self.distributed else (1, 0)
+            start, end = _vocab_interval(
+                rows, width, tp_size, tp_rank, dp_size, dp_rank
+            )
+            _, maximum = _vocab_interval(rows, width, tp_size, 0, dp_size, 0)
+            local_size = end - start
+            replicas = self.instances if self.distributed else self.topology.dp_cp_size
+            transferred = rows * width * len(owner_key) * replicas
+            alias_stages = (
+                sum(name in self.owner_aliases[(stage,)] for stage, _ in owner_key)
+                if loading
+                else 0
+            )
+            alias_transferred = rows * width * alias_stages * replicas
+        elif self.distributed:
             start, end = canonical_interval(shape, size, rank)
             _, maximum = canonical_interval(shape, size, 0)
             # Scalar saves broadcast once per intra-instance DP recipient.
@@ -2722,17 +2935,25 @@ class OptimizerState:
             local_size = end - start
         else:
             local_size = maximum = numel
-            transferred = 0
+            transferred = (
+                numel
+                if (
+                    self.vocab_names
+                    or (loading and self.vocab_mode and self.has_aliased)
+                )
+                else 0
+            )
         return {
             f"state.{name}.{field}": OptimizerField(
                 name,
                 field,
                 local_size if self._owns(name) else 0,
                 maximum,
-                transferred,
+                transferred - (alias_transferred if field == _MASTER else 0),
                 domain,
                 owner_key,
                 _FIELD_DTYPES[dtype],
+                "vocab" if vocab else "dp",
             )
             for field, dtype in fields.items()
         }
@@ -2743,9 +2964,7 @@ class OptimizerState:
         }
         placeholders = {
             key: torch.empty(
-                self.specs[info.name].local_shape
-                if not self.distributed or not self.specs[info.name].local_shape
-                else (info.local_size,),
+                self._placeholder_shape(info),
                 dtype=info.dtype,
                 device="meta",
             )
@@ -2767,6 +2986,8 @@ class OptimizerState:
         accessor = (
             StreamingMegatronOptimizerAccessor
             if self.distributed
+            or self.vocab_names
+            or (loading and self.vocab_mode and self.has_aliased)
             else ReplicatedMegatronOptimizerAccessor
         )
         result = runtime.build_component(
@@ -2789,6 +3010,86 @@ class OptimizerState:
             if info.name in self.shape_hints
         }
         return result
+
+    def _placeholder_shape(self, field):
+        spec = self.specs[field.name]
+        if field.transport == "vocab" and not self.distributed:
+            start, end = _chunk(
+                spec.shape[0], self.topology.tp_size, self.topology.tp_rank
+            )
+            return (end - start, *spec.shape[1:])
+        if self.distributed and spec.local_shape:
+            return (field.local_size,)
+        return spec.local_shape
+
+    def staged_model(self, name):
+        return (self.vocab_staging if name in self.vocab_names else self.model_staging)[
+            name
+        ]
+
+    def alias_model_offset(self, field):
+        if not self.distributed:
+            return 0
+        tp_rank, dp_rank, dp_size = self._coordinates(field.domain)
+        spec = self.specs[field.name]
+        shape = spec.local_shape
+        if field.transport == "vocab":
+            rows, *tail = spec.shape
+            start, end = _chunk(rows, self.topology.tp_size, tp_rank)
+            shape = (end - start, *tail)
+        start, _ = canonical_interval(shape, dp_size, dp_rank)
+        return start
+
+    def _vocab_optimizer_transfers(self, key, field, loading):
+        rows, *tail = self.specs[field.name].shape
+        width = prod(tail)
+        padded = self.specs[field.name].vocab_padded_rows
+        assert padded is not None
+        tp = self.topology.tp_size
+        dp = self.topology.dp_cp_size
+        intra = dp // self.instances if self.distributed else 1
+        for stage, replica in product(self.owners[field.name], range(dp // intra)):
+            if (
+                loading
+                and field.field == _MASTER
+                and field.name in self.owner_aliases[(stage,)]
+            ):
+                continue
+            physical, canonical = [], []
+            for t, d in product(range(tp), range(intra)):
+                rank, records = self.vocab_records[stage, t, replica * intra + d]
+                if (record := records.get(field.name)) is not None:
+                    physical.append(
+                        (
+                            rank,
+                            *_physical_vocab_interval(
+                                rows, width, padded, t, record.start, record.end
+                            ),
+                        )
+                    )
+                canonical.append((rank, *_vocab_interval(rows, width, tp, t, intra, d)))
+            physical.sort(key=lambda item: (item[1], item[2]))
+            prev_end = 0
+            for _, p_start, p_end in physical:
+                if p_start < p_end:
+                    if p_start != prev_end:
+                        raise ValueError(
+                            f"{field.name}: non-contiguous vocabulary optimizer coverage"
+                        )
+                    prev_end = p_end
+            expected = rows * width
+            if prev_end != expected:
+                raise ValueError(
+                    f"{field.name}: incomplete vocabulary optimizer coverage"
+                )
+            transfers = list(
+                _vocab_transfers(key, physical, canonical, loading=loading)
+            )
+            if sum(item.count for item in transfers) != expected:
+                raise ValueError(
+                    f"{field.name}: vocabulary optimizer transfer count mismatch"
+                )
+            yield from transfers
 
     def is_alias(self, field: OptimizerField):
         owner = (
@@ -2846,6 +3147,10 @@ class OptimizerState:
         return False
 
     def transfers(self, key, field: OptimizerField, loading):
+        if field.transport == "vocab":
+            return self._vocab_optimizer_transfers(key, field, loading)
+        if not self.distributed:
+            return (Transfer(key, 0, 0, 0, 0, field.local_size),)
         _, _, size = self._coordinates(field.domain)
         records = (
             self.expert_records if field.domain == "expert" else self.dense_records
@@ -3065,6 +3370,8 @@ class OptimizerState:
         if self.schema["classes"][shard.child] in _TE_CLASSES:
             self._restore_te_shard(name, shard, inner, record["fields"])
             return
+        if name in self.vocab_names and not shard.aliases_model:
+            self._zero_vocab_padding(name, shard, shard.master)
         step = record["step"]
         if step is None:
             inner.state.pop(shard.master, None)
@@ -3076,20 +3383,38 @@ class OptimizerState:
             for field in record["fields"]
             if field != _MASTER
         }
+        if name in self.vocab_names:
+            for slot in slots.values():
+                self._zero_vocab_padding(name, shard, slot)
         step_slot = _step_slot(shard.master, live.get("step"), group)
         step_slot.fill_(step)
         live.clear()
         live.update(slots, step=step_slot)
         inner.state[shard.master] = live
 
+    def _zero_vocab_padding(self, name, shard, tensor):
+        if self.data_accessor is not None:
+            return
+        rows, *tail = self.specs[name].shape
+        width = prod(tail)
+        padded = self.specs[name].vocab_padded_rows
+        global_start = self.topology.tp_rank * padded * width + shard.start
+        valid = max(0, min(rows * width - global_start, tensor.numel()))
+        tensor.view(-1).narrow(0, valid, tensor.numel() - valid).zero_()
+
     def _restore_te_shard(self, name, shard, inner, fields):
         main = shard.master
+        vocab = name in self.vocab_names
+        if vocab and shard.master_role is None and not shard.aliases_model:
+            self._zero_vocab_padding(name, shard, main)
         slots = {}
         for field in fields:
             if field == _MASTER and shard.master_role is None:
                 continue
             key = "master_param" if field == shard.master_role else field
             slots[key] = self._moment(name, shard, field)
+            if vocab:
+                self._zero_vocab_padding(name, shard, slots[key])
         if not slots:
             inner.state.pop(main, None)
             if hasattr(inner, "_scales"):

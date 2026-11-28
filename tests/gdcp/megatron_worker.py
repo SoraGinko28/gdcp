@@ -1861,6 +1861,7 @@ def _phase5_state(
     tied=False,
     expert_bias=True,
     reverse_pipeline=False,
+    padded_vocab=None,
 ):
     tp, etp, ep, pp = (
         get_world_size(group)
@@ -1908,7 +1909,24 @@ def _phase5_state(
 
     model.decoder = nn.Module()
     model.decoder.layers = nn.ModuleList()
-    if tied:
+    if padded_vocab is not None:
+        model.share_embeddings_and_output_weights = tied
+        if stage == 0:
+            model.embedding = nn.Module()
+            model.embedding.word_embeddings = VocabParallelEmbedding(
+                parameter((padded_vocab, 4), 1, 0)
+            )
+            model.embedding.position_embeddings = nn.Embedding(8, 4, device=device)
+            model.embedding.position_embeddings.weight = parameter((8, 4), 5)
+            model.embedding.position_embeddings.weight.is_embedding_or_output_parameter = True
+        if stage == pp - 1 and (pp > 1 or not tied):
+            model.output_layer = nn.Module()
+            model.output_layer.weight = parameter(
+                (padded_vocab, 4), 1 if tied else 73, 0
+            )
+            if not tied:
+                model.output_layer.bias = parameter((padded_vocab,), 85, 0)
+    elif tied:
         model.share_embeddings_and_output_weights = True
         weight = parameter((8, 4), 1, 0)
         # Keep the same canonical embedding dtype at both endpoints.
@@ -1920,10 +1938,17 @@ def _phase5_state(
             model.output_layer = nn.Module()
             model.output_layer.weight = weight
     number_on_stage = pp - stage if reverse_pipeline else stage + 1
-    for number in range(1, 3) if pp == 1 else (number_on_stage,):
+    if padded_vocab is not None:
+        layers_per_stage = 4 // pp
+        numbers = range(
+            stage * layers_per_stage + 1, (stage + 1) * layers_per_stage + 1
+        )
+    else:
+        numbers = range(1, 3) if pp == 1 else (number_on_stage,)
+    for number in numbers:
         layer: Any = nn.Module()
         layer.layer_number = number
-        if number == 1:
+        if number != 2:
             if not empty_dense_stage:
                 layer.norm = parameter((8,), 3)
                 layer.linear = parameter((8, 8), 7, 0)
@@ -3446,6 +3471,453 @@ def phase7_gloo_worker(rank, root, world_size, mode):
         destroy_process_group()
 
 
+_VOCAB_KEYS = {
+    "embedding.word_embeddings.weight",
+    "output_layer.weight",
+    "output_layer.bias",
+}
+
+
+def _vocab_worker_state(groups, family, *, padded=None, tied=False, **options):
+    tp = get_world_size(groups.tp)
+    padded = padded or (128 if tp == 4 else 64)
+    common = dict(padded_vocab=padded, tied=tied, **options)
+    if family == "te":
+        return _phase7_state(groups, native=True, grouped=False, **common)
+    return _phase5_state(
+        groups,
+        phase6=True,
+        kind={"distributed": "distributed", "fp32": "fp32", "mixed": "mixed"}[family],
+        precision=torch.bfloat16 if family == "mixed" else None,
+        **common,
+    )
+
+
+def _vocab_worker_tensors(state):
+    model = state["model"].module
+    params = {param: name for name, param in model.named_parameters()}
+    yield from ((name, 0, value) for name, value in model.state_dict().items())
+    for child in _phase5_children(state):
+        inner = child.optimizer
+        if hasattr(child, "model_param_group_index_map"):
+            entries = []
+            for param, (group, index) in child.model_param_group_index_map.items():
+                main = inner.param_groups[group]["params"][index]
+                span = child.gbuf_ranges[0][torch.float32][0]["param_map"][param][
+                    "param"
+                ]
+                entries.append((param, main, span.start))
+        else:
+            entries = [
+                (param, main, 0) for main, param in child.model_by_master.items()
+            ]
+        for param, main, start in entries:
+            name = params[param]
+            yield name, start, main
+            for field, value in inner.state.get(main, {}).items():
+                if field != "step":
+                    yield name, start, value
+
+
+def _vocab_live_check(reference, target, groups, rows):
+    tp_rank = get_rank(groups.tp)
+    expected = list(_vocab_worker_tensors(reference))
+    actual = list(_vocab_worker_tensors(target))
+    assert len(expected) == len(actual)
+    model = target["model"].module
+    for (name, start, wanted), (key, offset, result) in zip(
+        expected, actual, strict=True
+    ):
+        assert (name, start) == (key, offset)
+        wanted = wanted.detach().clone()
+        if name in _VOCAB_KEYS:
+            param = model.get_parameter(name)
+            width = param[0].numel()
+            valid = (rows - tp_rank * param.shape[0]) * width - start
+            wanted.view(-1)[max(0, valid) :].zero_()
+        assert torch.equal(
+            wanted.view(-1).view(torch.uint8),
+            result.detach().view(-1).view(torch.uint8),
+        ), name
+    for before, after in zip(
+        _phase5_children(reference), _phase5_children(target), strict=True
+    ):
+        for original, restored in zip(
+            before.optimizer.param_groups, after.optimizer.param_groups, strict=True
+        ):
+            assert {k: v for k, v in original.items() if k != "params"} == {
+                k: v for k, v in restored.items() if k != "params"
+            }
+        for original, restored in zip(
+            before.optimizer.state.values(), after.optimizer.state.values(), strict=True
+        ):
+            if "step" in original:
+                assert torch.equal(original["step"], restored["step"])
+
+
+def _vocab_roundtrip(root, fmt, layouts, family, *, tied=False, rows=53):
+    first = None
+    previous = None
+    for index, (groups, instances) in enumerate(layouts):
+        state = _vocab_worker_state(groups, family, tied=tied, instances=instances)
+        if previous is not None:
+            target = _vocab_worker_state(
+                groups, family, tied=tied, instances=instances, offset=200, lr=0.2
+            )
+            MegatronCheckpointer.load(previous, target, unpadded_vocab_size=rows)
+            _vocab_live_check(state, target, groups, rows)
+            state = target
+        previous = root / f"{fmt}-{family}-{tied}-{index}"
+        MegatronCheckpointer.save(
+            previous, state, checkpoint_format=fmt, unpadded_vocab_size=rows
+        )
+        if fmt == "hf":
+            if first is None:
+                first = previous
+            else:
+                _compare_hf_checkpoints(first, previous)
+
+
+def _vocab_external(root, fmt, groups):
+    rows = 2
+    tp_rank = get_rank(groups.tp)
+    state = _vocab_worker_state(groups, "distributed", padded=128)
+    state.pop("optimizer")
+    live = {
+        key: value.clone() for key, value in state["model"].module.state_dict().items()
+    }
+    requests = []
+
+    def factory(request):
+        storage = {}
+        for key, tensor in request.tensors.items():
+            expected = tensor
+            if key in _VOCAB_KEYS:
+                assert tensor.is_meta
+                assert tensor.shape == (int(tp_rank < rows), *live[key].shape[1:])
+                expected = values((rows, *live[key].shape[1:]), len(key))[
+                    min(rows, tp_rank) : min(rows, tp_rank + 1)
+                ].to(tensor.dtype)
+            storage[key] = (
+                expected.clone()
+                if request.mode == "save"
+                else torch.empty_like(expected, device="cpu")
+            )
+        requests.append(storage)
+        return MemoryAccessor(request, storage)
+
+    path = root / f"external-{fmt}"
+    MegatronCheckpointer.save(
+        path,
+        state,
+        checkpoint_format=fmt,
+        unpadded_vocab_size=rows,
+        data_accessor=factory,
+    )
+    MegatronCheckpointer.load(
+        path, state, unpadded_vocab_size=rows, data_accessor=factory
+    )
+    torch.testing.assert_close(requests[0], requests[1], rtol=0, atol=0)
+    torch.testing.assert_close(live, state["model"].module.state_dict(), rtol=0, atol=0)
+
+
+def _vocab_external_optimizer(root, fmt, groups):
+    rows = 2
+    tp_rank = get_rank(groups.tp)
+    state = _vocab_worker_state(groups, "distributed", padded=128, device="meta")
+    saved = {}
+
+    def factory(request):
+        _check_meta_request(request)
+        storage = {}
+        for key, tensor in request.tensors.items():
+            if request.component == "optimizer":
+                name = key.removeprefix("state.").rsplit(".", 1)[0]
+                if name in _VOCAB_KEYS:
+                    width = 1 if name.endswith(".bias") else 4
+                    assert tensor.shape == (width * int(tp_rank < rows),)
+            buffer = torch.empty_like(tensor, device="cpu")
+            if request.mode == "save":
+                flat = buffer.view(-1).view(torch.uint8)
+                for start, end in request.ownership[key]:
+                    offset = request.local_offset(key, start, end - start)
+                    flat[offset : offset + end - start].copy_(
+                        torch.arange(start, end).remainder(251).to(torch.uint8)
+                    )
+            storage[key] = buffer
+        saved[request.mode, request.component] = storage
+        return MemoryAccessor(request, storage)
+
+    options = {"unpadded_vocab_size": rows, "data_accessor": factory}
+    path = root / f"external-optimizer-{fmt}"
+    MegatronCheckpointer.save(path, state, checkpoint_format=fmt, **options)
+    MegatronCheckpointer.load(path, state, **options)
+    for component in ("model", "optimizer"):
+        before, after = saved["save", component], saved["load", component]
+        for key, buffer in before.items():
+            assert torch.equal(
+                buffer.view(-1).view(torch.uint8), after[key].view(-1).view(torch.uint8)
+            ), key
+
+
+def _vocab_divergence(root, groups, *, tied, field, instances=1):
+    state = _vocab_worker_state(
+        groups, "distributed", tied=tied, detached=True, instances=instances
+    )
+    model = state["model"].module
+    key = "output_layer.weight" if tied else "embedding.word_embeddings.weight"
+    rows = 53
+    with torch.no_grad():
+        for name, start, tensor in _vocab_worker_tensors(state):
+            if name == key:
+                param = model.get_parameter(name)
+                valid = (rows - get_rank(groups.tp) * param.shape[0]) * param[
+                    0
+                ].numel() - start
+                tensor.view(-1)[max(0, valid) :].add_(get_rank() * 123)
+    MegatronCheckpointer.save(
+        root / f"padding-{tied}-{field}", state, unpadded_vocab_size=rows
+    )
+    if get_rank() == (get_world_size() - 1 if tied else 1):
+        with torch.no_grad():
+            parameter = model.get_parameter(key)
+            if field == "model":
+                parameter.view(-1)[0].add_(1)
+            else:
+                optimizer_fields = _local_optimizer_fields(
+                    state["optimizer"], parameter
+                )
+                optimizer_fields[field][0].add_(1)
+    with pytest.raises(ValueError, match="replica"):
+        MegatronCheckpointer.save(
+            root / f"valid-{tied}-{field}", state, unpadded_vocab_size=rows
+        )
+
+
+def _vocab_hf_alias_mismatch(root, groups):
+    from gdcp import hf
+    from gdcp.adapters import _megatron_optimizer as optimizer
+
+    options = {"unpadded_vocab_size": 53}
+    good = _vocab_worker_state(groups, "fp32")
+    path = root / "alias-hf"
+    MegatronCheckpointer.save(path, good, checkpoint_format="hf", **options)
+    original_combined = hf._combined
+
+    def interleaved(*args, **kwargs):
+        combined, objects = original_combined(*args, **kwargs)
+        entries = combined.table.named_d_tensors
+        opt = [
+            entry
+            for entry in entries
+            if entry.global_tensor_id.startswith("optimizer.")
+        ]
+        model = [
+            entry
+            for entry in entries
+            if not entry.global_tensor_id.startswith("optimizer.")
+        ]
+        return replace(
+            combined, table=type(combined.table)(opt[:2] + model + opt[2:])
+        ), objects
+
+    def load(target):
+        # Flush an optimizer alias window before the first model write.
+        with (
+            patch.object(hf, "_combined", interleaved),
+            patch.object(optimizer, "_WINDOW_BUDGET", 32),
+        ):
+            MegatronCheckpointer.load(path, target, **options)
+
+    target = _vocab_worker_state(groups, "fp32", offset=200, lr=0.2)
+    load(target)
+    _vocab_live_check(good, target, groups, 53)
+
+    if get_rank() == 0:
+        header = hf.read_headers(path)[
+            "optimizer.state.embedding.word_embeddings.weight.main_param"
+        ]
+        filename = path / header["file"]
+        with filename.open("r+b") as stream:
+            stream.seek(header["offset"] + 3)
+            byte = stream.read(1)
+            stream.seek(-1, 1)
+            stream.write(bytes([byte[0] ^ 128]))
+    barrier()
+    target = _vocab_worker_state(groups, "fp32", offset=200, lr=0.2)
+    before = [tensor.detach().clone() for _, _, tensor in _vocab_worker_tensors(target)]
+    child = _phase5_children(target)[0]
+    with pytest.raises((ValueError, RuntimeError), match="main_param"):
+        load(target)
+    assert child.optimizer.param_groups[0]["lr"] == 0.2
+    for original, (_, _, result) in zip(
+        before, _vocab_worker_tensors(target), strict=True
+    ):
+        assert torch.equal(original, result)
+
+
+def _vocab_transfer_faults(root, groups):
+    from gdcp.adapters import _megatron_optimizer as optimizer
+
+    options = {"unpadded_vocab_size": 53}
+    state = _vocab_worker_state(groups, "distributed")
+    original = optimizer._pack_exchange
+    with patch.object(optimizer, "_WINDOW_BUDGET", 32):
+        for scope in ("model", "optimizer"):
+            path = root / f"healthy-{scope}"
+
+            def fail(transport, batch, source, send, receive):
+                if get_rank() == 1:
+                    key = batch[0].key
+                    if (
+                        scope == "optimizer"
+                        and key.startswith("state.")
+                        and ".word_embeddings." in key
+                    ) or (scope == "model" and key in _VOCAB_KEYS):
+                        raise RuntimeError(
+                            "injected vocabulary exchange packing failure"
+                        )
+                return original(transport, batch, source, send, receive)
+
+            with patch.object(optimizer, "_pack_exchange", fail):
+                with pytest.raises(
+                    RuntimeError,
+                    match="vocabulary exchange|vocabulary model exchange|streaming|failed",
+                ):
+                    MegatronCheckpointer.save(
+                        root / f"failed-{scope}", state, **options
+                    )
+            MegatronCheckpointer.save(path, state, **options)
+            target = _vocab_worker_state(groups, "distributed", offset=200, lr=0.2)
+            with patch.object(optimizer, "_pack_exchange", fail):
+                with pytest.raises(
+                    RuntimeError,
+                    match="vocabulary exchange|vocabulary model exchange|streaming|failed",
+                ):
+                    MegatronCheckpointer.load(path, target, **options)
+            MegatronCheckpointer.load(path, target, **options)
+            _vocab_live_check(state, target, groups, 53)
+
+
+def _vocab_subgroup(root, timeout):
+    # The excluded ranks take no part in the vocabulary exchange.
+    members = [0, 2]
+    checkpoint_group = new_group(members, timeout=timeout)
+    local = None
+    for rank in members:
+        group = new_group([rank], timeout=timeout)
+        if rank == get_rank():
+            local = group
+    if local is not None:
+        source_groups = SimpleNamespace(
+            pp=local,
+            tp=checkpoint_group,
+            dp=local,
+            dp_cp=local,
+            ep=local,
+            expt_tp=checkpoint_group,
+            expt_dp=local,
+        )
+        target_groups = SimpleNamespace(
+            pp=local,
+            tp=local,
+            dp=checkpoint_group,
+            dp_cp=checkpoint_group,
+            ep=local,
+            expt_tp=local,
+            expt_dp=checkpoint_group,
+        )
+        path = root / "vocab-subgroup"
+        options = {"process_group": checkpoint_group, "unpadded_vocab_size": 53}
+        source = _vocab_worker_state(source_groups, "distributed", padded=128)
+        expected = _vocab_worker_state(target_groups, "distributed")
+        target = _vocab_worker_state(target_groups, "distributed", offset=200, lr=0.2)
+        MegatronCheckpointer.save(path, source, **options)
+        MegatronCheckpointer.load(path, target, **options)
+        _vocab_live_check(expected, target, target_groups, 53)
+    barrier()
+
+
+def phase4b_gloo_worker(rank, root, world_size, mode):
+    torch.set_num_threads(1)
+    timeout = timedelta(seconds=40)
+    root = Path(root)
+    init_process_group(
+        "gloo",
+        init_method=(root / "store").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timeout,
+    )
+    try:
+        tp2 = phase5_groups(1, 2, 1, 2, timeout)
+        tp4 = phase5_groups(1, 4, 1, 4, timeout)
+        tp1 = phase5_groups(1, 1, 1, 1, timeout)
+        if mode == "faults":
+            state = _vocab_worker_state(tp2, "distributed")
+            with pytest.raises(ValueError, match="ranks disagree.*unpadded_vocab_size"):
+                MegatronCheckpointer.save(
+                    root / "divergent", state, unpadded_vocab_size=53 + rank
+                )
+            middle = phase5_groups(4, 1, 1, 1, timeout)
+            state = _vocab_worker_state(middle, "distributed", tied=True)
+            with pytest.raises(ValueError, match="ranks disagree.*unpadded_vocab_size"):
+                MegatronCheckpointer.save(
+                    root / "divergent-middle",
+                    state,
+                    unpadded_vocab_size=52 if rank == 1 else 53,
+                )
+            _vocab_transfer_faults(root, tp4)
+            _vocab_hf_alias_mismatch(root, tp4)
+            _vocab_subgroup(root, timeout)
+            return
+        if mode == "layouts":
+            k2 = phase5_groups(1, 1, 1, 1, timeout, instances=2)
+            pp2 = phase5_groups(2, 2, 1, 2, timeout)
+            pp2dp2 = phase5_groups(2, 1, 1, 1, timeout)
+            pp4 = phase5_groups(4, 1, 1, 1, timeout)
+            ep2 = phase5_groups(1, 2, 2, 2, timeout)
+            ep2tp1 = phase5_groups(1, 1, 2, 1, timeout)
+            _vocab_divergence(root, tp2, tied=False, field="model")
+            _vocab_divergence(root, pp2, tied=True, field="exp_avg")
+            _vocab_divergence(root, k2, tied=False, field="exp_avg", instances=2)
+            small = root / "small-vocab"
+            small.mkdir(exist_ok=True)
+            _vocab_roundtrip(
+                small, "hf", [(tp2, 1), (tp4, 1), (tp1, 1)], "distributed", rows=2
+            )
+            for fmt in FORMATS:
+                for i, (layouts, tied) in enumerate(
+                    (
+                        ([(tp2, 1), (tp4, 1), (tp1, 1), (tp2, 1)], False),
+                        ([(pp2, 1), (pp2dp2, 1), (pp4, 1), (pp2, 1)], True),
+                        ([(k2, 2), (tp2, 1), (k2, 2)], False),
+                        ([(ep2, 1), (ep2tp1, 1), (ep2, 1)], False),
+                    )
+                ):
+                    path = root / str(i)
+                    path.mkdir(exist_ok=True)
+                    _vocab_roundtrip(path, fmt, layouts, "distributed", tied=tied)
+                _vocab_external(root, fmt, tp4)
+                _vocab_external_optimizer(root, fmt, tp4)
+        else:
+            with patch.dict(
+                sys.modules,
+                {
+                    "transformer_engine.pytorch.optimizers": SimpleNamespace(
+                        FusedAdam=FusedAdam
+                    )
+                },
+            ):
+                for fmt in FORMATS:
+                    for family in ("fp32", "mixed", "te"):
+                        _vocab_roundtrip(
+                            root, fmt, [(tp2, 1), (tp4, 1), (tp1, 1)], family
+                        )
+    finally:
+        destroy_process_group()
+
+
 def run_real(root):
     from importlib.metadata import version
 
@@ -3472,6 +3944,7 @@ def run_real(root):
     Float16Module = import_module("megatron.core.transformer.module").Float16Module
 
     device = torch.device("cuda", torch.cuda.current_device())
+    initial_pgs = set(torch.distributed.distributed_c10d._world.pg_map)
 
     def topology(tp, *, pp=1, cp=1, vpp=None):
         parallel_state.initialize_model_parallel(
@@ -3480,8 +3953,21 @@ def run_real(root):
             virtual_pipeline_model_parallel_size=vpp,
             context_parallel_size=cp,
             expert_tensor_parallel_size=1,
+            create_gloo_process_groups=False,
         )
         model_parallel_cuda_manual_seed(425)
+
+    def reset_topology():
+        import gc
+
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.distributed.barrier()
+        parallel_state.destroy_model_parallel()
+        for pg in list(torch.distributed.distributed_c10d._world.pg_map):
+            if pg not in initial_pgs:
+                destroy_process_group(pg)
 
     def make(tp, lr, query_groups, *, fp16=False, pp=1, cp=1, vpp=None, layers=1):
         seed = 425 if lr == 0.001 else 913
@@ -3725,7 +4211,7 @@ def run_real(root):
             torch.testing.assert_close(
                 snapshot(target, fp16=fp16), after_step, atol=0, rtol=0
             )
-        parallel_state.destroy_model_parallel()
+        reset_topology()
 
         topology(2)
         for fmt, path in paths.items():
@@ -3743,7 +4229,7 @@ def run_real(root):
                 atol=0 if fp16 else 0.035,
                 rtol=0 if fp16 else 0.015,
             )
-        parallel_state.destroy_model_parallel()
+        reset_topology()
 
         topology(1)
         for fmt in modes:
@@ -3758,7 +4244,7 @@ def run_real(root):
             torch.testing.assert_close(
                 snapshot(target, fp16=fp16), after_step, atol=0, rtol=0
             )
-        parallel_state.destroy_model_parallel()
+        reset_topology()
 
     def check_original_layout(target, initial_params, initial_states):
         torch.testing.assert_close(parameters(target), initial_params, atol=0, rtol=0)
@@ -3776,7 +4262,7 @@ def run_real(root):
         initial_states = main_states(source)
         loss = step(source)
         MegatronCheckpointer.save(checkpoint / "next", source)
-        parallel_state.destroy_model_parallel()
+        reset_topology()
 
         for tp in targets:
             topology(tp)
@@ -3797,7 +4283,7 @@ def run_real(root):
             torch.testing.assert_close(
                 main_states(target), main_states(expected), atol=0.002, rtol=0.1
             )
-            parallel_state.destroy_model_parallel()
+            reset_topology()
 
     def pipeline_step(state):
         schedule = import_module("megatron.core.pipeline_parallel.schedules")
@@ -3853,7 +4339,7 @@ def run_real(root):
         MegatronCheckpointer.save(checkpoint / "first", source, checkpoint_format="hf")
         loss = pipeline_step(source)
         MegatronCheckpointer.save(checkpoint / "next", source)
-        parallel_state.destroy_model_parallel()
+        reset_topology()
 
         for vpp in (None, 2):
             topology(1, pp=2, vpp=vpp)
@@ -3874,7 +4360,7 @@ def run_real(root):
             torch.testing.assert_close(
                 main_states(target), main_states(expected), atol=0.002, rtol=0.1
             )
-            parallel_state.destroy_model_parallel()
+            reset_topology()
 
             topology(2)
             restored = make(2, 0.05, 2, layers=4)
@@ -3882,7 +4368,7 @@ def run_real(root):
             returned = checkpoint / f"pp1-from-vpp{vpp}"
             MegatronCheckpointer.save(returned, restored, checkpoint_format="hf")
             compare_hf(returned, checkpoint / "first", "hf")
-            parallel_state.destroy_model_parallel()
+            reset_topology()
 
     def context_roundtrip():
         checkpoint = root / "context"
@@ -3900,7 +4386,7 @@ def run_real(root):
                 returned = checkpoint / ("returned" if cp == 1 else "cp2")
                 MegatronCheckpointer.save(returned, state, checkpoint_format="hf")
                 compare_hf(returned, baseline, "hf")
-            parallel_state.destroy_model_parallel()
+            reset_topology()
 
     if get_world_size() == 2:
         roundtrip_two_gpu(fp16=False)
@@ -4141,11 +4627,165 @@ def _phase7_gpu_extra_load(root, wrapped, *, replicated=False):
             MegatronCheckpointer.load(root / "empty-extra", {"model": wrapped})
 
 
-def run_real_moe(root, case="all", *, optimizer_case=None, te_case=None):
+@torch.no_grad()
+def _real_vocab_oracle(state, checkpoint, tp_rank, *, write=False):
+    from gdcp.adapters.megatron import _unwrap_model
+    from safetensors.torch import load_file
+
+    _, model = _unwrap_model(state["model"])
+    oracle = load_file(checkpoint / "model.safetensors")
+    parameters = {
+        parameter: name
+        for name, parameter in model.named_parameters()
+        if name in _VOCAB_KEYS
+    }
+
+    def check(name, param, tensor, offset=0):
+        full = oracle[name].view(-1)
+        start = tp_rank * param.numel() + offset
+        count = max(0, min(full.numel() - start, tensor.numel()))
+        expected = torch.zeros_like(tensor, device="cpu")
+        expected.view(-1)[:count].copy_(full[start : start + count])
+        if write:
+            tensor.copy_(expected)
+        else:
+            assert torch.equal(
+                expected.view(-1).view(torch.uint8),
+                tensor.detach().cpu().view(-1).view(torch.uint8),
+            ), name
+
+    for param, name in parameters.items():
+        check(name, param, param)
+    for child in _phase5_children(state):
+        optimizer = child.optimizer
+        if hasattr(child, "model_param_group_index_map"):
+            for param, name in parameters.items():
+                if param not in child.model_param_group_index_map:
+                    continue
+                buffer, dtype, bucket = child.model_param_gbuf_map[param]
+                entry = child.gbuf_ranges[buffer][dtype][bucket]["param_map"][param]
+                group, index = child.model_param_group_index_map[param]
+                main = optimizer.param_groups[group]["params"][index]
+                prefix = f"optimizer.state.{name}."
+                if (
+                    prefix + "main_param" in oracle
+                    and "master_param" not in optimizer.state[main]
+                ):
+                    check(prefix + "main_param", param, main, entry["param"].start)
+                for slot, value in optimizer.state[main].items():
+                    if slot == "step":
+                        continue
+                    field = slot
+                    if slot == "master_param":
+                        field = (
+                            "main_param_remainder"
+                            if value.dtype == torch.int16
+                            else "main_param"
+                        )
+                    check(prefix + field, param, value, entry["param"].start)
+        else:
+            for param, name in parameters.items():
+                prefix = f"optimizer.state.{name}."
+                check(prefix + "main_param", param, param)
+                for slot, value in optimizer.state[param].items():
+                    if slot != "step":
+                        check(prefix + slot, param, value)
+
+
+def _real_vocab_compare_metadata(first, second):
+    from gdcp.desc import read_objects
+
+    before = read_objects(first / "optimizer.json")
+    after = read_objects(second / "optimizer.json")
+    assert before["model"]["vocab"] == after["model"]["vocab"]
+    a, b = before["optimizer"], after["optimizer"]
+    assert a["_gdcp_megatron_optimizer"] == b["_gdcp_megatron_optimizer"]
+
+    def groups(objects):
+        return {
+            name: {key: value for key, value in group.items() if key != "params"}
+            for group in objects["param_groups"]
+            for name in group["params"]
+        }
+
+    assert groups(a) == groups(b)
+
+
+def _run_real_vocab(root, case, make, step, teardown, parallel):
+    rows = 53
+    precision = case.startswith("te-")
+    dtype = torch.bfloat16 if precision else torch.float32
+    tied = case.endswith("-tied")
+    distributed = case != "fp32-untied"
+    options = {
+        "bias": False,
+        "moe": False,
+        "dtype": dtype,
+        "distributed": distributed,
+        "vocab_rows": rows,
+        "tied_vocab": tied,
+    }
+    checkpoint = root / "oracle"
+    source = make((1, 2, 1, 2), seed=425, lr=0.001, **options)
+    try:
+        step(source)
+        MegatronCheckpointer.save(
+            checkpoint, source, checkpoint_format="hf", unpadded_vocab_size=rows
+        )
+    finally:
+        del source
+        teardown()
+
+    previous = checkpoint
+    for tp in (4, 1, 2):
+        target = make((1, tp, 1, tp), seed=913, lr=0.05, **options)
+        reference = None
+        try:
+            MegatronCheckpointer.load(previous, target, unpadded_vocab_size=rows)
+            reference = make(
+                (1, tp, 1, tp), seed=925, lr=0.02, initialize=False, **options
+            )
+            MegatronCheckpointer.load(checkpoint, reference, unpadded_vocab_size=rows)
+            rank = parallel.get_tensor_model_parallel_rank()
+            error = None
+            try:
+                _real_vocab_oracle(target, checkpoint, rank)
+                _real_vocab_oracle(reference, checkpoint, rank, write=True)
+            except BaseException as exc:
+                error = f"rank {get_rank()} {type(exc).__name__}: {exc}"
+            gathered = [None] * get_world_size()
+            all_gather_object(gathered, error)
+            failures = [msg for msg in gathered if msg is not None]
+            if failures:
+                raise AssertionError("; ".join(failures))
+
+            previous = root / f"tp-{tp}"
+            MegatronCheckpointer.save(
+                previous, target, checkpoint_format="hf", unpadded_vocab_size=rows
+            )
+            _compare_hf_checkpoints(checkpoint, previous)
+            _real_vocab_compare_metadata(checkpoint, previous)
+            # Both runs use the same padded vocabulary and loss normalization.
+            torch.testing.assert_close(step(target), step(reference), atol=0, rtol=0)
+            paths = (root / f"target-next-{tp}", root / f"oracle-next-{tp}")
+            for path, state in zip(paths, (target, reference), strict=True):
+                MegatronCheckpointer.save(
+                    path, state, checkpoint_format="hf", unpadded_vocab_size=rows
+                )
+            _compare_hf_checkpoints(*paths, trained=True, optimizer_precision=dtype)
+        finally:
+            del target, reference
+            teardown()
+
+
+def run_real_moe(
+    root, case="all", *, optimizer_case=None, te_case=None, vocab_case=None
+):
     from importlib.metadata import version
 
     assert version("megatron-core") == "0.20.1"
-    if te_case is not None:
+    vocab_te = vocab_case is not None and vocab_case.startswith("te-")
+    if te_case is not None or vocab_te:
         assert version("transformer-engine") == "2.17.0"
     initial_pgs = set(torch.distributed.distributed_c10d._world.pg_map)
     parallel = import_module("megatron.core.parallel_state")
@@ -4173,18 +4813,22 @@ def run_real_moe(root, case="all", *, optimizer_case=None, te_case=None):
         instances=1,
         dtype=torch.float32,
         moe=True,
+        vocab_rows=None,
+        tied_vocab=False,
+        initialize=True,
     ):
         pp, tp, ep, etp = layout
-        te = te_case is not None
-        precision_aware = te_case == "precision-aware"
-        parallel.initialize_model_parallel(
-            tensor_model_parallel_size=tp,
-            pipeline_model_parallel_size=pp,
-            expert_model_parallel_size=ep,
-            expert_tensor_parallel_size=etp,
-            num_distributed_optimizer_instances=instances,
-            create_gloo_process_groups=False,
-        )
+        te = te_case is not None or vocab_te
+        precision_aware = te_case == "precision-aware" or vocab_te
+        if initialize:
+            parallel.initialize_model_parallel(
+                tensor_model_parallel_size=tp,
+                pipeline_model_parallel_size=pp,
+                expert_model_parallel_size=ep,
+                expert_tensor_parallel_size=etp,
+                num_distributed_optimizer_instances=instances,
+                create_gloo_process_groups=False,
+            )
         torch.manual_seed(seed)
         seed_cuda(seed)
         config = TransformerConfig(
@@ -4253,12 +4897,17 @@ def run_real_moe(root, case="all", *, optimizer_case=None, te_case=None):
                     sub.input_layernorm = _SequenceParallelLayerNorm
                 if sub.pre_mlp_layernorm is WrappedTorchNorm:
                     sub.pre_mlp_layernorm = _SequenceParallelLayerNorm
+        make_vocab_size_divisible_by = 32
+        divisor = make_vocab_size_divisible_by * tp
+        padded_vocab_size = (
+            64 if vocab_rows is None else -(-vocab_rows // divisor) * divisor
+        )
         module = GPTModel(
             config,
             spec,
-            vocab_size=64,
+            vocab_size=padded_vocab_size,
             max_sequence_length=8,
-            share_embeddings_and_output_weights=False,
+            share_embeddings_and_output_weights=tied_vocab,
             pre_process=stage == 0,
             post_process=stage == pp - 1,
         ).to(device)
@@ -4382,6 +5031,10 @@ def run_real_moe(root, case="all", *, optimizer_case=None, te_case=None):
         ]
         for pg in leaked:
             destroy_process_group(pg)
+
+    if vocab_case is not None:
+        _run_real_vocab(root, vocab_case, make, step, teardown, parallel)
+        return
 
     if te_case is not None:
         if te_case == "extra-state-gpu":
@@ -4618,7 +5271,7 @@ if __name__ == "__main__":
     rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     if sys.argv[2] == "real" or sys.argv[2].startswith(
-        ("real-moe:", "real-opt:", "te-")
+        ("real-moe:", "real-opt:", "real-vocab:", "te-")
     ):
         torch.cuda.set_device(rank)
         backend = "nccl"
@@ -4640,6 +5293,8 @@ if __name__ == "__main__":
         if backend == "nccl":
             if sys.argv[2].startswith("te-"):
                 run_real_moe(root, te_case=sys.argv[2].removeprefix("te-"))
+            elif sys.argv[2].startswith("real-vocab:"):
+                run_real_moe(root, vocab_case=sys.argv[2].removeprefix("real-vocab:"))
             elif sys.argv[2].startswith("real-opt:"):
                 _, family, variant = sys.argv[2].split(":")
                 run_real_moe(root, optimizer_case=(family, variant))

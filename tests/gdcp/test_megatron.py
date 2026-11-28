@@ -1409,7 +1409,9 @@ def test_replicated_verify_vote_allocation_failure_does_not_strand_peer():
             legacy_order=lambda *_a: False,
         )
         req = SimpleNamespace(mode="load")
-        acc = adapter.ReplicatedMegatronOptimizerAccessor(opt, {}, req, global_fields={})
+        acc = adapter.ReplicatedMegatronOptimizerAccessor(
+            opt, {}, req, global_fields={}
+        )
         acc._gdcp_prepare_order([])
         acc._gdcp_arm()
         expected = MemoryError if rank == 0 else RuntimeError
@@ -1539,7 +1541,10 @@ def test_megatron_rejects_active_te_extra_on_noop_shim_and_bad_pickle(tmp_path):
 
 def test_megatron_rejects_grouped_extra_without_merge_hook():
     torch = pytest.importorskip("torch")
-    from gdcp.adapters.megatron import _apply_grouped_extra, _supports_active_extra_state
+    from gdcp.adapters.megatron import (
+        _apply_grouped_extra,
+        _supports_active_extra_state,
+    )
 
     class NoHookGrouped(torch.nn.Module):
         def get_extra_state(self):
@@ -1676,3 +1681,391 @@ def test_megatron_te_group_options_reject_torch_only_keys(tmp_path, monkeypatch)
         MegatronCheckpointer.save(
             tmp_path, {"model": model, "optimizer": SimpleNamespace(optimizer=inner)}
         )
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.0, "1"])
+def test_megatron_unpadded_vocab_size_validation(tmp_path, value):
+    with pytest.raises(ValueError, match="positive integer"):
+        MegatronCheckpointer.save(tmp_path, {}, unpadded_vocab_size=value)
+    with pytest.raises(ValueError, match="positive integer"):
+        MegatronCheckpointer.load(tmp_path, {}, unpadded_vocab_size=value)
+
+
+def _vocab_unit_model(torch, *, rows=6, foreign=False):
+    from tests.gdcp.megatron_worker import VocabParallelEmbedding
+
+    nn = torch.nn
+    model = nn.Module()
+    model.embedding = nn.Module()
+    module = VocabParallelEmbedding(
+        nn.Parameter(torch.arange(rows * 2.0).view(rows, 2))
+    )
+    model.embedding.add_module("foreign" if foreign else "word_embeddings", module)
+    model.embedding.position_embeddings = nn.Embedding(3, 2)
+    model.embedding.position_embeddings.weight.is_embedding_or_output_parameter = True
+    return model
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "dcp", "hf"])
+@pytest.mark.parametrize("rows", [2, 6])
+def test_megatron_vocab_schema_modes(tmp_path, fmt, rows):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.megatron import MegatronAdapter
+    from gdcp.state import RankContext
+
+    dtype = torch.float32
+    source = _vocab_unit_model(torch)
+    target = _vocab_unit_model(torch)
+    key = "embedding.word_embeddings.weight"
+    v1, v2 = tmp_path / "v1", tmp_path / "v2"
+    state = {"model": source, "extra_state": {"step": 4}}
+    v1_component = MegatronAdapter().describe(state, RankContext(0, 1)).components[0]
+    assert v1_component.objects == {"aliases": {}, "_gdcp_megatron_model": 1}
+    assert key in v1_component.shape_hints
+    v2_component = (
+        MegatronAdapter(unpadded_vocab_size=rows)
+        .describe(state, RankContext(0, 1))
+        .components[0]
+    )
+    assert v2_component.objects == {
+        "aliases": {},
+        "_gdcp_megatron_model": 2,
+        "vocab": {"unpadded_vocab_size": rows, "keys": [key]},
+    }
+    assert key not in v2_component.shape_hints
+    if rows == 6:
+        assert (
+            v2_component.data_request.tensors[key].data_ptr()
+            == source.get_parameter(key).data_ptr()
+        )
+
+    MegatronCheckpointer.save(v1, state, checkpoint_format=fmt)
+    MegatronCheckpointer.save(
+        v2, state, checkpoint_format=fmt, unpadded_vocab_size=rows
+    )
+    target_state = {"model": target, "extra_state": None}
+    MegatronCheckpointer.load(v1, target_state)
+    torch.testing.assert_close(source.state_dict(), target.state_dict())
+    unchanged = {key: value.clone() for key, value in target.state_dict().items()}
+    for path, requested, message in (
+        (v1, rows, "saved without unpadded_vocab_size"),
+        (v2, None, f"saved with unpadded_vocab_size={rows}"),
+        (v2, rows - 1, f"saved with unpadded_vocab_size={rows}"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            MegatronCheckpointer.load(path, target_state, unpadded_vocab_size=requested)
+        torch.testing.assert_close(unchanged, target.state_dict())
+
+    MegatronCheckpointer.load(v2, target_state, unpadded_vocab_size=rows)
+    assert torch.equal(
+        target.get_parameter(key)[:rows], source.get_parameter(key)[:rows]
+    )
+    assert torch.equal(
+        target.get_parameter(key)[rows:], torch.zeros((6 - rows, 2), dtype=dtype)
+    )
+    assert torch.equal(
+        target.embedding.position_embeddings.weight,
+        source.embedding.position_embeddings.weight,
+    )
+    state = {}
+    MegatronCheckpointer.load(v2, state, load_common_state_only=True)
+    assert state == {"extra_state": {"step": 4}}
+    with pytest.raises(ValueError, match="load_common_state_only=True"):
+        MegatronCheckpointer.load(
+            v2, {}, load_common_state_only=True, unpadded_vocab_size=rows
+        )
+
+
+def test_megatron_vocab_inventory_rejections(tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdcp import FSDP2Checkpointer
+
+    with pytest.raises(NotImplementedError, match="unpadded_vocab_size"):
+        FSDP2Checkpointer.save(tmp_path, {}, unpadded_vocab_size=1)
+    with pytest.raises(NotImplementedError, match="unpadded_vocab_size"):
+        FSDP2Checkpointer.load(tmp_path, {}, unpadded_vocab_size=1)
+    for model, rows, error, message in (
+        (torch.nn.Linear(2, 2), 2, ValueError, "requires at least one vocabulary"),
+        (_vocab_unit_model(torch), 7, ValueError, "exceeds padded vocabulary size"),
+        (
+            _vocab_unit_model(torch, foreign=True),
+            2,
+            NotImplementedError,
+            "VocabParallelEmbedding slot",
+        ),
+    ):
+        with pytest.raises(error, match=message):
+            MegatronCheckpointer.save(
+                tmp_path, {"model": model}, unpadded_vocab_size=rows
+            )
+    model = _vocab_unit_model(torch)
+    model.output_layer = torch.nn.Linear(2, 5)
+    with pytest.raises(ValueError, match="disagree on padded vocabulary size"):
+        MegatronCheckpointer.save(tmp_path, {"model": model}, unpadded_vocab_size=2)
+    # Astra P2-1: An out-of-allowlist VocabParallelEmbedding sharing the
+    # word_embeddings parameter must still be rejected regardless of order.
+    from tests.gdcp.megatron_worker import VocabParallelEmbedding
+
+    aliased_foreign = _vocab_unit_model(torch)
+    aliased_foreign.embedding.foreign = VocabParallelEmbedding(
+        aliased_foreign.embedding.word_embeddings.weight
+    )
+    with pytest.raises(NotImplementedError, match="VocabParallelEmbedding slot"):
+        MegatronCheckpointer.save(
+            tmp_path, {"model": aliased_foreign}, unpadded_vocab_size=2
+        )
+
+
+def test_megatron_vocab_frozen_word_emb_fp32_alias_atomicity_and_spool(
+    tmp_path, monkeypatch
+):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+
+    spool = tmp_path / "custom-spool"
+    spool.mkdir()
+    monkeypatch.setenv("GDCP_MEGATRON_SPOOL_DIR", str(spool))
+
+    # Astra P1-1 + Opus P1-1: Frozen word embedding + FP32 optimizer over
+    # position_embeddings must keep ALL live weights & optimizer state intact
+    # when the non-vocab FP32 main_param is corrupted, across all 3 formats.
+    for fmt in ("safetensors", "dcp", "hf"):
+        source = _vocab_unit_model(torch)
+        source.embedding.word_embeddings.weight.requires_grad_(False)
+        source.embedding.word_embeddings.weight.data.fill_(3.0)
+        source.embedding.position_embeddings.weight.data.fill_(5.0)
+        opt = torch.optim.AdamW([source.embedding.position_embeddings.weight], lr=1e-3)
+        opt.state[source.embedding.position_embeddings.weight] = {
+            "step": torch.tensor(2.0),
+            "exp_avg": torch.full_like(
+                source.embedding.position_embeddings.weight, 0.25
+            ),
+            "exp_avg_sq": torch.full_like(
+                source.embedding.position_embeddings.weight, 0.5
+            ),
+        }
+        path = tmp_path / f"frozen-{fmt}"
+        MegatronCheckpointer.save(
+            path,
+            {"model": source, "optimizer": SimpleNamespace(optimizer=opt)},
+            checkpoint_format=fmt,
+            unpadded_vocab_size=4,
+        )
+        # First verify healthy load succeeds cleanly in all 3 formats.
+        healthy = _vocab_unit_model(torch)
+        healthy.embedding.word_embeddings.weight.requires_grad_(False)
+        healthy.embedding.word_embeddings.weight.data.fill_(11.0)
+        healthy.embedding.position_embeddings.weight.data.fill_(17.0)
+        healthy_opt = torch.optim.AdamW(
+            [healthy.embedding.position_embeddings.weight], lr=1e-2
+        )
+        MegatronCheckpointer.load(
+            path,
+            {"model": healthy, "optimizer": SimpleNamespace(optimizer=healthy_opt)},
+            unpadded_vocab_size=4,
+        )
+        assert torch.equal(
+            healthy.embedding.word_embeddings.weight[:4],
+            torch.full((4, 2), 3.0),
+        )
+        assert torch.equal(
+            healthy.embedding.word_embeddings.weight[4:],
+            torch.zeros((2, 2)),
+        )
+        assert torch.equal(
+            healthy.embedding.position_embeddings.weight,
+            torch.full((3, 2), 5.0),
+        )
+
+        # Corrupt saved non-vocab main_param bytes in-place (preserving exact
+        # file size and headers) across all 3 formats.
+        import struct
+
+        old_bytes = struct.pack("<f", 5.0)
+        new_bytes = struct.pack("<f", 99.0)
+        if fmt == "hf":
+            file_path = path / "model.safetensors"
+            tensors = load_file(file_path)
+            tensors[
+                "optimizer.state.embedding.position_embeddings.weight.main_param"
+            ] = torch.full_like(
+                tensors[
+                    "optimizer.state.embedding.position_embeddings.weight.main_param"
+                ],
+                99.0,
+            )
+            save_file(tensors, file_path)
+        elif fmt == "safetensors":
+            opt_file = next((path / "optimizer").glob("*.safetensors"))
+            raw = opt_file.read_bytes()
+            assert old_bytes in raw
+            opt_file.write_bytes(raw.replace(old_bytes, new_bytes, 1))
+        else:
+            opt_file = next((path / "optimizer").glob("*.distcp"))
+            raw = opt_file.read_bytes()
+            assert old_bytes in raw
+            opt_file.write_bytes(raw.replace(old_bytes, new_bytes, 1))
+
+        target = _vocab_unit_model(torch)
+        target.embedding.word_embeddings.weight.requires_grad_(False)
+        target.embedding.word_embeddings.weight.data.fill_(11.0)
+        target.embedding.position_embeddings.weight.data.fill_(17.0)
+        target_opt = torch.optim.AdamW(
+            [target.embedding.position_embeddings.weight], lr=1e-2
+        )
+        with pytest.raises(ValueError, match="FP32 model and optimizer main_param"):
+            MegatronCheckpointer.load(
+                path,
+                {"model": target, "optimizer": SimpleNamespace(optimizer=target_opt)},
+                unpadded_vocab_size=4,
+            )
+        assert torch.equal(
+            target.embedding.word_embeddings.weight,
+            torch.full_like(target.embedding.word_embeddings.weight, 11.0),
+        )
+        assert torch.equal(
+            target.embedding.position_embeddings.weight,
+            torch.full_like(target.embedding.position_embeddings.weight, 17.0),
+        )
+        assert not target_opt.state
+        assert target_opt.param_groups[0]["lr"] == 1e-2
+
+
+def test_megatron_vocab_permuted_physical_shards():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import _megatron_optimizer as adapter
+    from gdcp.adapters.megatron import TensorSpec, Topology
+    from gdtensor.builder import Shard
+
+    # Astra P1-2 + Opus P1-2: Physical optimizer shards in permuted DP-rank
+    # order ([2, 4) on dp=0 and [0, 2) on dp=1) must sort before sweeping.
+    state = object.__new__(adapter.OptimizerState)
+    state.specs = {
+        "embedding.word_embeddings.weight": TensorSpec(
+            (4, 1), torch.float32, [4, 1], Shard(0), True, "dense", vocab_padded_rows=4
+        )
+    }
+    state.topology = Topology(
+        (0,), (0,), (0,), (0, 1), (0, 1), None, 0, (0,), (0,), (0, 1)
+    )
+    state.instances = 1
+    state.distributed = True
+    state.owners = {"embedding.word_embeddings.weight": (0,)}
+    state.owner_aliases = {(0,): set()}
+    state.vocab_records = {
+        (0, 0, 0): (
+            0,
+            {
+                "embedding.word_embeddings.weight": adapter.ShardRecord(
+                    0, 0, 2, 4, {"main_param": torch.float32}, None, False
+                )
+            },
+        ),
+        (0, 0, 1): (
+            1,
+            {
+                "embedding.word_embeddings.weight": adapter.ShardRecord(
+                    0, 0, 0, 2, {"main_param": torch.float32}, None, False
+                )
+            },
+        ),
+    }
+    field = adapter.OptimizerField(
+        "embedding.word_embeddings.weight",
+        "main_param",
+        2,
+        2,
+        4,
+        "dense",
+        ((0, -1),),
+        torch.float32,
+        "vocab",
+    )
+    for loading in (False, True):
+        transfers = list(
+            state._vocab_optimizer_transfers(
+                "state.embedding.word_embeddings.weight.main_param", field, loading
+            )
+        )
+        assert sum(item.count for item in transfers) == 4
+        if not loading:
+            assert {(t.sender, t.receiver, t.count) for t in transfers} == {
+                (1, 0, 2),
+                (0, 1, 2),
+            }
+        else:
+            assert {(t.sender, t.receiver, t.count) for t in transfers} == {
+                (0, 1, 2),
+                (1, 0, 2),
+            }
+
+
+def test_megatron_vocab_interval_sweep():
+    pytest.importorskip("torch")
+    from random import Random
+
+    from gdcp.adapters._megatron_optimizer import (
+        _physical_vocab_interval,
+        _vocab_interval,
+        _vocab_transfers,
+    )
+
+    random = Random(68191)
+    for _ in range(250):
+        rows, tp, dp, width = (random.randint(1, limit) for limit in (50, 8, 8, 6))
+        padded = -(-rows // tp) + random.randint(0, 12)
+        physical, canonical = [], []
+        for t in range(tp):
+            count = padded * width
+            cuts = [0, *sorted(random.randint(0, count) for _ in range(dp - 1)), count]
+            for d, (start, end) in enumerate(zip(cuts, cuts[1:])):
+                rank = t * dp + d
+                physical.append(
+                    (
+                        rank,
+                        *_physical_vocab_interval(rows, width, padded, t, start, end),
+                    )
+                )
+                canonical.append((rank, *_vocab_interval(rows, width, tp, t, dp, d)))
+        for loading in (False, True):
+            transfers = list(
+                _vocab_transfers("weight", physical, canonical, loading=loading)
+            )
+            source, target = (canonical, physical) if loading else (physical, canonical)
+            received = [[] for _ in target]
+            assert sum(item.count for item in transfers) == rows * width
+            for item in transfers:
+                _, s, e = source[item.sender]
+                _, a, b = target[item.receiver]
+                start = s + item.input_offset
+                assert start == a + item.output_offset
+                assert start + item.count <= min(e, b)
+                received[item.receiver].extend(range(start, start + item.count))
+            assert received == [list(range(a, b)) for _, a, b in target]
+
+
+@pytest.mark.parametrize("mode", ["layouts", "optimizers", "faults"])
+def test_megatron_phase4b_gloo(tmp_path, mode):
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Vocabulary padding resharding requires Gloo")
+    from tests.gdcp.megatron_worker import phase4b_gloo_worker
+
+    _spawn_gloo(torch, phase4b_gloo_worker, tmp_path, mode, 4)
+
+
+@pytest.mark.parametrize("case", ["local-tied", "fp32-untied", "te-tied", "te-untied"])
+def test_real_megatron_vocab_4gpu(tmp_path, case):
+    torch = pytest.importorskip("torch")
+    if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
+        pytest.skip(
+            "set GDCP_RUN_MEGATRON_TESTS=1 to run the Megatron vocabulary matrix"
+        )
+    if torch.cuda.device_count() < 4 or not torch.distributed.is_nccl_available():
+        pytest.skip(
+            "Megatron vocabulary checkpointing requires four CUDA devices with NCCL"
+        )
+    if case.startswith("te-"):
+        pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
+    pytest.importorskip("megatron.core")
+    _run_worker(tmp_path, f"real-vocab:{case}", timeout=480)

@@ -31,6 +31,18 @@ def _reject(options, defaults, kwargs):
         raise NotImplementedError(f"{next(iter(kwargs))} is not supported in GDCP v1")
 
 
+def _validate_unpadded_vocab_size(value, *, common_only=False):
+    if value is None:
+        return None
+    if common_only:
+        raise ValueError(
+            "unpadded_vocab_size does not apply to load_common_state_only=True"
+        )
+    if type(value) is not int or value < 1:
+        raise ValueError("unpadded_vocab_size must be a positive integer")
+    return value
+
+
 def _fsdp2_adapter(preflight):
     try:
         from .adapters import fsdp2
@@ -203,6 +215,7 @@ class MegatronCheckpointer:
         data_accessor=None,
         *,
         allow_divergent_model_replicas=False,
+        unpadded_vocab_size: int | None = None,
         **kwargs,
     ) -> None:
         """Save a checkpoint with ownership-based model and optimizer replica checks.
@@ -234,6 +247,7 @@ class MegatronCheckpointer:
 
         def preflight():
             _reject(options, defaults, kwargs)
+            _validate_unpadded_vocab_size(unpadded_vocab_size)
             route = _save_route(checkpoint_format, None, max_shard_size)
             root = _save_root(path, global_steps, ignore_append_global_steps_to_folder)
             return root, route
@@ -247,6 +261,7 @@ class MegatronCheckpointer:
             data_accessor=data_accessor,
             process_group=process_group,
             allow_divergent_model_replicas=allow_divergent_model_replicas,
+            unpadded_vocab_size=unpadded_vocab_size,
             _preflight=preflight,
         )
 
@@ -271,6 +286,8 @@ class MegatronCheckpointer:
         cp_size=1,
         load_common_state_only=False,
         data_accessor=None,
+        *,
+        unpadded_vocab_size: int | None = None,
         **kwargs,
     ) -> None:
         options = {
@@ -300,6 +317,9 @@ class MegatronCheckpointer:
 
         def preflight():
             _reject(options, defaults, kwargs)
+            _validate_unpadded_vocab_size(
+                unpadded_vocab_size, common_only=load_common_state_only
+            )
 
         _megatron_adapter(preflight).load_checkpoint(
             path,
@@ -307,5 +327,6 @@ class MegatronCheckpointer:
             load_common_state_only,
             data_accessor=data_accessor,
             process_group=process_group,
+            unpadded_vocab_size=unpadded_vocab_size,
             _preflight=preflight,
         )
