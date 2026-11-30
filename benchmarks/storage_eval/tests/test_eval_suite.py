@@ -323,9 +323,9 @@ def test_emit_steps_cli_with_no_efs_or_ssh(tmp_path):
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
-        check=True,
         timeout=90,
     )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
     steps = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(steps) == 2
     assert steps[0]["keep"] and not steps[-1]["keep"]

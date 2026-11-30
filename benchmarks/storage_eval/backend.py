@@ -716,6 +716,8 @@ def _run_rank(
         )
     profile_context = profiler if profiler is not None else nullcontext()
     profile_context.__enter__()
+    built = None
+    action = None
     try:
         preflight_hook = None
         if is_node_leader:
@@ -1069,6 +1071,8 @@ def _run_rank(
     finally:
         for accessor in accessors:
             accessor.close()
+        del built, action
+        gc.collect()
         profile_context.__exit__(None, None, None)
         if dist.is_initialized():
             dist.destroy_process_group()
