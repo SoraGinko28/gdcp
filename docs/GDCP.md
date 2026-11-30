@@ -201,23 +201,28 @@ optimizer class and TE Adam update mode.
 TE `._extra_state` entries live in `model.objects["te_extra_state"]` for
 `safetensors`, `dcp`, and `hf`. An empty entry (`None`, an empty one-dimensional
 `uint8` tensor, or an empty `io.BytesIO`) uses no checkpoint space. Active
-entries preserve their carrier type and bytes. If every owning replica has
-identical bytes and carrier type, the entry can follow its layer or expert
-to any compatible topology. Divergent entries retain their dense
+entries preserve their carrier type; for TE modules, GDCP decodes payloads with
+an exact-class restricted unpickler, validates their FP8 structure before tensor
+writes, and compares replicas semantically (device-independently). If every
+owning replica has semantically identical state and carrier type, GDCP elects
+one writer's validated payload so the entry can follow its layer or expert to
+any compatible topology. Divergent entries retain their dense
 `(TP, DP × CP)` or expert `(ETP, EDP)` coordinates and require the same grid
 dimensions at restore. PP placement and expert ownership can change if
 those dimensions still match. A replica group must agree on whether its
-state is active. Restore checks saved keys, the target's active histories,
-and grouped expert slot completeness before copying tensor payloads, then
-applies the metadata after tensor loading. Grouped linears split and merge
-their payloads in local expert slot order using the TE checkpoint codec.
+state is active. Restore checks saved keys, decoded TE payload structure, the
+target's active histories, and grouped expert slot completeness before copying
+tensor payloads, then applies the metadata after tensor loading. Grouped
+linears split and merge their payloads in local expert slot order using the TE
+checkpoint codec.
 
 Unsupported TE modes include quantized or grouped parameter tensors,
 `fp8_param_gather`, non-vanilla attention softmax, the TE op fuser, GLU
 interleave, and grouped experts with a single packed weight or bias.
-The optimizer rejects Apex FusedAdam, capturable FusedAdam, AMSGrad, CPU
-offload, `HybridDeviceOptimizer`, layer-wise optimizers, and precision-aware
-encodings with FP16 or FP8 moments or non-FP32 masters.
+The optimizer rejects Apex FusedAdam, capturable TE FusedAdam, TE AMSGrad
+(PyTorch Adam/AdamW AMSGrad is supported), CPU offload,
+`HybridDeviceOptimizer`, layer-wise optimizers, and precision-aware encodings
+with FP16 or FP8 moments or non-FP32 masters.
 
 Distributed optimizers support `num_distributed_optimizer_instances > 1`.
 Megatron must divide each participating DP × CP or EDP group into equal,
@@ -338,27 +343,38 @@ shard and the largest plan range.
 Replicated optimizer I/O accesses contiguous CPU tensors directly and stages
 CUDA tensors and FP32 alias comparisons in slices bounded by the range and
 the same 256 MiB budget. Save-time replica verification hashes each replicated
-optimizer field in 64 MiB chunks across every participating rank.
+optimizer field in 256 MiB slices (or 64 MiB chunks through a custom
+`data_accessor`) across every participating rank.
 Wait for the save to complete before calling `optimizer.step()`.
 
-With the built-in optimizer accessors, load writes the model first and validates
-FP32 masters that alias model parameters across all pipeline stages before
-updating optimizer slots on any stage. If an aliased master disagrees, the model
-contains the loaded values and the optimizer slots, groups, and scaler retain
-their previous state. When a custom `data_accessor` is supplied, the external
-provider receives model and optimizer writes directly and is responsible for any
-alias protection on shared backing storage. A later I/O failure can leave partial
-tensor updates. Schema version 1 remains supported. Older checkpoints with
-interleaved FP32 masters and moments spool mutable windows or ranges to a local
-temporary file (`GDCP_MEGATRON_SPOOL_DIR`, defaulting to `TMPDIR`; ensure it
-points to disk rather than RAM-backed `tmpfs` for large models) until
-validation passes. A crash or interrupt inside an in-flight collective relies
-on process-group timeouts to release peer ranks.
+With the built-in optimizer accessors, schema v1 load writes the model first
+and validates FP32 masters that alias model parameters across all pipeline
+stages before updating optimizer slots on any stage; if an aliased master
+disagrees under schema v1, the model contains the loaded values while the
+optimizer slots, groups, and scaler retain their previous state. Under
+vocabulary schema v2 with an aliased master, GDCP stages model weights and
+commits them only after the alias verdict succeeds, leaving both the live model
+and optimizer unchanged on mismatch. When a custom `data_accessor` is supplied,
+the external provider receives model and optimizer writes directly and is
+responsible for any alias protection on shared backing storage. A later I/O
+failure can leave partial tensor updates. Schema version 1 remains supported.
+Older checkpoints with interleaved FP32 masters and moments spool mutable
+windows or ranges to a local temporary file (`GDCP_MEGATRON_SPOOL_DIR`,
+defaulting to `TMPDIR`; ensure it points to disk rather than RAM-backed `tmpfs`
+for large models) until validation passes. A crash or interrupt inside an
+in-flight collective relies on process-group timeouts to release peer ranks.
+
+Rank `extra_state` blobs are addressed by global checkpoint rank rather than
+`(PP, TP, DP)` coordinates; when topology or world size changes, ranks beyond
+the saved world size receive rank 0's blob. Changing same-shape conventions not
+captured in model metadata (such as `layernorm_zero_centered_gamma`) is the
+caller's responsibility.
 
 Unsupported features include VPP with PP=1, Multi-Token Prediction (MTP),
-position embedding groups larger than one rank, hierarchical CP, and dense
-and expert GTP rematerialization. Grouped expert implementations
-(`GroupedMLP` and `InferenceGroupedMLP`) and MoE latent
+Mamba / GatedDeltaNet / Hybrid packed projections (`partition_sizes`), fused
+MLA (`linear_qkv_down_proj`), position embedding groups larger than one rank,
+hierarchical CP, and dense and expert GTP rematerialization. Grouped expert
+implementations (`GroupedMLP` and `InferenceGroupedMLP`) and MoE latent
 projections are not yet supported. The adapter also rejects Megatron FSDP,
 missing optimizers on training-state saves and loads, `hf_dtype`, native HF/DCP,
 and Megatron's native `dist_ckpt` format.
@@ -367,8 +383,10 @@ and Megatron's native `dist_ckpt` format.
 
 `FSDP2Checkpointer.save` and `.load` accept `data_accessor=None`. The default
 uses `TorchAccessor` with the existing checkpoint bytes and file I/O behavior.
-It requires readable tensor storage: a meta tensor fails during preparation,
-before any file is written, with its key and a request for `data_accessor`.
+It requires readable tensor storage for any tensor with non-empty owned bytes:
+a meta tensor with local ownership fails during preparation, before any file is
+written, with its key and a request for `data_accessor` (zero-ownership meta
+placeholders are permitted).
 
 Supply a factory to provide or receive tensor bytes independently of the
 model's storage:

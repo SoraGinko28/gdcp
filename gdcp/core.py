@@ -390,7 +390,7 @@ def _save_one(agreement, compute, storage):
         return Ok(None)
     result = _rank_save(ctx, compute, storage)
     if type(result) is Err:
-        getattr(compute.data_accessor, "abort", lambda: None)()
+        getattr(compute.data_accessor, "_gdcp_abort", lambda: None)()
     _raise_io_interrupt(storage)
     if type(result) is Ok:
         agreement.observe()

@@ -66,6 +66,9 @@ _GROUP_OPTIONS = {
     "min_lr",
     "max_lr",
     "initial_lr",
+    "start_wd",
+    "end_wd",
+    "optimizer",
     "is_expert_parallel",
     "is_decoupled_lr",
     "is_embedding",
@@ -207,9 +210,11 @@ def _vocab_transfers(key, physical, canonical, *, loading):
         start, end = max(p_start, c_start), min(p_end, c_end)
         if start < end:
             source, target = start - p_start, start - c_start
-            if loading:
-                sender, receiver, source, target = receiver, sender, target, source
-            yield Transfer(key, sender, receiver, source, target, end - start)
+            yield (
+                Transfer(key, receiver, sender, target, source, end - start)
+                if loading
+                else Transfer(key, sender, receiver, source, target, end - start)
+            )
         if p_end <= c_end:
             actual = next(physical, None)
         if c_end <= p_end:
@@ -265,6 +270,19 @@ def _transport(group):
     raise NotImplementedError("Megatron optimizer exchange requires Gloo or NCCL")
 
 
+def _import_te_optimizers(package: str):
+    try:
+        return import_module(package)
+    except ModuleNotFoundError as exc:
+        if exc.name in (
+            "transformer_engine",
+            "transformer_engine.pytorch",
+            package,
+        ):
+            return None
+        raise
+
+
 def _is_te_fused_adam(inner):
     cls = type(inner)
     package = "transformer_engine.pytorch.optimizers"
@@ -272,18 +290,7 @@ def _is_te_fused_adam(inner):
         cls.__module__ == package or cls.__module__.startswith(package + ".")
     ):
         return False
-    module = sys.modules.get(package)
-    if module is None:
-        try:
-            module = import_module(package)
-        except ModuleNotFoundError as exc:
-            if exc.name in (
-                "transformer_engine",
-                "transformer_engine.pytorch",
-                package,
-            ):
-                return False
-            raise
+    module = sys.modules.get(package) or _import_te_optimizers(package)
     return cls is getattr(module, "FusedAdam", None)
 
 
@@ -671,6 +678,32 @@ def _collect_child_shards(
             local[name] = shard
 
 
+def _replicated_group_entries(index, group, models, masters, aliases, inner, kind):
+    model_by_master = {
+        id(master): model for model, master in zip(models, masters, strict=True)
+    }
+    model_by_master.update((id(param), param) for param in aliases)
+    for master in group["params"]:
+        param = model_by_master.pop(id(master), None) if kind == "mixed" else master
+        if param is None and master.requires_grad:
+            raise ValueError(
+                "Megatron mixed-precision optimizer parameter is missing from wrapper maps"
+            )
+        if (param is None or not param.requires_grad) and inner.state.get(master):
+            raise ValueError(
+                "Megatron frozen or unmapped parameter has optimizer state"
+            )
+        if param is None or not param.requires_grad:
+            continue
+        if getattr(param, "main_param_sharded", False):
+            raise ValueError("Megatron replicated optimizer has a sharded master")
+        yield index, param, master
+    if model_by_master:
+        raise ValueError(
+            "Megatron mixed-precision masters are missing from their group"
+        )
+
+
 def _replicated_parameters(child, inner, kind):
     if kind == "mixed":
         groups = zip(
@@ -684,35 +717,9 @@ def _replicated_parameters(child, inner, kind):
     for index, (group, (models, masters, aliases)) in enumerate(
         zip(inner.param_groups, groups, strict=True)
     ):
-        model_by_master = {
-            id(master): model for model, master in zip(models, masters, strict=True)
-        }
-        model_by_master.update((id(param), param) for param in aliases)
-        for master in group["params"]:
-            param = model_by_master.pop(id(master), None) if kind == "mixed" else master
-            if param is None:
-                if master.requires_grad:
-                    raise ValueError(
-                        "Megatron mixed-precision optimizer parameter is missing from wrapper maps"
-                    )
-                if inner.state.get(master):
-                    raise ValueError(
-                        "Megatron frozen or unmapped parameter has optimizer state"
-                    )
-                continue
-            if not param.requires_grad:
-                if inner.state.get(master):
-                    raise ValueError(
-                        "Megatron frozen or unmapped parameter has optimizer state"
-                    )
-                continue
-            if getattr(param, "main_param_sharded", False):
-                raise ValueError("Megatron replicated optimizer has a sharded master")
-            yield index, param, master
-        if model_by_master:
-            raise ValueError(
-                "Megatron mixed-precision masters are missing from their group"
-            )
+        yield from _replicated_group_entries(
+            index, group, models, masters, aliases, inner, kind
+        )
 
 
 def _collect_replicated_shards(
@@ -780,6 +787,16 @@ def _shard_schema(name, shards, numel):
     return _shard_metadata(first)
 
 
+def _replicated_row_metadata(name, shards, numel):
+    metadata = _shard_metadata(shards[0])
+    if any(
+        (shard.start, shard.end) != (0, numel) or _shard_metadata(shard) != metadata
+        for shard in shards
+    ):
+        raise ValueError(f"{name}: Megatron optimizer replica metadata differs")
+    return metadata
+
+
 def _row_schema(row, names, specs, distributed):
     schema = {}
     for name in specs:
@@ -794,18 +811,11 @@ def _row_schema(row, names, specs, distributed):
                 f"{name}: Megatron optimizer parameter has no owning DP rank"
             )
         numel = prod(specs[name].local_shape)
-        if distributed:
-            schema[name] = _shard_schema(name, shards, numel)
-        else:
-            first = shards[0]
-            metadata = _shard_metadata(first)
-            if any(
-                (shard.start, shard.end) != (0, numel)
-                or _shard_metadata(shard) != metadata
-                for shard in shards
-            ):
-                raise ValueError(f"{name}: Megatron optimizer replica metadata differs")
-            schema[name] = metadata
+        schema[name] = (
+            _shard_schema(name, shards, numel)
+            if distributed
+            else _replicated_row_metadata(name, shards, numel)
+        )
     return schema
 
 
@@ -939,38 +949,38 @@ def _agree_children(reports, loading):
     return distributed, count, active
 
 
+def _agree_child_clocks(child, peer, reports, clocks, active_clocks):
+    for group in range(len(peer.groups[child])):
+        active = {
+            step
+            for report in reports
+            if report.classes[child] is not None
+            for has_params, step in (report.group_clocks[child][group],)
+            if has_params
+        }
+        if len(active) > 1:
+            raise ValueError(
+                f"TE FusedAdam child {child} group {group} has conflicting active clocks"
+            )
+        if active:
+            clock = next(iter(active))
+            clocks[child, group] = active_clocks[child, group] = clock
+        else:
+            clocks[child, group] = None
+    if (
+        peer.distributed
+        and len({step for (c, _), step in active_clocks.items() if c == child}) > 1
+    ):
+        raise ValueError(f"TE FusedAdam child {child} has inconsistent group clocks")
+
+
 def _agree_group_clocks(reports, active_children):
     clocks = {}
     active_clocks = {}
     synchronized = any(report.chained for report in reports)
     for child, peer in active_children.items():
-        if peer.classes[child] not in _TE_CLASSES:
-            continue
-        for group in range(len(peer.groups[child])):
-            active = {
-                step
-                for report in reports
-                if report.classes[child] is not None
-                for has_params, step in (report.group_clocks[child][group],)
-                if has_params
-            }
-            if len(active) > 1:
-                raise ValueError(
-                    f"TE FusedAdam child {child} group {group} has conflicting active clocks"
-                )
-            if active:
-                clock = next(iter(active))
-                clocks[child, group] = clock
-                active_clocks[child, group] = clock
-            else:
-                clocks[child, group] = None
-        if (
-            peer.distributed
-            and len({step for (c, _), step in active_clocks.items() if c == child}) > 1
-        ):
-            raise ValueError(
-                f"TE FusedAdam child {child} has inconsistent group clocks"
-            )
+        if peer.classes[child] in _TE_CLASSES:
+            _agree_child_clocks(child, peer, reports, clocks, active_clocks)
     if synchronized and len(set(active_clocks.values())) > 1:
         raise ValueError(
             "TE FusedAdam chained optimizers have inconsistent group clocks"
@@ -986,15 +996,30 @@ def _instance_rows(grid, owner, tp_size, dp_size, instances, reports):
     )
 
 
+def _count_replica_fields(expected, name, tp, rows, canonical, distributed):
+    for row in rows:
+        record = next(records[name] for records in row if name in records)
+        expected.update(
+            (name, field, tp, dp if distributed else 0)
+            for dp, records in enumerate(row)
+            if canonical or name in records
+            for field in record.fields
+        )
+
+
+def _group_rows_by_tp(layouts_for_name, is_replicated):
+    by_tp = defaultdict(list)
+    for instances, rows in layouts_for_name:
+        for row_index, row in enumerate(rows):
+            by_tp[0 if is_replicated else row_index // instances].append(row)
+    return by_tp
+
+
 def _replica_expectations(layouts, specs, replicated, distributed):
     expected = Counter()
     canonical_check = set()
     for name in replicated:
-        by_tp = defaultdict(list)
-        for instances, rows in layouts[name]:
-            for row_index, row in enumerate(rows):
-                tp = 0 if type(specs[name].tp) is Replicate else row_index // instances
-                by_tp[tp].append(row)
+        by_tp = _group_rows_by_tp(layouts[name], type(specs[name].tp) is Replicate)
         canonical = getattr(specs[name], "vocab_padded_rows", None) is not None or (
             distributed
             and any(
@@ -1005,13 +1030,29 @@ def _replica_expectations(layouts, specs, replicated, distributed):
         if canonical:
             canonical_check.add(name)
         for tp, rows in by_tp.items():
-            for row in rows:
-                record = next(records[name] for records in row if name in records)
-                for dp, records in enumerate(row):
-                    if canonical or name in records:
-                        for field in record.fields:
-                            expected[name, field, tp, dp if distributed else 0] += 1
+            _count_replica_fields(expected, name, tp, rows, canonical, distributed)
     return canonical_check, expected
+
+
+def _assign_domain_specs(
+    name, domain, spec, param_owners, topology, dense_specs, expert_specs
+):
+    for owner in param_owners:
+        if domain == "expert" and not isinstance(owner, tuple):
+            raise ValueError(
+                f"{name}: dense model parameter uses expert optimizer transport"
+            )
+        if domain == "expert":
+            expert_specs[owner][name] = spec
+            continue
+        stage = owner[0] if isinstance(owner, tuple) else owner
+        if isinstance(owner, tuple) and (
+            topology.ep_size != 1 or topology.etp_size != topology.tp_size
+        ):
+            raise ValueError(
+                f"{name}: routed expert requires expert optimizer transport"
+            )
+        dense_specs[stage][name] = spec
 
 
 def _agree_reports(
@@ -1043,23 +1084,9 @@ def _agree_reports(
 
     dense_specs, expert_specs = defaultdict(dict), defaultdict(dict)
     for name, domain in domains.items():
-        spec = specs[name]
-        for owner in owners[name]:
-            if domain == "expert":
-                if not isinstance(owner, tuple):
-                    raise ValueError(
-                        f"{name}: dense model parameter uses expert optimizer transport"
-                    )
-                expert_specs[owner][name] = spec
-            else:
-                stage = owner[0] if isinstance(owner, tuple) else owner
-                if isinstance(owner, tuple) and (
-                    topology.ep_size != 1 or topology.etp_size != topology.tp_size
-                ):
-                    raise ValueError(
-                        f"{name}: routed expert requires expert optimizer transport"
-                    )
-                dense_specs[stage][name] = spec
+        _assign_domain_specs(
+            name, domain, specs[name], owners[name], topology, dense_specs, expert_specs
+        )
 
     child_domains = {
         peer.child_domains[child] for child, peer in active_children.items()
@@ -1158,10 +1185,7 @@ def _agree_reports(
             "step": step,
         }
         if role is not None:
-            master = {"field": role, "dtype": "F32"}
-            if role == _MASTER_REMAINDER:
-                master.update(dtype="I16", model_dtype="BF16")
-            field_schema[name]["master"] = master
+            field_schema[name]["master"] = _master_schema_entry(role)
     clocks = {} if loading else _agree_group_clocks(all_reports, active_children)
     classes = [peer.classes[child] for child, peer in active_children.items()]
     version = 2 if _TE_CLASSES.intersection(classes) else 1
@@ -1367,6 +1391,24 @@ def _window_plan(tensor_ids, fields, verifies, window_limit, round_limit):
     return windows, locations, legacy_order
 
 
+def _master_schema_entry(role):
+    master = {"field": role, "dtype": "F32"}
+    if role == _MASTER_REMAINDER:
+        master.update(dtype="I16", model_dtype="BF16")
+    return master
+
+
+def _build_coordinator(group, device, size):
+    if size <= 1:
+        return None
+    if device.type == "cpu":
+        return GlooCoordinator(group)
+    index = device.index
+    return NcclCoordinator(
+        torch.cuda.current_device() if index is None else index, group
+    )
+
+
 @dataclass(frozen=True)
 class Transport:
     group: Any
@@ -1377,16 +1419,7 @@ class Transport:
 
     @classmethod
     def build(cls, group, device, rank, size):
-        coordinator = None
-        if size > 1:
-            if device.type == "cpu":
-                coordinator = GlooCoordinator(group)
-            else:
-                index = device.index
-                coordinator = NcclCoordinator(
-                    torch.cuda.current_device() if index is None else index, group
-                )
-        return cls(group, device, rank, size, coordinator)
+        return cls(group, device, rank, size, _build_coordinator(group, device, size))
 
 
 def _vocab_transport(ctx):
@@ -1419,6 +1452,97 @@ class _StreamState(Enum):
     UNARMED = auto()
     ARMED = auto()
     SETTLED = auto()
+
+
+def _write_all_bytes(stream: BinaryIO, data: memoryview, label: str) -> None:
+    offset = 0
+    while offset < data.nbytes:
+        written = stream.write(data[offset:])
+        if not written:
+            raise OSError(f"incomplete write {label}")
+        offset += written
+
+
+def _read_all_bytes(stream: Any, data: memoryview, label: str) -> None:
+    offset = 0
+    while offset < data.nbytes:
+        count = stream.readinto(data[offset:])
+        if not count:
+            raise OSError(f"incomplete read {label}")
+        offset += count
+
+
+def _project_window_locations(window, fields, verifies_fn, window_index, locations):
+    owns = window.keys[0] in fields
+    if not owns and window.transport != "vocab":
+        return None
+    local_size = 0
+    verifies = owns and verifies_fn(fields[window.keys[0]])
+    for key in window.keys if owns else ():
+        field = fields[key]
+        assert verifies == verifies_fn(field)
+        locations[key] = (window_index, local_size)
+        local_size += field.local_size
+    return Window(
+        window.keys,
+        verifies,
+        local_size,
+        window.rounds,
+        window.domain,
+        window.dtype,
+        window.transport,
+    )
+
+
+def _project_all_windows(global_windows, fields, verifies_fn, windows, locations):
+    for window in global_windows:
+        projected = _project_window_locations(
+            window, fields, verifies_fn, len(windows), locations
+        )
+        if projected is not None:
+            windows.append(projected)
+
+
+def _record_window_digests(window, fields, locations, canonical, report):
+    for key in window.keys:
+        if key not in fields:
+            continue
+        field = fields[key]
+        _, start = locations[key]
+        report[field.name, field.field] = _shard_digest(
+            canonical.narrow(0, start, field.local_size)
+        )
+
+
+def _abort_stream_schedule(
+    schedule, event_pos, next_event, world_size, world_coordinator
+):
+    while event_pos() < len(schedule):
+        event = schedule[event_pos()]
+        next_event()
+        if isinstance(event, WorldVerifyEvent) and world_size > 1:
+            assert world_coordinator is not None
+            world_coordinator.vote(False)
+        if isinstance(event, WorldVerifyEvent):
+            break
+        if event.window.rounds and event.transport.coordinator is not None:
+            # The next vote makes all peers skip the rest of this event.
+            event.transport.coordinator.vote(False)
+
+
+def _append_alias_digests(field, start, model_offset, round_limit, canonical, target):
+    limit = max(1, round_limit // field.dtype.itemsize)
+    for offset in range(0, field.local_size, limit):
+        count = min(limit, field.local_size - offset)
+        digest = _shard_digest(canonical.narrow(0, start + offset, count))
+        target.append((field.name, model_offset + offset, count, digest))
+
+
+def _unpack_local_rounds(rounds, window, next_round, read_input, unpack_fn, canonical):
+    for batch in rounds:
+        next_round(window)
+        for item in batch:
+            unpack_fn(item, read_input(item, canonical), canonical)
 
 
 class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
@@ -1456,9 +1580,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         if (getattr(optimizer, "vocab_names", ()) or defer_all) and not getattr(
             optimizer, "distributed", True
         ):
-            local = Transport(None, torch.device("cpu"), 0, 1, None)
-            for field in self.global_fields.values():
-                self.transports.setdefault(field.domain, local)
+            self._init_local_transports()
         self._alias_digests = []
         self._defer_verdict = defer_all
         self.world_coordinator = optimizer.ctx.coordinator
@@ -1481,6 +1603,16 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         self._mismatch: ValueError | None = None
         self._validation_error: Exception | None = None
 
+    def _project_windows(self, global_windows):
+        _project_all_windows(
+            global_windows, self.fields, self._verifies, self.windows, self.locations
+        )
+
+    def _init_local_transports(self):
+        local = Transport(None, torch.device("cpu"), 0, 1, None)
+        for field in self.global_fields.values():
+            self.transports.setdefault(field.domain, local)
+
     def _gdcp_prepare_order(self, tensor_ids):
         if self._state is not _StreamState.UNARMED:
             raise RuntimeError("cannot reorder an armed Megatron optimizer accessor")
@@ -1501,28 +1633,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             self.round_limit,
         )
         self.windows, self.locations = [], {}
-        for window in global_windows:
-            owns = window.keys[0] in self.fields
-            if not owns and window.transport != "vocab":
-                continue
-            local_size = 0
-            verifies = owns and self._verifies(self.fields[window.keys[0]])
-            for key in window.keys if owns else ():
-                field = self.fields[key]
-                assert verifies == self._verifies(field)
-                self.locations[key] = (len(self.windows), local_size)
-                local_size += field.local_size
-            self.windows.append(
-                Window(
-                    window.keys,
-                    verifies,
-                    local_size,
-                    window.rounds,
-                    window.domain,
-                    window.dtype,
-                    window.transport,
-                )
-            )
+        self._project_windows(global_windows)
 
         self._world_verify_pending = self.loading and self.optimizer.has_aliased
         self._legacy_order = self._defer_verdict or (
@@ -1558,25 +1669,23 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         stream._gdcp_prepare_order(list(global_fields))
         return stream
 
-    def canonical_digests(self):
+    def _collect_canonical_digests(self):
         report = {}
+        for index, window in enumerate(self.windows):
+            self._advance(index)
+            assert self._canonical is not None
+            _record_window_digests(
+                window, self.fields, self.locations, self._canonical, report
+            )
+        self._gdcp_drain()
+        return report
+
+    def canonical_digests(self):
         try:
-            for index, window in enumerate(self.windows):
-                self._advance(index)
-                assert self._canonical is not None
-                for key in window.keys:
-                    if key not in self.fields:
-                        continue
-                    field = self.fields[key]
-                    _, start = self.locations[key]
-                    report[field.name, field.field] = _shard_digest(
-                        self._canonical.narrow(0, start, field.local_size)
-                    )
-            self._gdcp_drain()
+            return self._collect_canonical_digests()
         except BaseException:
             self._gdcp_abort()
             raise
-        return report
 
     def _verifies(self, field):
         # Vocabulary aliases are verified locally in canonical space before replay.
@@ -1620,17 +1729,13 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             return
         self._aborted = True
         try:
-            while self.event_pos < len(self.schedule):
-                event = self.schedule[self.event_pos]
-                self._next_event()
-                if isinstance(event, WorldVerifyEvent):
-                    if self.optimizer.ctx.world_size > 1:
-                        assert self.world_coordinator is not None
-                        self.world_coordinator.vote(False)
-                    break
-                if event.window.rounds and event.transport.coordinator is not None:
-                    # The next vote makes all peers skip the rest of this event.
-                    event.transport.coordinator.vote(False)
+            _abort_stream_schedule(
+                self.schedule,
+                lambda: self.event_pos,
+                self._next_event,
+                self.optimizer.ctx.world_size,
+                self.world_coordinator,
+            )
         finally:
             self._settle()
 
@@ -1689,38 +1794,46 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
     def _flush_window(self, canonical):
         window = self.windows[self._current]
         if self._legacy_order and not window.verifies:
-            if self._defer_verdict:
-                self._digest_alias_window(window, canonical)
-            if window.rounds:
-                self._stage_legacy(canonical)
+            self._flush_legacy_window(window, canonical)
             return
         self._exchange(window, canonical)
 
+    def _flush_legacy_window(self, window, canonical):
+        if self._defer_verdict:
+            self._digest_alias_window(window, canonical)
+        if window.rounds:
+            self._stage_legacy(canonical)
+
+    def _digest_alias_key(self, key, canonical):
+        field = self.fields.get(key)
+        if field is None or not self.optimizer.is_alias(field) or not field.local_size:
+            return
+        _, start = self.locations[key]
+        model_offset = self.optimizer.alias_model_offset(field)
+        _append_alias_digests(
+            field, start, model_offset, self.round_limit, canonical, self._alias_digests
+        )
+
     def _digest_alias_window(self, window, canonical):
         for key in window.keys:
-            field = self.fields.get(key)
-            if field is None:
-                continue
-            if not self.optimizer.is_alias(field) or not field.local_size:
-                continue
-            _, start = self.locations[key]
-            model_offset = self.optimizer.alias_model_offset(field)
-            limit = max(1, self.round_limit // field.dtype.itemsize)
-            for offset in range(0, field.local_size, limit):
-                count = min(limit, field.local_size - offset)
-                digest = _shard_digest(canonical.narrow(0, start + offset, count))
-                self._alias_digests.append(
-                    (field.name, model_offset + offset, count, digest)
-                )
+            self._digest_alias_key(key, canonical)
 
     def _verify_alias_digests(self):
         if self._mismatch is not None:
             return
-        for name, offset, count, digest in self._alias_digests:
-            model = self.optimizer.staged_model(name).view(-1).narrow(0, offset, count)
-            if _shard_digest(model) != digest:
-                self._master_mismatch(name)
-                break
+        mismatch = next(
+            (
+                name
+                for name, offset, count, digest in self._alias_digests
+                if _shard_digest(
+                    self.optimizer.staged_model(name).view(-1).narrow(0, offset, count)
+                )
+                != digest
+            ),
+            None,
+        )
+        if mismatch is not None:
+            self._master_mismatch(mismatch)
 
     def _open_window(self):
         if self._current == len(self.windows):
@@ -1744,36 +1857,25 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             spool_dir = os.environ.get("GDCP_MEGATRON_SPOOL_DIR") or None
             self._legacy = TemporaryFile(buffering=0, dir=spool_dir)
         data = memoryview(canonical.view(torch.uint8).numpy())
-        offset = 0
-        while offset < data.nbytes:
-            written = self._legacy.write(data[offset:])
-            if not written:
-                raise OSError(
-                    "incomplete write staging legacy Megatron optimizer window"
-                )
-            offset += written
+        _write_all_bytes(self._legacy, data, "staging legacy Megatron optimizer window")
 
     def _replay_legacy(self, legacy):
         if legacy is not None:
             legacy.seek(0)
         for window in (item for item in self.windows if not item.verifies):
-            if window.rounds:
-                assert legacy is not None
-                self._canonical = self._read_legacy_window(legacy, window)
-            self._exchange(window, self._canonical)
-            self._canonical = None
+            self._replay_one_legacy_window(legacy, window)
+
+    def _replay_one_legacy_window(self, legacy, window):
+        if window.rounds:
+            assert legacy is not None
+            self._canonical = self._read_legacy_window(legacy, window)
+        self._exchange(window, self._canonical)
+        self._canonical = None
 
     def _read_legacy_window(self, legacy, window):
         canonical = self._window_buffer(window)
         data = memoryview(canonical.view(torch.uint8).numpy())
-        offset = 0
-        while offset < data.nbytes:
-            read = legacy.readinto(data[offset:])
-            if not read:
-                raise OSError(
-                    "incomplete read restoring legacy Megatron optimizer window"
-                )
-            offset += read
+        _read_all_bytes(legacy, data, "restoring legacy Megatron optimizer window")
         return canonical
 
     def _buffer(self, rng):
@@ -1839,10 +1941,14 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             self._next_event()
             return
         if transport.size == 1:
-            for batch in self._rounds(window):
-                self._next_round(window)
-                for item in batch:
-                    self._unpack(item, self._input(item, canonical), canonical)
+            _unpack_local_rounds(
+                self._rounds(window),
+                window,
+                self._next_round,
+                self._input,
+                self._unpack,
+                canonical,
+            )
             self._finish_vocab_exchange(event)
             return
         guard = (
@@ -1922,9 +2028,9 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
             canonical.narrow(0, start + item.output_offset, item.count).copy_(payload)
             return
         field = self.fields[item.key]
+        if self.optimizer.is_alias(field) and not self._defer_verdict:
+            self._compare_master(field, item, payload)
         if self.optimizer.is_alias(field):
-            if not self._defer_verdict:
-                self._compare_master(field, item, payload)
             return
         target = self.optimizer.target(field).view(-1)
         target.narrow(0, item.output_offset, item.count).copy_(payload)
@@ -2004,12 +2110,15 @@ class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
         if self._state is not _StreamState.ARMED:
             return
         try:
-            if self._verify_event is not None and self.optimizer.ctx.world_size > 1:
-                assert self.world_coordinator is not None
-                self.world_coordinator.vote(False)
+            self._vote_abort()
         finally:
             self._verify_event = None
             self._settle()
+
+    def _vote_abort(self):
+        if self._verify_event is not None and self.optimizer.ctx.world_size > 1:
+            assert self.world_coordinator is not None
+            self.world_coordinator.vote(False)
 
     def _verify(self):
         valid = self._mismatch is None
@@ -2057,35 +2166,32 @@ class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
         if self._legacy is None:
             spool_dir = os.environ.get("GDCP_MEGATRON_SPOOL_DIR") or None
             self._legacy = TemporaryFile(buffering=0, dir=spool_dir)
-        data = memoryview(host.numpy())
-        while data:
-            written = self._legacy.write(data)
-            if not written:
-                raise OSError(
-                    "incomplete write staging legacy Megatron optimizer range"
-                )
-            data = data[written:]
+        _write_all_bytes(
+            self._legacy,
+            memoryview(host.numpy()),
+            "staging legacy Megatron optimizer range",
+        )
         self._staged.append((key, offset, host.numel()))
+
+    def _replay_entry(self, legacy, key, offset, size):
+        dst = self._bytes(self.fields[key]).narrow(0, offset, size)
+        host = (
+            dst
+            if dst.device.type == "cpu"
+            else torch.empty(size, dtype=torch.uint8, device="cpu")
+        )
+        _read_all_bytes(
+            legacy,
+            memoryview(host.numpy()),
+            "restoring legacy Megatron optimizer range",
+        )
+        if host is not dst:
+            dst.copy_(host)
 
     def _replay(self, legacy):
         legacy.seek(0)
         for key, offset, size in self._staged:
-            dst = self._bytes(self.fields[key]).narrow(0, offset, size)
-            host = (
-                dst
-                if dst.device.type == "cpu"
-                else torch.empty(size, dtype=torch.uint8, device="cpu")
-            )
-            data = memoryview(host.numpy())
-            while data:
-                count = legacy.readinto(data)
-                if not count:
-                    raise OSError(
-                        "incomplete read restoring legacy Megatron optimizer range"
-                    )
-                data = data[count:]
-            if host is not dst:
-                dst.copy_(host)
+            self._replay_entry(legacy, key, offset, size)
 
     def _compare(self, field, data, host):
         if self._mismatch is not None:
@@ -2109,54 +2215,172 @@ class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
     def write_from_buffer(self, global_range, write_from_buffer):
         return self._access(global_range, write_from_buffer, loading=True)
 
+    def _access_staged_chunk(self, key, pos, size, callback):
+        host = torch.empty(size, dtype=torch.uint8, device="cpu")
+        result = callback(host.data_ptr(), size)
+        if type(result) is Err:
+            return result
+        self._spool(key, pos, host)
+        return None
+
+    def _access_chunk(
+        self, key, field, flat, pos, size, callback, loading, alias, staging
+    ):
+        if staging:
+            return self._access_staged_chunk(key, pos, size, callback)
+        assert flat is not None
+        data = flat.narrow(0, pos, size)
+        host = (
+            torch.empty(size, dtype=torch.uint8, device="cpu")
+            if loading and (alias or data.device.type != "cpu")
+            else data.to("cpu")
+        )
+        result = callback(host.data_ptr(), size)
+        if type(result) is Err:
+            return result
+        if alias:
+            self._compare(field, data, host)
+        elif loading and data.device.type != "cpu":
+            data.copy_(host)
+        return None
+
+    def _access_impl(self, rng, callback, loading):
+        if self._state is not _StreamState.ARMED or self.loading != loading:
+            raise RuntimeError("invalid Megatron optimizer access mode")
+        key = rng.global_tensor_id
+        field = self.fields[key]
+        offset = self.request.local_offset(key, rng.global_tensor_offset, rng.size)
+        if offset < 0 or offset + rng.size > field.local_size * field.dtype.itemsize:
+            raise ValueError(f"{key}: range is outside the replicated optimizer tensor")
+        alias = loading and self.optimizer.is_alias(field)
+        staging = loading and not alias and self._verify_event is not None
+        if staging and not self._legacy_order:
+            self._verify()
+            staging = False
+        # A legacy mutable range must avoid even requesting a live slot.
+        flat = None if staging else self._bytes(field)
+        err = next(
+            (
+                result
+                for start in range(0, rng.size, self._chunk_bytes)
+                if (
+                    result := self._access_chunk(
+                        key,
+                        field,
+                        flat,
+                        offset + start,
+                        min(self._chunk_bytes, rng.size - start),
+                        callback,
+                        loading,
+                        alias,
+                        staging,
+                    )
+                )
+                is not None
+            ),
+            None,
+        )
+        return Ok(None) if err is None else err
+
     def _access(self, rng, callback, *, loading):
         try:
-            if self._state is not _StreamState.ARMED or self.loading != loading:
-                raise RuntimeError("invalid Megatron optimizer access mode")
-            key = rng.global_tensor_id
-            field = self.fields[key]
-            offset = self.request.local_offset(key, rng.global_tensor_offset, rng.size)
-            if (
-                offset < 0
-                or offset + rng.size > field.local_size * field.dtype.itemsize
-            ):
-                raise ValueError(
-                    f"{key}: range is outside the replicated optimizer tensor"
-                )
-
-            alias = loading and self.optimizer.is_alias(field)
-            staging = loading and not alias and self._verify_event is not None
-            if staging and not self._legacy_order:
-                self._verify()
-                staging = False
-            # A legacy mutable range must avoid even requesting a live slot.
-            flat = None if staging else self._bytes(field)
-            for start in range(0, rng.size, self._chunk_bytes):
-                size = min(self._chunk_bytes, rng.size - start)
-                pos = offset + start
-                if staging:
-                    host = torch.empty(size, dtype=torch.uint8, device="cpu")
-                    result = callback(host.data_ptr(), size)
-                    if type(result) is Err:
-                        return result
-                    self._spool(key, pos, host)
-                    continue
-                assert flat is not None
-                data = flat.narrow(0, pos, size)
-                if loading and (alias or data.device.type != "cpu"):
-                    host = torch.empty(size, dtype=torch.uint8, device="cpu")
-                else:
-                    host = data.to("cpu")
-                result = callback(host.data_ptr(), size)
-                if type(result) is Err:
-                    return result
-                if alias:
-                    self._compare(field, data, host)
-                elif loading and data.device.type != "cpu":
-                    data.copy_(host)
-            return Ok(None)
+            return self._access_impl(rng, callback, loading)
         except Exception as exc:
             return Err(InvalidArgumentError("global_range", str(exc)))
+
+
+_NONNEG_NUMBER_OPTIONS = frozenset({"lr", "eps", "weight_decay", "lr_mult", "wd_mult"})
+_OPT_NONNEG_NUMBER_OPTIONS = frozenset(
+    {"min_lr", "max_lr", "initial_lr", "start_wd", "end_wd"}
+)
+_BOOL_OPTIONS = frozenset(
+    {
+        "amsgrad",
+        "capturable",
+        "maximize",
+        "differentiable",
+        "decoupled_weight_decay",
+        "bias_correction",
+        "default_config",
+        "is_expert_parallel",
+        "is_decoupled_lr",
+        "is_embedding",
+        "use_decoupled_grad",
+    }
+)
+_OPT_BOOL_OPTIONS = frozenset({"foreach", "fused"})
+_OPT_STR_OPTIONS = frozenset({"name", "optimizer"})
+_CORE_ADAM_OPTIONS = ("lr", "betas", "eps", "weight_decay")
+
+
+def _is_nonneg_number(value) -> bool:
+    return type(value) in (int, float) and isfinite(value) and value >= 0
+
+
+def _validate_group_option(key: str, value) -> None:
+    if key in _NONNEG_NUMBER_OPTIONS:
+        if not _is_nonneg_number(value):
+            raise ValueError(f"invalid Megatron optimizer group option {key}")
+        return
+    if key in _OPT_NONNEG_NUMBER_OPTIONS:
+        if value is not None and not _is_nonneg_number(value):
+            raise ValueError(f"invalid Megatron optimizer group option {key}")
+        return
+    if key == "betas":
+        valid = (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and all(
+                type(item) in (int, float) and isfinite(item) and 0.0 <= item < 1.0
+                for item in value
+            )
+        )
+        if not valid:
+            raise ValueError("invalid Megatron optimizer group option betas")
+        return
+    if key in _BOOL_OPTIONS:
+        if type(value) is not bool:
+            raise ValueError(f"invalid Megatron optimizer group option {key}")
+        return
+    if key in _OPT_BOOL_OPTIONS:
+        if value is not None and type(value) is not bool:
+            raise ValueError(f"invalid Megatron optimizer group option {key}")
+        return
+    if key in _OPT_STR_OPTIONS:
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"invalid Megatron optimizer group option {key}")
+        return
+    if key == "step" and value is not None and not _is_nonneg_number(value):
+        raise ValueError("invalid Megatron optimizer group option step")
+
+
+def _validate_group_values(group: dict[str, Any]) -> None:
+    for key, value in group.items():
+        if key != "params":
+            _validate_group_option(key, value)
+
+
+def _record_group_members(names, position, by_name):
+    for name in names:
+        if name in by_name:
+            raise ValueError(f"{name}: duplicate Megatron optimizer group membership")
+        by_name[name] = position
+
+
+def _index_child_groups(child, slice_groups, by_name, by_index):
+    for index, group in enumerate(slice_groups):
+        if (
+            not isinstance(group, dict)
+            or not isinstance(names := group.get("params"), list)
+            or any(not isinstance(name, str) for name in names)
+            or group.keys() - _GROUP_OPTIONS - {"params"}
+        ):
+            raise ValueError("invalid Megatron optimizer param_groups")
+        _portable(group)
+        _validate_group_values(group)
+        position = (child, index)
+        by_index[position] = group
+        _record_group_members(names, position, by_name)
 
 
 def _index_groups(groups, counts):
@@ -2170,23 +2394,7 @@ def _index_groups(groups, counts):
     by_name, by_index = {}, {}
     offset = 0
     for child, count in enumerate(counts):
-        for index, group in enumerate(groups[offset : offset + count]):
-            if (
-                not isinstance(group, dict)
-                or not isinstance(names := group.get("params"), list)
-                or any(not isinstance(name, str) for name in names)
-                or group.keys() - _GROUP_OPTIONS - {"params"}
-            ):
-                raise ValueError("invalid Megatron optimizer param_groups")
-            _portable(group)
-            position = (child, index)
-            by_index[position] = group
-            for name in names:
-                if name in by_name:
-                    raise ValueError(
-                        f"{name}: duplicate Megatron optimizer group membership"
-                    )
-                by_name[name] = position
+        _index_child_groups(child, groups[offset : offset + count], by_name, by_index)
         offset += count
     return by_name, by_index
 
@@ -2199,20 +2407,56 @@ def _training_options(group, *, te=False):
     }
 
 
-def _match_saved_groups(groups, schema, target_groups, target_schema, local_scalers):
-    counts, classes = schema.get("group_counts"), schema.get("classes")
-    scalers = schema.get("grad_scalers")
-    target_counts, target_classes = (
-        target_schema["group_counts"],
-        target_schema["classes"],
-    )
-    source_names, sources = _index_groups(groups, counts)
-    target_names, targets = _index_groups(target_groups, target_counts)
-    if (
-        source_names.keys() != target_names.keys()
-        or source_names.keys() != schema["parameters"].keys()
+def _validate_scaler_entry(child, key, saved_val, target_val, live_val):
+    if isinstance(live_val, Tensor):
+        if type(saved_val) not in (int, float, bool) or (
+            type(saved_val) is float and not isfinite(saved_val)
+        ):
+            raise ValueError(
+                f"Megatron optimizer target child {child} has invalid grad scaler value for {key}"
+            )
+        try:
+            torch.full(live_val.shape, saved_val, dtype=live_val.dtype, device="cpu")
+        except (TypeError, ValueError, RuntimeError, OverflowError) as exc:
+            raise ValueError(
+                f"Megatron optimizer target child {child} has incompatible grad scaler value for {key}"
+            ) from exc
+        return
+    ref = target_val if live_val is None else live_val
+    if ref is None:
+        return
+    if type(ref) is bool:
+        ok = type(saved_val) is bool
+    elif type(ref) in (int, float):
+        ok = type(saved_val) in (int, float) and isfinite(saved_val)
+    elif isinstance(ref, str):
+        ok = isinstance(saved_val, str)
+    else:
+        ok = type(saved_val) is type(ref)
+    if not ok:
+        raise ValueError(
+            f"Megatron optimizer target child {child} has invalid grad scaler value for {key}"
+        )
+
+
+def _validate_scaler_state(child, saved, target_scaler, live_scaler):
+    if (saved is None) != (target_scaler is None) or (
+        saved is not None and saved.keys() != target_scaler.keys()
     ):
-        raise ValueError("Megatron optimizer param_groups membership differs")
+        raise ValueError(
+            f"Megatron optimizer target child {child} has incompatible grad scaler structure"
+        )
+    if saved is None:
+        return
+    live_state = live_scaler.state_dict() if live_scaler is not None else {}
+    for key, value in saved.items():
+        _validate_scaler_entry(
+            child, key, value, target_scaler[key], live_state.get(key)
+        )
+
+
+def _validate_source_schema(schema, sources, counts):
+    classes, scalers = schema.get("classes"), schema.get("grad_scalers")
     if (
         not isinstance(classes, list)
         or len(classes) != len(counts)
@@ -2229,43 +2473,147 @@ def _match_saved_groups(groups, schema, target_groups, target_schema, local_scal
         raise ValueError("invalid Megatron optimizer classes or grad_scalers")
     _portable(scalers)
     encodings = schema.get("encodings", [None] * len(classes))
-    target_encodings = target_schema.get("encodings", [None] * len(target_classes))
     if not isinstance(encodings, list) or len(encodings) != len(classes):
         raise ValueError("invalid Megatron optimizer encodings")
+    source_clocks = _validate_source_clocks(sources, classes)
+    _validate_source_encodings(classes, encodings)
+    return classes, scalers, encodings, source_clocks
+
+
+def _validate_source_clocks(sources, classes):
     source_clocks = {}
     for position, source in sources.items():
-        if classes[position[0]] in _TE_CLASSES:
-            if "step" not in source or source.keys() - _TE_GROUP_OPTIONS - {"params"}:
-                raise ValueError(
-                    "invalid TE FusedAdam optimizer group options or clock"
-                )
-            step = _te_group_clock(source["step"])
-            if step is not None and not source["params"]:
-                raise ValueError(
-                    "invalid TE FusedAdam optimizer clock for empty logical group"
-                )
-            source_clocks[position] = step
+        if classes[position[0]] not in _TE_CLASSES:
+            continue
+        if "step" not in source or source.keys() - _TE_GROUP_OPTIONS - {"params"}:
+            raise ValueError("invalid TE FusedAdam optimizer group options or clock")
+        step = _te_group_clock(source["step"])
+        if step is not None and not source["params"]:
+            raise ValueError(
+                "invalid TE FusedAdam optimizer clock for empty logical group"
+            )
+        source_clocks[position] = step
+    return source_clocks
+
+
+def _validate_source_encodings(classes, encodings):
     for cls, encoding in zip(classes, encodings, strict=True):
-        if cls in _TE_CLASSES:
-            if (
-                not isinstance(encoding, dict)
-                or encoding.keys()
-                != {
-                    "master_weights",
-                    "store_param_remainders",
-                    "exp_avg_dtype",
-                    "exp_avg_sq_dtype",
-                }
-                or type(encoding["master_weights"]) is not bool
-                or type(encoding["store_param_remainders"]) is not bool
-                or any(
-                    encoding[field] not in ("F32", "BF16")
-                    for field in ("exp_avg_dtype", "exp_avg_sq_dtype")
-                )
-            ):
-                raise ValueError("invalid TE FusedAdam optimizer encoding")
-        elif encoding is not None:
+        if cls not in _TE_CLASSES and encoding is not None:
             raise ValueError("invalid PyTorch Adam optimizer encoding")
+        if cls not in _TE_CLASSES:
+            continue
+        valid = (
+            isinstance(encoding, dict)
+            and encoding.keys()
+            == {
+                "master_weights",
+                "store_param_remainders",
+                "exp_avg_dtype",
+                "exp_avg_sq_dtype",
+            }
+            and type(encoding["master_weights"]) is bool
+            and type(encoding["store_param_remainders"]) is bool
+            and all(
+                encoding[field] in ("F32", "BF16")
+                for field in ("exp_avg_dtype", "exp_avg_sq_dtype")
+            )
+        )
+        if not valid:
+            raise ValueError("invalid TE FusedAdam optimizer encoding")
+
+
+def _resolve_upstream_groups(
+    position,
+    target,
+    te,
+    empty_sources,
+    counts,
+    target_counts,
+    classes,
+    target_classes,
+    options,
+):
+    child, group = position
+    if (
+        position in empty_sources
+        and counts == target_counts
+        and classes == target_classes
+    ):
+        return {position}
+    upstream = {
+        origin
+        for origin in empty_sources
+        if classes[origin[0]] == target_classes[child]
+        and options[origin] == _training_options(target, te=te)
+    }
+    if len(upstream) != 1:
+        raise ValueError(
+            f"Megatron optimizer target child {child} group {group} has no unambiguous saved empty group"
+        )
+    return upstream
+
+
+def _resolve_te_step(child, group, upstream, source_clocks):
+    steps = {source_clocks[origin] for origin in upstream}
+    if len(steps) != 1:
+        raise ValueError(
+            f"TE FusedAdam target child {child} group {group} has conflicting saved group clocks"
+        )
+    return steps.pop()
+
+
+def _resolve_child_origins(
+    child, origins, counts, target_counts, classes, target_classes
+):
+    if origins:
+        return origins
+    if counts != target_counts or classes != target_classes:
+        raise ValueError(f"Megatron optimizer target child {child} has no saved groups")
+    return {child}
+
+
+def _check_merged_options(child, group, upstream, options, target):
+    first = options[min(upstream)]
+    for other in upstream:
+        changed = {
+            key
+            for key in first.keys() | options[other].keys()
+            if key not in first
+            or key not in options[other]
+            or first[key] != options[other][key]
+        }
+        if changed:
+            raise ValueError(
+                f"Megatron optimizer target child {child} group {group} has conflicting saved options: "
+                + ", ".join(sorted(changed))
+            )
+    missing = [key for key in _CORE_ADAM_OPTIONS if key in target and key not in first]
+    if missing:
+        raise ValueError(
+            f"Megatron optimizer target child {child} group {group} is missing required option {missing[0]}"
+        )
+    return first
+
+
+def _match_saved_groups(
+    groups, schema, target_groups, target_schema, local_scalers, live_scalers=None
+):
+    counts = schema.get("group_counts")
+    target_counts, target_classes = (
+        target_schema["group_counts"],
+        target_schema["classes"],
+    )
+    source_names, sources = _index_groups(groups, counts)
+    target_names, targets = _index_groups(target_groups, target_counts)
+    if (
+        source_names.keys() != target_names.keys()
+        or source_names.keys() != schema["parameters"].keys()
+    ):
+        raise ValueError("Megatron optimizer param_groups membership differs")
+    classes, scalers, encodings, source_clocks = _validate_source_schema(
+        schema, sources, counts
+    )
+    target_encodings = target_schema.get("encodings", [None] * len(target_classes))
     empty_sources = {
         position for position, group in sources.items() if not group["params"]
     }
@@ -2282,23 +2630,17 @@ def _match_saved_groups(groups, schema, target_groups, target_schema, local_scal
         members = target["params"]
         upstream = {source_names[name] for name in members}
         if not upstream:
-            if (
-                position in empty_sources
-                and counts == target_counts
-                and classes == target_classes
-            ):
-                upstream = {position}
-            else:
-                upstream = {
-                    origin
-                    for origin in empty_sources
-                    if classes[origin[0]] == target_classes[child]
-                    and options[origin] == _training_options(target, te=te)
-                }
-                if len(upstream) != 1:
-                    raise ValueError(
-                        f"Megatron optimizer target child {child} group {group} has no unambiguous saved empty group"
-                    )
+            upstream = _resolve_upstream_groups(
+                position,
+                target,
+                te,
+                empty_sources,
+                counts,
+                target_counts,
+                classes,
+                target_classes,
+                options,
+            )
         if any(classes[origin[0]] != target_classes[child] for origin in upstream):
             raise ValueError(
                 f"Megatron optimizer target child {child} has incompatible saved optimizer class"
@@ -2307,42 +2649,24 @@ def _match_saved_groups(groups, schema, target_groups, target_schema, local_scal
             raise ValueError(
                 f"Megatron optimizer target child {child} has incompatible saved optimizer encoding"
             )
-        first = options[min(upstream)]
-        for other in upstream:
-            changed = {
-                key
-                for key in first.keys() | options[other].keys()
-                if key not in first
-                or key not in options[other]
-                or first[key] != options[other][key]
-            }
-            if changed:
-                raise ValueError(
-                    f"Megatron optimizer target child {child} group {group} has conflicting saved options: "
-                    + ", ".join(sorted(changed))
-                )
+        first = _check_merged_options(child, group, upstream, options, target)
         matched = {**first, "params": members}
         if te:
-            steps = {source_clocks[origin] for origin in upstream}
-            if len(steps) != 1:
-                raise ValueError(
-                    f"TE FusedAdam target child {child} group {group} has conflicting saved group clocks"
-                )
-            matched["step"] = steps.pop()
+            matched["step"] = _resolve_te_step(child, group, upstream, source_clocks)
         matched_groups[child].append(matched)
         settings_by_name.update(dict.fromkeys(members, matched))
         feeds[child].update(origin[0] for origin in upstream)
 
     matched_scalers = []
-    for child, (origins, target_scaler) in enumerate(
-        zip(feeds, local_scalers, strict=True)
+    live_list = (
+        [None] * len(local_scalers) if live_scalers is None else list(live_scalers)
+    )
+    for child, (origins, target_scaler, live_scaler) in enumerate(
+        zip(feeds, local_scalers, live_list, strict=True)
     ):
-        if not origins:
-            if counts != target_counts or classes != target_classes:
-                raise ValueError(
-                    f"Megatron optimizer target child {child} has no saved groups"
-                )
-            origins = {child}
+        origins = _resolve_child_origins(
+            child, origins, counts, target_counts, classes, target_classes
+        )
         if any(classes[origin] != target_classes[child] for origin in origins):
             raise ValueError(
                 f"Megatron optimizer target child {child} has incompatible saved optimizer class"
@@ -2356,12 +2680,7 @@ def _match_saved_groups(groups, schema, target_groups, target_schema, local_scal
             raise ValueError(
                 f"Megatron optimizer target child {child} has conflicting saved grad_scaler states"
             )
-        if (saved is None) != (target_scaler is None) or (
-            saved is not None and saved.keys() != target_scaler.keys()
-        ):
-            raise ValueError(
-                f"Megatron optimizer target child {child} has incompatible grad scaler structure"
-            )
+        _validate_scaler_state(child, saved, target_scaler, live_scaler)
         matched_scalers.append(saved)
 
     return (
@@ -2370,6 +2689,20 @@ def _match_saved_groups(groups, schema, target_groups, target_schema, local_scal
         settings_by_name,
         {name: position[0] for name, position in target_names.items()},
     )
+
+
+def _check_saved_te_fields(name, record, target, encoding):
+    role = target.get("master")
+    fields = record["fields"]
+    moments = {key: encoding[f"{key}_dtype"] for key in _MOMENTS}
+    if role is None:
+        valid = fields == {_MASTER: "F32"} or fields == {_MASTER: "F32", **moments}
+    else:
+        valid = not fields or fields == {role["field"]: role["dtype"], **moments}
+    if not valid or record["step"] is not None or record.get("master") != role:
+        raise ValueError(
+            f"{name}: invalid saved TE FusedAdam optimizer fields or master encoding"
+        )
 
 
 def _check_saved_fields(parameters, target_schema, settings_by_name, child_by_name):
@@ -2386,23 +2719,9 @@ def _check_saved_fields(parameters, target_schema, settings_by_name, child_by_na
         child = child_by_name[name]
         target = targets[name]
         if target_schema["classes"][child] in _TE_CLASSES:
-            encoding = target_schema["encodings"][child]
-            role = target.get("master")
-            moments = {key: encoding[f"{key}_dtype"] for key in _MOMENTS}
-            if role is None:
-                valid = fields == {_MASTER: "F32"} or fields == {
-                    _MASTER: "F32",
-                    **moments,
-                }
-            else:
-                valid = not fields or fields == {
-                    role["field"]: role["dtype"],
-                    **moments,
-                }
-            if not valid or step is not None or record.get("master") != role:
-                raise ValueError(
-                    f"{name}: invalid saved TE FusedAdam optimizer fields or master encoding"
-                )
+            _check_saved_te_fields(
+                name, record, target, target_schema["encodings"][child]
+            )
             continue
         if step is not None:
             _check_child_step(name, child_by_name[name], step, child_steps)
@@ -2490,20 +2809,24 @@ def _check_replica_digests(reports, expected):
         )
 
 
+def _restore_group_options(group, saved, *, te):
+    options = dict(saved)
+    options.pop("params")
+    options.pop("is_expert_parallel", None)
+    if te:
+        step = options.pop("step")
+        if step is None:
+            group.pop("step", None)
+        else:
+            group["step"] = step
+    if "betas" in options:
+        options["betas"] = tuple(options["betas"])
+    group.update(options)
+
+
 def _restore_child(child, groups, scaler_state, *, te=False):
     for group, saved in zip(child.optimizer.param_groups, groups, strict=True):
-        options = dict(saved)
-        options.pop("params")
-        options.pop("is_expert_parallel", None)
-        if te:
-            step = options.pop("step")
-            if step is None:
-                group.pop("step", None)
-            else:
-                group["step"] = step
-        if "betas" in options:
-            options["betas"] = tuple(options["betas"])
-        group.update(options)
+        _restore_group_options(group, saved, te=te)
     if scaler_state is not None:
         current = child.grad_scaler.state_dict()
         child.grad_scaler.load_state_dict(
@@ -2521,6 +2844,177 @@ def _restore_child(child, groups, scaler_state, *, te=False):
                 for key, value in scaler_state.items()
             }
         )
+
+
+def _discover_empty_child(child, declared, topology, count, modes):
+    if declared is not None:
+        modes.add(declared)
+    if declared or hasattr(child, "distributed_optimizer_instance_id"):
+        instances = _child_instances(child, topology)
+        if count is not None and instances != count:
+            raise ValueError("Megatron optimizer children disagree on instance counts")
+        return instances
+    return count
+
+
+def _discover_child_class(inner, te):
+    if not te:
+        return type(inner).__name__
+    adam_w_mode = getattr(inner, "adam_w_mode", 1)
+    if adam_w_mode not in (0, 1):
+        raise NotImplementedError("invalid TE FusedAdam adam_w_mode")
+    return "TEFusedAdamW" if adam_w_mode else "TEFusedAdam"
+
+
+def _discover_active_child(
+    index,
+    child,
+    inner,
+    kind,
+    declared,
+    topology,
+    count,
+    modes,
+    transports,
+    names,
+    seen,
+    local,
+    loading,
+    external,
+):
+    distributed = kind == "distributed"
+    if declared is not None and declared != distributed:
+        raise ValueError("Megatron optimizer wrapper disagrees with its configuration")
+    modes.add(distributed)
+    config = getattr(child, "config", None)
+    te = _is_te_fused_adam(inner)
+    encoding = _te_encoding(inner, config, kind) if te else None
+    clocks = (
+        [
+            (bool(group["params"]), _te_group_clock(group.get("step")))
+            for group in inner.param_groups
+        ]
+        if te and not loading
+        else None
+    )
+    group_settings = _group_settings(inner, te=te)
+    if distributed:
+        instances = _child_instances(child, topology)
+        if count is not None and instances != count:
+            raise ValueError("Megatron optimizer children disagree on instance counts")
+        count = instances
+        domain, transport = _child_transport(child, topology, group_settings, instances)
+        if transports.setdefault(domain, transport) != transport:
+            raise ValueError(
+                f"Megatron {domain} optimizer children disagree on exchange process group"
+            )
+        _collect_child_shards(
+            index,
+            child,
+            inner,
+            group_settings,
+            names,
+            seen,
+            local,
+            loading,
+            external,
+            domain,
+            te,
+        )
+    else:
+        entries = list(_replicated_parameters(child, inner, kind))
+        domain = _child_domain(group_settings, (param for _, param, _ in entries))
+        _collect_replicated_shards(
+            index,
+            entries,
+            inner,
+            group_settings,
+            names,
+            seen,
+            local,
+            loading,
+            external,
+            domain,
+            te,
+        )
+    scaler = getattr(child, "grad_scaler", None)
+    scaler_state = (
+        None
+        if scaler is None
+        else _portable(
+            scaler.state_dict(), "grad_scaler", allow_meta=loading and external
+        )
+    )
+    return (
+        count,
+        domain,
+        group_settings,
+        scaler_state,
+        _discover_child_class(inner, te),
+        encoding,
+        clocks,
+    )
+
+
+def _check_vocab_physical_coverage(name, physical, expected):
+    physical.sort(key=lambda item: (item[1], item[2]))
+    prev_end = 0
+    for _, p_start, p_end in physical:
+        if p_start >= p_end:
+            continue
+        if p_start != prev_end:
+            raise ValueError(f"{name}: non-contiguous vocabulary optimizer coverage")
+        prev_end = p_end
+    if prev_end != expected:
+        raise ValueError(f"{name}: incomplete vocabulary optimizer coverage")
+
+
+def _scan_legacy_order(tensor_ids, fields, verify_key_fn):
+    mutable_seen = False
+    endpoints = set()
+    for key in tensor_ids:
+        field = fields[key]
+        verifying = verify_key_fn(field)
+        if verifying and mutable_seen:
+            return True, endpoints
+        mutable_seen |= not verifying
+        if verifying and len(verifying) < len(field.owner_key):
+            endpoints.update(set(field.owner_key) - set(verifying))
+    return False, endpoints
+
+
+def _endpoint_has_legacy_order(stage, ep, tensor_ids, fields, verify_key_fn):
+    mutable_seen = False
+    for key in tensor_ids:
+        field = fields[key]
+        owner = next(
+            (
+                owner
+                for owner in field.owner_key
+                if owner[0] == stage and (owner[1] == -1 or ep == -1 or owner[1] == ep)
+            ),
+            None,
+        )
+        if owner is None:
+            continue
+        verifies = owner in verify_key_fn(field)
+        if verifies and mutable_seen:
+            return True
+        mutable_seen |= not verifies
+    return False
+
+
+def _validate_te_target_clocks(matched_groups, classes, distributed, chained):
+    te_steps = set()
+    for child_groups, cls in zip(matched_groups, classes, strict=True):
+        if cls not in _TE_CLASSES:
+            continue
+        steps = {group["step"] for group in child_groups if group["params"]}
+        if distributed and len(steps) > 1:
+            raise ValueError("TE FusedAdam target child has inconsistent group clocks")
+        te_steps.update(steps)
+    if chained and len(te_steps) > 1:
+        raise ValueError("TE FusedAdam target chain has inconsistent group clocks")
 
 
 class OptimizerState:
@@ -2653,6 +3147,66 @@ class OptimizerState:
             if key in _MOMENTS or key in ("max_exp_avg_sq", "master_param")
         )
 
+    def _discover_one_child(
+        self,
+        index,
+        child,
+        topology,
+        count,
+        modes,
+        transports,
+        names,
+        seen,
+        local,
+        loading,
+        inners,
+        groups,
+        scalers,
+        classes,
+        encodings,
+        group_clocks,
+        child_domains,
+    ):
+        inner, kind = _inner_optimizer(child)
+        inners.append(inner)
+        declared = getattr(
+            getattr(child, "config", None), "use_distributed_optimizer", None
+        )
+        if inner is None:
+            count = _discover_empty_child(child, declared, topology, count, modes)
+            groups.append(None)
+            scalers.append(None)
+            classes.append(None)
+            encodings.append(None)
+            group_clocks.append(None)
+            child_domains.append(None)
+            return count
+        count, domain, group_settings, scaler_state, cls_name, encoding, clocks = (
+            _discover_active_child(
+                index,
+                child,
+                inner,
+                kind,
+                declared,
+                topology,
+                count,
+                modes,
+                transports,
+                names,
+                seen,
+                local,
+                loading,
+                self.data_accessor is not None,
+            )
+        )
+        child_domains.append(domain)
+        groups.append(group_settings)
+        scalers.append(scaler_state)
+        classes.append(cls_name)
+        encodings.append(encoding)
+        group_clocks.append(clocks)
+        return count
+
     def _discover(self, optimizer, loading):
         parameters, topology = self.parameters, self.topology
         if optimizer is None:
@@ -2671,110 +3225,25 @@ class OptimizerState:
         modes = set()
         count = getattr(topology, "optimizer_instances", None)
         for index, child in enumerate(children):
-            inner, kind = _inner_optimizer(child)
-            inners.append(inner)
-            config = getattr(child, "config", None)
-            declared = getattr(config, "use_distributed_optimizer", None)
-            if inner is None:
-                if declared is not None:
-                    modes.add(declared)
-                if declared or hasattr(child, "distributed_optimizer_instance_id"):
-                    instances = _child_instances(child, topology)
-                    if count is not None and instances != count:
-                        raise ValueError(
-                            "Megatron optimizer children disagree on instance counts"
-                        )
-                    count = instances
-                groups.append(None)
-                scalers.append(None)
-                classes.append(None)
-                encodings.append(None)
-                group_clocks.append(None)
-                child_domains.append(None)
-                continue
-
-            distributed = kind == "distributed"
-            if declared is not None and declared != distributed:
-                raise ValueError(
-                    "Megatron optimizer wrapper disagrees with its configuration"
-                )
-            modes.add(distributed)
-            te = _is_te_fused_adam(inner)
-            encoding = _te_encoding(inner, config, kind) if te else None
-            encodings.append(encoding)
-            group_clocks.append(
-                [
-                    (bool(group["params"]), _te_group_clock(group.get("step")))
-                    for group in inner.param_groups
-                ]
-                if te and not loading
-                else None
+            count = self._discover_one_child(
+                index,
+                child,
+                topology,
+                count,
+                modes,
+                transports,
+                names,
+                seen,
+                local,
+                loading,
+                inners,
+                groups,
+                scalers,
+                classes,
+                encodings,
+                group_clocks,
+                child_domains,
             )
-            group_settings = _group_settings(inner, te=te)
-            if distributed:
-                instances = _child_instances(child, topology)
-                if count is not None and instances != count:
-                    raise ValueError(
-                        "Megatron optimizer children disagree on instance counts"
-                    )
-                count = instances
-                domain, transport = _child_transport(
-                    child, topology, group_settings, instances
-                )
-                if transports.setdefault(domain, transport) != transport:
-                    raise ValueError(
-                        f"Megatron {domain} optimizer children disagree on exchange process group"
-                    )
-                _collect_child_shards(
-                    index,
-                    child,
-                    inner,
-                    group_settings,
-                    names,
-                    seen,
-                    local,
-                    loading,
-                    self.data_accessor is not None,
-                    domain,
-                    te,
-                )
-            else:
-                entries = list(_replicated_parameters(child, inner, kind))
-                domain = _child_domain(
-                    group_settings, (param for _, param, _ in entries)
-                )
-                _collect_replicated_shards(
-                    index,
-                    entries,
-                    inner,
-                    group_settings,
-                    names,
-                    seen,
-                    local,
-                    loading,
-                    self.data_accessor is not None,
-                    domain,
-                    te,
-                )
-            child_domains.append(domain)
-            groups.append(group_settings)
-            scaler = getattr(child, "grad_scaler", None)
-            scalers.append(
-                None
-                if scaler is None
-                else _portable(
-                    scaler.state_dict(),
-                    "grad_scaler",
-                    allow_meta=loading and self.data_accessor is not None,
-                )
-            )
-            if te:
-                adam_w_mode = getattr(inner, "adam_w_mode", 1)
-                if adam_w_mode not in (0, 1):
-                    raise NotImplementedError("invalid TE FusedAdam adam_w_mode")
-                classes.append("TEFusedAdamW" if adam_w_mode else "TEFusedAdam")
-            else:
-                classes.append(type(inner).__name__)
         if len(modes) > 1:
             raise ValueError(
                 "cannot mix distributed and replicated Megatron optimizer children"
@@ -2819,34 +3288,49 @@ class OptimizerState:
             ),
         )
 
+    def _owner_mesh(self, domain, owners, cells, expert_cells):
+        if domain == "expert":
+            owner_cells = expert_cells
+            stages = owners
+            tp, dp = self.topology.etp_size, self.topology.edp_size
+        else:
+            owner_cells = cells
+            stages = tuple(
+                (owner if isinstance(owner, int) else owner[0],) for owner in owners
+            )
+            tp, dp = self.topology.tp_size, self.topology.dp_cp_size
+        intra = dp // self.instances
+        replicas = len(stages) * self.instances
+        ranks = tuple(
+            owner_cells[(*owner, t, k * intra + d)]
+            for owner, k, t, d in product(
+                stages, range(self.instances), range(tp), range(intra)
+            )
+        )
+        shape = (replicas, tp, intra) if replicas > 1 else (tp, intra)
+        return runtime._local_mesh(ranks, shape, self.ctx.world_size)
+
     def _optimizer_meshes(self, cells, expert_cells):
-        meshes = {}
-        for domain, owners in {
-            (domain, self.owners[name]) for name, domain in self.domains.items()
-        }:
-            if domain == "expert":
-                owner_cells = expert_cells
-                stages = owners
-                tp, dp = self.topology.etp_size, self.topology.edp_size
-            else:
-                owner_cells = cells
-                stages = tuple(
-                    (owner if isinstance(owner, int) else owner[0],) for owner in owners
-                )
-                tp, dp = self.topology.tp_size, self.topology.dp_cp_size
-            intra = dp // self.instances
-            replicas = len(stages) * self.instances
-            ranks = tuple(
-                owner_cells[(*owner, t, k * intra + d)]
-                for owner, k, t, d in product(
-                    stages, range(self.instances), range(tp), range(intra)
-                )
-            )
-            shape = (replicas, tp, intra) if replicas > 1 else (tp, intra)
-            meshes[domain, owners] = runtime._local_mesh(
-                ranks, shape, self.ctx.world_size
-            )
-        return meshes
+        return {
+            (domain, owners): self._owner_mesh(domain, owners, cells, expert_cells)
+            for domain, owners in {
+                (domain, self.owners[name]) for name, domain in self.domains.items()
+            }
+        }
+
+    def _field_order(self, info):
+        phase = 2
+        if info.field == _MASTER and self.specs[info.name].dtype == torch.float32:
+            phase = int(info.name not in self.aliased_names)
+        return (
+            phase,
+            info.domain,
+            info.transport,
+            info.owner_key,
+            runtime._DTYPES[info.dtype],
+            info.name,
+            info.field,
+        )
 
     def _fields(self, schema, *, loading):
         fields = {
@@ -2856,22 +3340,9 @@ class OptimizerState:
                 name, settings["fields"], loading
             ).items()
         }
-
-        def order(info):
-            phase = 2
-            if info.field == _MASTER and self.specs[info.name].dtype == torch.float32:
-                phase = int(info.name not in self.aliased_names)
-            return (
-                phase,
-                info.domain,
-                info.transport,
-                info.owner_key,
-                runtime._DTYPES[info.dtype],
-                info.name,
-                info.field,
-            )
-
-        return dict(sorted(fields.items(), key=lambda entry: order(entry[1])))
+        return dict(
+            sorted(fields.items(), key=lambda entry: self._field_order(entry[1]))
+        )
 
     def _coordinates(self, domain):
         if domain == "expert":
@@ -3040,6 +3511,36 @@ class OptimizerState:
         start, _ = canonical_interval(shape, dp_size, dp_rank)
         return start
 
+    def _vocab_replica_transfers(
+        self, key, field, stage, replica, rows, width, padded, tp, intra, loading
+    ):
+        cells = [
+            (t, d, *self.vocab_records[stage, t, replica * intra + d])
+            for t, d in product(range(tp), range(intra))
+        ]
+        physical = [
+            (
+                rank,
+                *_physical_vocab_interval(
+                    rows, width, padded, t, record.start, record.end
+                ),
+            )
+            for t, _, rank, records in cells
+            if (record := records.get(field.name)) is not None
+        ]
+        canonical = [
+            (rank, *_vocab_interval(rows, width, tp, t, intra, d))
+            for t, d, rank, _ in cells
+        ]
+        expected = rows * width
+        _check_vocab_physical_coverage(field.name, physical, expected)
+        transfers = list(_vocab_transfers(key, physical, canonical, loading=loading))
+        if sum(item.count for item in transfers) != expected:
+            raise ValueError(
+                f"{field.name}: vocabulary optimizer transfer count mismatch"
+            )
+        return transfers
+
     def _vocab_optimizer_transfers(self, key, field, loading):
         rows, *tail = self.specs[field.name].shape
         width = prod(tail)
@@ -3048,48 +3549,19 @@ class OptimizerState:
         tp = self.topology.tp_size
         dp = self.topology.dp_cp_size
         intra = dp // self.instances if self.distributed else 1
-        for stage, replica in product(self.owners[field.name], range(dp // intra)):
-            if (
+        pairs = [
+            (stage, replica)
+            for stage, replica in product(self.owners[field.name], range(dp // intra))
+            if not (
                 loading
                 and field.field == _MASTER
                 and field.name in self.owner_aliases[(stage,)]
-            ):
-                continue
-            physical, canonical = [], []
-            for t, d in product(range(tp), range(intra)):
-                rank, records = self.vocab_records[stage, t, replica * intra + d]
-                if (record := records.get(field.name)) is not None:
-                    physical.append(
-                        (
-                            rank,
-                            *_physical_vocab_interval(
-                                rows, width, padded, t, record.start, record.end
-                            ),
-                        )
-                    )
-                canonical.append((rank, *_vocab_interval(rows, width, tp, t, intra, d)))
-            physical.sort(key=lambda item: (item[1], item[2]))
-            prev_end = 0
-            for _, p_start, p_end in physical:
-                if p_start < p_end:
-                    if p_start != prev_end:
-                        raise ValueError(
-                            f"{field.name}: non-contiguous vocabulary optimizer coverage"
-                        )
-                    prev_end = p_end
-            expected = rows * width
-            if prev_end != expected:
-                raise ValueError(
-                    f"{field.name}: incomplete vocabulary optimizer coverage"
-                )
-            transfers = list(
-                _vocab_transfers(key, physical, canonical, loading=loading)
             )
-            if sum(item.count for item in transfers) != expected:
-                raise ValueError(
-                    f"{field.name}: vocabulary optimizer transfer count mismatch"
-                )
-            yield from transfers
+        ]
+        for stage, replica in pairs:
+            yield from self._vocab_replica_transfers(
+                key, field, stage, replica, rows, width, padded, tp, intra, loading
+            )
 
     def is_alias(self, field: OptimizerField):
         owner = (
@@ -3112,39 +3584,15 @@ class OptimizerState:
         )
 
     def legacy_order(self, tensor_ids, fields):
-        mutable_seen = False
-        endpoints = set()
-        for key in tensor_ids:
-            field = fields[key]
-            verifying = self.verify_key(field)
-            if verifying and mutable_seen:
-                return True
-            mutable_seen |= not verifying
-            if verifying and len(verifying) < len(field.owner_key):
-                endpoints.update(set(field.owner_key) - set(verifying))
-
+        interleaved, endpoints = _scan_legacy_order(tensor_ids, fields, self.verify_key)
+        if interleaved:
+            return True
         # A tied master may verify on only one endpoint. Its other endpoint
         # must spool the master if it will verify a later field.
-        for stage, ep in endpoints:
-            mutable_seen = False
-            for key in tensor_ids:
-                field = fields[key]
-                owner = next(
-                    (
-                        owner
-                        for owner in field.owner_key
-                        if owner[0] == stage
-                        and (owner[1] == -1 or ep == -1 or owner[1] == ep)
-                    ),
-                    None,
-                )
-                if owner is None:
-                    continue
-                verifies = owner in self.verify_key(field)
-                if verifies and mutable_seen:
-                    return True
-                mutable_seen |= not verifies
-        return False
+        return any(
+            _endpoint_has_legacy_order(stage, ep, tensor_ids, fields, self.verify_key)
+            for stage, ep in endpoints
+        )
 
     def transfers(self, key, field: OptimizerField, loading):
         if field.transport == "vocab":
@@ -3171,55 +3619,49 @@ class OptimizerState:
             label="Megatron optimizer save access preparation",
         )
 
+    def _replica_coordinate(self, name):
+        tp, dp, _ = self._coordinates(self.domains[name])
+        return (
+            0 if type(self.specs[name].tp) is Replicate else tp,
+            dp if self.distributed else 0,
+        )
+
+    def _local_replica_report(self, replicated):
+        return {
+            (name, field, *self._replica_coordinate(name)): _shard_digest(tensor)
+            for name, shard in self.local.items()
+            if name in replicated and name not in self.canonical_check
+            for field, tensor in shard.fields.items()
+        }
+
+    def _canonical_replica_report(self, accessor):
+        # Agree on setup before any endpoint enters its transport group.
+        stream = runtime._collective(
+            self.ctx,
+            lambda: accessor.replica_stream(self.canonical_check),
+            label="Megatron optimizer canonical replica preparation",
+        )
+        runtime.core._admit_arm(self.ctx, stream)
+        return runtime._collective(
+            self.ctx,
+            lambda: {
+                (name, field, *self._replica_coordinate(name)): digest
+                for (name, field), digest in stream.canonical_digests().items()
+            },
+            label="Megatron optimizer canonical replica digest",
+        )
+
     def verify_replicas(self, accessor):
         if not self.expected_digests:
             return
         replicated = {name for name, *_ in self.expected_digests}
-
-        def coordinate(name):
-            tp, dp, _ = self._coordinates(self.domains[name])
-            return (
-                0 if type(self.specs[name].tp) is Replicate else tp,
-                dp if self.distributed else 0,
-            )
-
-        def report():
-            return {
-                (
-                    name,
-                    field,
-                    *coordinate(name),
-                ): _shard_digest(tensor)
-                for name, shard in self.local.items()
-                if name in replicated and name not in self.canonical_check
-                for field, tensor in shard.fields.items()
-            }
-
         local = runtime._collective(
-            self.ctx, report, label="Megatron optimizer replica digest"
+            self.ctx,
+            lambda: self._local_replica_report(replicated),
+            label="Megatron optimizer replica digest",
         )
         if self.canonical_check:
-            # Agree on setup before any endpoint enters its transport group.
-            stream = runtime._collective(
-                self.ctx,
-                lambda: accessor.replica_stream(self.canonical_check),
-                label="Megatron optimizer canonical replica preparation",
-            )
-            runtime.core._admit_arm(self.ctx, stream)
-
-            def canonical_report():
-                return {
-                    (name, field, *coordinate(name)): digest
-                    for (name, field), digest in stream.canonical_digests().items()
-                }
-
-            local.update(
-                runtime._collective(
-                    self.ctx,
-                    canonical_report,
-                    label="Megatron optimizer canonical replica digest",
-                )
-            )
+            local.update(self._canonical_replica_report(accessor))
         _check_replica_digests(self.gather(self.ctx, local), self.expected_digests)
 
     def target(self, field: OptimizerField) -> Tensor:
@@ -3231,10 +3673,11 @@ class OptimizerState:
     def _moment(self, name, shard, field):
         slots = self.slots[name]
         if field not in slots:
-            if shard.master_role is None:
-                slots[field] = self._new_moment(shard, field)
-            else:
-                slots[field] = self._te_slot(name, shard, field)
+            slots[field] = (
+                self._new_moment(shard, field)
+                if shard.master_role is None
+                else self._te_slot(name, shard, field)
+            )
         return slots[field]
 
     def _new_moment(self, shard, field):
@@ -3264,31 +3707,29 @@ class OptimizerState:
         ):
             return slot
         initialize = getattr(inner, "_initialize_state", None)
-        if callable(initialize):
-            inner.state.setdefault(main, {})
-            initialize(
-                main,
-                state_name,
-                zero_buffer=False,
-                store_param_remainders=field == _MASTER_REMAINDER,
+        if not callable(initialize):
+            return torch.empty_like(main, dtype=dtype)
+        inner.state.setdefault(main, {})
+        initialize(
+            main,
+            state_name,
+            zero_buffer=False,
+            store_param_remainders=field == _MASTER_REMAINDER,
+        )
+        slot = inner.state[main][state_name]
+        _validate_field_tensors(
+            name,
+            {field: slot},
+            tuple(main.shape),
+            False,
+            dtypes={field: dtype},
+            device=main.device,
+        )
+        if _shares_storage(slot, main) or _shares_storage(slot, self.parameters[name]):
+            raise ValueError(
+                f"{name}.{field}: TE FusedAdam state must use separate storage"
             )
-            slot = inner.state[main][state_name]
-            _validate_field_tensors(
-                name,
-                {field: slot},
-                tuple(main.shape),
-                False,
-                dtypes={field: dtype},
-                device=main.device,
-            )
-            if _shares_storage(slot, main) or _shares_storage(
-                slot, self.parameters[name]
-            ):
-                raise ValueError(
-                    f"{name}.{field}: TE FusedAdam state must use separate storage"
-                )
-            return slot
-        return torch.empty_like(main, dtype=dtype)
+        return slot
 
     def prepare_load(
         self,
@@ -3318,25 +3759,24 @@ class OptimizerState:
             or parameters.keys() != self.schema["parameters"].keys()
         ):
             raise ValueError("Megatron optimizer parameters differ from the checkpoint")
+        live_scalers = [
+            getattr(child, "grad_scaler", None) if inner is not None else None
+            for child, inner in zip(self.children, self.inners, strict=True)
+        ]
         matched_groups, matched_scalers, settings_by_name, child_by_name = (
             _match_saved_groups(
-                groups, schema, self.groups, self.schema, self.local_scalers
+                groups,
+                schema,
+                self.groups,
+                self.schema,
+                self.local_scalers,
+                live_scalers,
             )
         )
         _check_saved_fields(parameters, self.schema, settings_by_name, child_by_name)
-        te_steps = set()
-        for child_groups, cls in zip(
-            matched_groups, self.schema["classes"], strict=True
-        ):
-            if cls in _TE_CLASSES:
-                steps = {group["step"] for group in child_groups if group["params"]}
-                if self.distributed and len(steps) > 1:
-                    raise ValueError(
-                        "TE FusedAdam target child has inconsistent group clocks"
-                    )
-                te_steps.update(steps)
-        if self.chained and len(te_steps) > 1:
-            raise ValueError("TE FusedAdam target chain has inconsistent group clocks")
+        _validate_te_target_clocks(
+            matched_groups, self.schema["classes"], self.distributed, self.chained
+        )
         fields = self._fields(schema, loading=True)
         if field_keys != fields.keys() | {"param_groups", _SCHEMA}:
             raise ValueError(
@@ -3353,16 +3793,24 @@ class OptimizerState:
     def restore(self):
         for name, shard in self.local.items():
             self._restore_shard(name, shard)
-        for child, inner, groups, scaler_state, cls in zip(
-            self.children,
-            self.inners,
-            self.saved_groups,
-            self.saved_schema["grad_scalers"],
-            self.schema["classes"],
-            strict=True,
-        ):
-            if inner is not None:
-                _restore_child(child, groups, scaler_state, te=cls in _TE_CLASSES)
+        active = [
+            (child, groups, scaler_state, cls in _TE_CLASSES)
+            for child, inner, groups, scaler_state, cls in zip(
+                self.children,
+                self.inners,
+                self.saved_groups,
+                self.saved_schema["grad_scalers"],
+                self.schema["classes"],
+                strict=True,
+            )
+            if inner is not None
+        ]
+        for child, groups, scaler_state, is_te in active:
+            _restore_child(child, groups, scaler_state, te=is_te)
+
+    def _zero_slot_padding(self, name, shard, slots):
+        for slot in slots.values():
+            self._zero_vocab_padding(name, shard, slot)
 
     def _restore_shard(self, name, shard):
         record = self.saved_schema["parameters"][name]
@@ -3384,8 +3832,7 @@ class OptimizerState:
             if field != _MASTER
         }
         if name in self.vocab_names:
-            for slot in slots.values():
-                self._zero_vocab_padding(name, shard, slot)
+            self._zero_slot_padding(name, shard, slots)
         step_slot = _step_slot(shard.master, live.get("step"), group)
         step_slot.fill_(step)
         live.clear()
@@ -3407,18 +3854,10 @@ class OptimizerState:
         vocab = name in self.vocab_names
         if vocab and shard.master_role is None and not shard.aliases_model:
             self._zero_vocab_padding(name, shard, main)
-        slots = {}
-        for field in fields:
-            if field == _MASTER and shard.master_role is None:
-                continue
-            key = "master_param" if field == shard.master_role else field
-            slots[key] = self._moment(name, shard, field)
-            if vocab:
-                self._zero_vocab_padding(name, shard, slots[key])
+        slots = self._collect_te_restore_slots(name, shard, fields, vocab)
         if not slots:
             inner.state.pop(main, None)
-            if hasattr(inner, "_scales"):
-                inner._scales.pop(main, None)
+            getattr(inner, "_scales", {}).pop(main, None)
             return
         live = inner.state.setdefault(main, {})
         live.clear()
@@ -3431,8 +3870,22 @@ class OptimizerState:
             and slot.dtype != torch.int16
         }
         if scaled:
-            if not hasattr(inner, "_scales"):
-                inner._scales = {}
+            scales = getattr(inner, "_scales", None)
+            inner._scales = {} if scales is None else scales
             inner._scales[main] = scaled
-        elif hasattr(inner, "_scales"):
-            inner._scales.pop(main, None)
+        else:
+            getattr(inner, "_scales", {}).pop(main, None)
+
+    def _restore_one_te_slot(self, name, shard, field, vocab):
+        key = "master_param" if field == shard.master_role else field
+        slot = self._moment(name, shard, field)
+        if vocab:
+            self._zero_vocab_padding(name, shard, slot)
+        return key, slot
+
+    def _collect_te_restore_slots(self, name, shard, fields, vocab):
+        return dict(
+            self._restore_one_te_slot(name, shard, field, vocab)
+            for field in fields
+            if not (field == _MASTER and shard.master_role is None)
+        )

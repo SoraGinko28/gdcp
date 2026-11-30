@@ -534,10 +534,12 @@ def test_megatron_rejects_incompatible_te_fused_adam(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible saved optimizer class"):
         MegatronCheckpointer.load(tmp_path / "te", source)
     for option, match in (("capturable", "capturable"), ("amsgrad", "AMSGrad")):
-        with monkeypatch.context() as invalid:
+        with (
+            monkeypatch.context() as invalid,
+            pytest.raises(NotImplementedError, match=match),
+        ):
             invalid.setattr(inner, option, True, raising=False)
-            with pytest.raises(NotImplementedError, match=match):
-                MegatronCheckpointer.save(tmp_path / "invalid", source)
+            MegatronCheckpointer.save(tmp_path / "invalid", source)
     wrapper = source["optimizer"]
     wrapper.config = SimpleNamespace(optimizer_cpu_offload=True)
     with pytest.raises(NotImplementedError, match="CPU offload"):
@@ -857,6 +859,21 @@ def test_megatron_phase7_gloo(tmp_path, mode):
     _spawn_gloo(torch, phase7_gloo_worker, tmp_path, mode, 4)
 
 
+def _wait_gloo_context(context, mode, timeout=240):
+    deadline = monotonic() + timeout
+    while not context.join(timeout=1):
+        if monotonic() > deadline:
+            pytest.fail(f"Megatron {mode} workers timed out")
+
+
+def _cleanup_gloo_processes(processes):
+    for worker in processes:
+        if worker.is_alive():
+            worker.terminate()
+    for worker in processes:
+        worker.join(timeout=10)
+
+
 def _spawn_gloo(torch, worker, tmp_path, mode, world_size):
     context = torch.multiprocessing.spawn(
         worker,
@@ -865,16 +882,9 @@ def _spawn_gloo(torch, worker, tmp_path, mode, world_size):
         join=False,
     )
     try:
-        deadline = monotonic() + 240
-        while not context.join(timeout=1):
-            if monotonic() > deadline:
-                pytest.fail(f"Megatron {mode} workers timed out")
+        _wait_gloo_context(context, mode)
     finally:
-        for worker in context.processes:
-            if worker.is_alive():
-                worker.terminate()
-        for worker in context.processes:
-            worker.join(timeout=10)
+        _cleanup_gloo_processes(context.processes)
 
 
 @pytest.mark.parametrize(
@@ -1011,6 +1021,27 @@ def test_real_megatron_te_4gpu(tmp_path, mode):
     _run_worker(tmp_path, mode, timeout=480)
 
 
+class _ArmFailureAccessor:
+    def __init__(self, rank, disarmed):
+        self.rank = rank
+        self.disarmed = disarmed
+        self.armed = False
+
+    def _gdcp_arm(self):
+        if self.rank == 0:
+            raise MemoryError("injected arm failure")
+        self.armed = True
+
+    def _gdcp_disarm(self):
+        if self.armed:
+            self.armed = False
+            self.disarmed.append(self.rank)
+
+    def _gdcp_abort(self):
+        if self.armed:
+            raise AssertionError("disarmed accessor must not cast an abort vote")
+
+
 @pytest.mark.parametrize("loading", [False, True])
 def test_admit_arm_rank_local_failure_no_vote_shift(loading):
     from concurrent.futures import ThreadPoolExecutor
@@ -1022,28 +1053,9 @@ def test_admit_arm_rank_local_failure_no_vote_shift(loading):
     coordinator = ThreadCoordinator(2, timeout=5)
     disarmed = []
 
-    class FakeAccessor:
-        def __init__(self, rank):
-            self.rank = rank
-            self.armed = False
-
-        def _gdcp_arm(self):
-            if self.rank == 0:
-                raise MemoryError("injected arm failure")
-            self.armed = True
-
-        def _gdcp_disarm(self):
-            if self.armed:
-                self.armed = False
-                disarmed.append(self.rank)
-
-        def _gdcp_abort(self):
-            if self.armed:
-                raise AssertionError("disarmed accessor must not cast an abort vote")
-
     def run(rank):
         ctx = RankContext(rank, 2, coordinator)
-        accessor = FakeAccessor(rank)
+        accessor = _ArmFailureAccessor(rank, disarmed)
         expected = MemoryError if rank == 0 else RuntimeError
         with pytest.raises(expected):
             core._admit_arm(ctx, accessor)
@@ -1299,6 +1311,20 @@ def test_megatron_rejects_mismatched_vpp_chunk_groups(monkeypatch):
         megatron._topology(ctx, [(chunk0, chunk0), (chunk1, chunk1)], None)
 
 
+class _ChunkedDigestAccessor:
+    def __init__(self, buf, seen):
+        self.buf = buf
+        self.seen = seen
+
+    def read_to_buffer(self, rng, callback):
+        assert rng.size <= 4
+        self.seen.append((rng.global_tensor_offset, rng.size))
+        view = (ctypes.c_ubyte * rng.size).from_buffer(
+            self.buf, rng.global_tensor_offset
+        )
+        return callback(ctypes.addressof(view), rng.size)
+
+
 def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
     from gdcp.adapters import access_checks
 
@@ -1308,20 +1334,10 @@ def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
 
     def make_component(buf):
         seen = []
-
-        class ChunkedAccessor:
-            def read_to_buffer(self, rng, callback):
-                assert rng.size <= 4
-                seen.append((rng.global_tensor_offset, rng.size))
-                view = (ctypes.c_ubyte * rng.size).from_buffer(
-                    buf, rng.global_tensor_offset
-                )
-                return callback(ctypes.addressof(view), rng.size)
-
         request = SimpleNamespace(ownership={"k": ((0, len(buf)),)})
         return SimpleNamespace(
             source_accessor=None,
-            accessor=ChunkedAccessor(),
+            accessor=_ChunkedDigestAccessor(buf, seen),
             data_request=request,
         ), seen
 
@@ -1381,6 +1397,27 @@ def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
     assert canonical_check == {name}
 
 
+class _FlakyVoteCoordinator:
+    def __init__(self, rank, base, failed):
+        self.rank = rank
+        self.base = base
+        self.failed = failed
+
+    def vote(self, ok):
+        if self.rank == 0 and not self.failed[0]:
+            self.failed[0] = True
+            raise MemoryError("injected vote tensor OOM")
+        return self.base.vote(ok)
+
+
+def _drain_or_abort(acc):
+    try:
+        acc._gdcp_drain()
+    except BaseException:
+        acc._gdcp_abort()
+        raise
+
+
 def test_replicated_verify_vote_allocation_failure_does_not_strand_peer():
     pytest.importorskip("torch")
     from concurrent.futures import ThreadPoolExecutor
@@ -1392,19 +1429,9 @@ def test_replicated_verify_vote_allocation_failure_does_not_strand_peer():
     base = ThreadCoordinator(2, timeout=5)
     failed = [False]
 
-    class FlakyVoteCoordinator:
-        def __init__(self, rank):
-            self.rank = rank
-
-        def vote(self, ok):
-            if self.rank == 0 and not failed[0]:
-                failed[0] = True
-                raise MemoryError("injected vote tensor OOM")
-            return base.vote(ok)
-
     def run(rank):
         opt = SimpleNamespace(
-            ctx=RankContext(rank, 2, FlakyVoteCoordinator(rank)),
+            ctx=RankContext(rank, 2, _FlakyVoteCoordinator(rank, base, failed)),
             has_aliased=True,
             legacy_order=lambda *_a: False,
         )
@@ -1416,11 +1443,7 @@ def test_replicated_verify_vote_allocation_failure_does_not_strand_peer():
         acc._gdcp_arm()
         expected = MemoryError if rank == 0 else RuntimeError
         with pytest.raises(expected):
-            try:
-                acc._gdcp_drain()
-            except BaseException:
-                acc._gdcp_abort()
-                raise
+            _drain_or_abort(acc)
         assert base.vote(True)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1482,7 +1505,9 @@ def test_megatron_rejects_active_te_extra_on_noop_shim_and_bad_pickle(tmp_path):
 
     FakeTEMLP.__module__ = "transformer_engine.pytorch.module.linear"
 
-    valid_bytes = pickle.dumps({"recipe": "delayed", "scale": [1.0, 2.0]})
+    valid_bytes = pickle.dumps(
+        {"extra_fp8_variables": {"fp8_checkpoint": True}, "recipe": None}
+    )
     source_mod = FakeTEMLP(torch.tensor(list(valid_bytes), dtype=torch.uint8))
     MegatronCheckpointer.save(tmp_path / "valid-te", {"model": source_mod})
 
@@ -1499,7 +1524,7 @@ def test_megatron_rejects_active_te_extra_on_noop_shim_and_bad_pickle(tmp_path):
 
     nested_valid = pickle.dumps(
         {
-            "margin": 0,
+            "extra_fp8_variables": {"margin": 0},
             "first": OrderedDict(a=1),
             "second": deque([1, 2]),
         },
@@ -2000,6 +2025,32 @@ def test_megatron_vocab_permuted_physical_shards():
             }
 
 
+def _check_vocab_interval_case(random, physical_fn, vocab_fn, transfer_fn):
+    rows, tp, dp, width = (random.randint(1, limit) for limit in (50, 8, 8, 6))
+    padded = -(-rows // tp) + random.randint(0, 12)
+    physical, canonical = [], []
+    for t in range(tp):
+        count = padded * width
+        cuts = [0, *sorted(random.randint(0, count) for _ in range(dp - 1)), count]
+        for d, (start, end) in enumerate(zip(cuts, cuts[1:])):
+            rank = t * dp + d
+            physical.append((rank, *physical_fn(rows, width, padded, t, start, end)))
+            canonical.append((rank, *vocab_fn(rows, width, tp, t, dp, d)))
+    for loading in (False, True):
+        transfers = list(transfer_fn("weight", physical, canonical, loading=loading))
+        source, target = (canonical, physical) if loading else (physical, canonical)
+        received = [[] for _ in target]
+        assert sum(item.count for item in transfers) == rows * width
+        for item in transfers:
+            _, s, e = source[item.sender]
+            _, a, b = target[item.receiver]
+            start = s + item.input_offset
+            assert start == a + item.output_offset
+            assert start + item.count <= min(e, b)
+            received[item.receiver].extend(range(start, start + item.count))
+        assert received == [list(range(a, b)) for _, a, b in target]
+
+
 def test_megatron_vocab_interval_sweep():
     pytest.importorskip("torch")
     from random import Random
@@ -2012,36 +2063,9 @@ def test_megatron_vocab_interval_sweep():
 
     random = Random(68191)
     for _ in range(250):
-        rows, tp, dp, width = (random.randint(1, limit) for limit in (50, 8, 8, 6))
-        padded = -(-rows // tp) + random.randint(0, 12)
-        physical, canonical = [], []
-        for t in range(tp):
-            count = padded * width
-            cuts = [0, *sorted(random.randint(0, count) for _ in range(dp - 1)), count]
-            for d, (start, end) in enumerate(zip(cuts, cuts[1:])):
-                rank = t * dp + d
-                physical.append(
-                    (
-                        rank,
-                        *_physical_vocab_interval(rows, width, padded, t, start, end),
-                    )
-                )
-                canonical.append((rank, *_vocab_interval(rows, width, tp, t, dp, d)))
-        for loading in (False, True):
-            transfers = list(
-                _vocab_transfers("weight", physical, canonical, loading=loading)
-            )
-            source, target = (canonical, physical) if loading else (physical, canonical)
-            received = [[] for _ in target]
-            assert sum(item.count for item in transfers) == rows * width
-            for item in transfers:
-                _, s, e = source[item.sender]
-                _, a, b = target[item.receiver]
-                start = s + item.input_offset
-                assert start == a + item.output_offset
-                assert start + item.count <= min(e, b)
-                received[item.receiver].extend(range(start, start + item.count))
-            assert received == [list(range(a, b)) for _, a, b in target]
+        _check_vocab_interval_case(
+            random, _physical_vocab_interval, _vocab_interval, _vocab_transfers
+        )
 
 
 @pytest.mark.parametrize("mode", ["layouts", "optimizers", "faults"])
@@ -2069,3 +2093,527 @@ def test_real_megatron_vocab_4gpu(tmp_path, case):
         pytest.importorskip("transformer_engine.pytorch", exc_type=ImportError)
     pytest.importorskip("megatron.core")
     _run_worker(tmp_path, f"real-vocab:{case}", timeout=480)
+
+
+def test_megatron_rejects_packed_ssm_and_fused_mla(tmp_path):
+    torch = pytest.importorskip("torch")
+
+    # P0-1a: Parameter with partition_sizes (Mamba/GatedDeltaNet/Hybrid)
+    packed_model = torch.nn.Linear(4, 4, bias=False)
+    packed_model.weight.tensor_model_parallel = True
+    packed_model.weight.partition_dim = 0
+    packed_model.weight.partition_sizes = [2, 2]
+    with pytest.raises(NotImplementedError, match="partition_sizes"):
+        MegatronCheckpointer.save(tmp_path / "packed", {"model": packed_model})
+
+    # P0-1b: Unsupported packed module classes (MambaMixer, GatedDeltaNet)
+    for cls_name in ("MambaMixer", "GatedDeltaNet", "GatedDeltaProduct"):
+        mod_cls = type(cls_name, (torch.nn.Module,), {})
+        wrapper = torch.nn.Module()
+        setattr(wrapper, "mixer", mod_cls())
+        wrapper.weight = torch.nn.Parameter(torch.ones(2, 2))
+        with pytest.raises(NotImplementedError, match=cls_name):
+            MegatronCheckpointer.save(tmp_path / cls_name, {"model": wrapper})
+
+    # P0-1c: Module with in_proj_split_sections
+    split_mod = torch.nn.Linear(4, 4, bias=False)
+    split_mod.in_proj_split_sections = [2, 2]
+    with pytest.raises(NotImplementedError, match="split-section"):
+        MegatronCheckpointer.save(tmp_path / "split", {"model": split_mod})
+
+    # P0-1d: Fused MLA linear_qkv_down_proj
+    mla_mod = torch.nn.Module()
+    mla_mod.linear_qkv_down_proj = torch.nn.Linear(4, 4, bias=False)
+    with pytest.raises(NotImplementedError, match="linear_qkv_down_proj"):
+        MegatronCheckpointer.save(tmp_path / "mla", {"model": mla_mod})
+
+
+def _pickle_global_call(module_name: str, attr_name: str) -> bytes:
+    import pickle
+
+    class _BadReduce:
+        def __reduce__(self):
+            return (
+                getattr(__import__(module_name, fromlist=[attr_name]), attr_name),
+                (),
+            )
+
+    return pickle.dumps(_BadReduce(), protocol=4)
+
+
+def _zip_with_extra_pkl(good_pkl: bytes, extra_pkl: bytes) -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("archive/data.pkl", good_pkl)
+        zf.writestr("archive/evil.pkl", extra_pkl)
+    return buf.getvalue()
+
+
+def _nested_storage_exploit(torch) -> bytes:
+    import os
+    import pickle
+
+    class _InnerEvil:
+        def __reduce__(self):
+            return (os.system, ("echo pwned",))
+
+    inner = pickle.dumps(_InnerEvil(), protocol=4)
+
+    class _OuterStorage:
+        def __reduce__(self):
+            return (torch.storage._load_from_bytes, (inner,))
+
+    return pickle.dumps(_OuterStorage(), protocol=4)
+
+
+def test_megatron_te_extra_state_exact_allowlist_and_zip_guard(tmp_path):
+    torch = pytest.importorskip("torch")
+    import pickle
+    from gdcp.adapters import megatron
+
+    # P0-2a: Prefix bypasses (torch.hub.load, numpy.testing._private.utils.runstring)
+    for mod_name, attr_name in (
+        ("torch.hub", "load"),
+        ("numpy.testing._private.utils", "runstring"),
+    ):
+        raw = _pickle_global_call(mod_name, attr_name)
+        with pytest.raises(
+            ValueError, match="disallowed TransformerEngine _extra_state global"
+        ):
+            megatron._validate_te_extra_payload("layer._extra_state", "u8", raw)
+
+    # P0-2b: Trailing bytes after pickle STOP opcode
+    valid_raw = pickle.dumps({"extra_fp8_variables": {}}, protocol=4)
+    with pytest.raises(ValueError, match="truncated or trailing"):
+        megatron._validate_te_extra_payload(
+            "layer._extra_state", "u8", valid_raw + b"junk"
+        )
+
+    # P0-2c: Malicious nested pickle inside torch.storage._load_from_bytes
+    with pytest.raises(
+        ValueError, match="failed to decode|WeightsUnpickler|Unsupported global"
+    ):
+        megatron._validate_te_extra_payload(
+            "layer._extra_state", "u8", _nested_storage_exploit(torch)
+        )
+
+    # P0-2d: Malicious secondary .pkl entry inside bytesio ZIP archive fails before weight mutation
+    evil_zip = _zip_with_extra_pkl(valid_raw, _pickle_global_call("torch.hub", "load"))
+    with pytest.raises(
+        ValueError, match="disallowed TransformerEngine _extra_state global"
+    ):
+        megatron._validate_te_extra_payload("layer._extra_state", "bytesio", evil_zip)
+
+    class _BytesIOExtraLinear(torch.nn.Module):
+        def __init__(self, fill: float):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), fill))
+            self.extra = io.BytesIO(valid_raw)
+
+        def get_extra_state(self):
+            return io.BytesIO(self.extra.getvalue())
+
+        def set_extra_state(self, state):
+            self.extra = io.BytesIO(state.getvalue())
+
+    _BytesIOExtraLinear.__module__ = "transformer_engine.pytorch.module.linear"
+    src = _BytesIOExtraLinear(5.0)
+    path = tmp_path / "te-zip-ckpt"
+    MegatronCheckpointer.save(path, {"model": src}, checkpoint_format="safetensors")
+    obj_path = path / "model" / "objects.json"
+    import base64
+    from gdcp import desc
+
+    objs = desc.read_objects(obj_path)
+    objs[megatron._TE_EXTRA]["_extra_state"]["b64"] = base64.b64encode(evil_zip).decode(
+        "ascii"
+    )
+    desc.write_objects(obj_path, objs)
+
+    dst = _BytesIOExtraLinear(17.0)
+    with pytest.raises(
+        ValueError, match="disallowed TransformerEngine _extra_state global"
+    ):
+        MegatronCheckpointer.load(path, {"model": dst})
+    assert torch.equal(dst.weight, torch.full((2, 2), 17.0))
+
+
+def test_megatron_te_semantic_hash_framing():
+    pytest.importorskip("torch")
+    from hashlib import sha256
+    from gdcp.adapters import megatron
+
+    def digest_of(value):
+        h = sha256()
+        megatron._hash_te_value(h, value)
+        return h.digest()
+
+    # P1-2: Container boundaries and key types must never collide.
+    assert digest_of([[1], 2]) != digest_of([[1, 2]])
+    assert digest_of(["a", "bc"]) != digest_of(["ab", "c"])
+    assert digest_of({1: "a"}) != digest_of({"1": "a"})
+    assert digest_of((1, 2)) != digest_of([1, 2])
+
+
+class _FakeDelayedScaling:
+    def __init__(self, amax_history_len: int):
+        self.amax_history_len = amax_history_len
+
+
+_FakeDelayedScaling.__name__ = "DelayedScaling"
+
+
+def test_megatron_te_extra_state_preflight_structure_and_grouped(tmp_path):
+    torch = pytest.importorskip("torch")
+    import base64
+    import pickle
+    from gdcp.adapters import megatron
+
+    # P1-3a: Non-dict and missing extra_fp8_variables fail validation
+    for bad in (42, {}, {"extra_fp8_variables": "not-a-dict"}):
+        raw = pickle.dumps(bad, protocol=4)
+        with pytest.raises(
+            ValueError, match="malformed TransformerEngine _extra_state"
+        ):
+            megatron._validate_te_extra_payload("layer._extra_state", "u8", raw)
+
+    # P1-3b: DelayedScaling missing required tensors or bad history length
+    recipe = _FakeDelayedScaling(4)
+    with pytest.raises(ValueError, match="missing or empty"):
+        megatron._validate_te_decoded_state(
+            "layer._extra_state", {"extra_fp8_variables": {}, "recipe": recipe}
+        )
+    bad_hist = {
+        "extra_fp8_variables": {},
+        "recipe": recipe,
+        "scale_fwd": torch.ones(1),
+        "amax_history_fwd": torch.ones(3),
+        "scale_bwd": torch.ones(1),
+        "amax_history_bwd": torch.ones(4),
+    }
+    with pytest.raises(ValueError, match="history shape disagrees"):
+        megatron._validate_te_decoded_state("layer._extra_state", bad_hist)
+
+    # P1-3c: TEGroupedLinear incompatible slot shapes fail validation
+    slot_a = {
+        "extra_fp8_variables": {},
+        "recipe": _FakeDelayedScaling(2),
+        "scale_fwd": torch.ones(1),
+        "amax_history_fwd": torch.ones(2),
+        "scale_bwd": torch.ones(1),
+        "amax_history_bwd": torch.ones(2),
+    }
+    slot_b = {**slot_a, "amax_history_fwd": torch.ones(4)}
+    with pytest.raises(ValueError, match="inconsistent TEGroupedLinear"):
+        megatron._validate_grouped_te_decoded(
+            "experts.linear_fc1", torch.nn.Module(), [slot_a, slot_b]
+        )
+
+    # P1-3d: End-to-end load aborts BEFORE mutating live weights when saved extra_state is invalid
+    class _U8ExtraLinear(torch.nn.Module):
+        def __init__(self, fill: float):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), fill))
+            self.extra = torch.tensor(
+                list(pickle.dumps({"extra_fp8_variables": {}}, protocol=4)),
+                dtype=torch.uint8,
+            )
+
+        def get_extra_state(self):
+            return self.extra.clone()
+
+        def set_extra_state(self, state):
+            self.extra = state.clone()
+
+    _U8ExtraLinear.__module__ = "transformer_engine.pytorch.module.linear"
+    path = tmp_path / "te-bad-struct"
+    MegatronCheckpointer.save(
+        path, {"model": _U8ExtraLinear(5.0)}, checkpoint_format="safetensors"
+    )
+    obj_path = path / "model" / "objects.json"
+    from gdcp import desc
+
+    objs = desc.read_objects(obj_path)
+    bad_raw = pickle.dumps(42, protocol=4)
+    objs[megatron._TE_EXTRA]["_extra_state"]["b64"] = base64.b64encode(bad_raw).decode(
+        "ascii"
+    )
+    desc.write_objects(obj_path, objs)
+
+    dst = _U8ExtraLinear(17.0)
+    with pytest.raises(ValueError, match="malformed TransformerEngine _extra_state"):
+        MegatronCheckpointer.load(path, {"model": dst})
+    assert torch.equal(dst.weight, torch.full((2, 2), 17.0))
+
+
+class _TestGradScaler:
+    def __init__(self, torch):
+        self.scale = torch.tensor([64.0])
+        self.growth_tracker = 1
+
+    def state_dict(self):
+        return {"scale": self.scale, "growth_tracker": self.growth_tracker}
+
+    def load_state_dict(self, state):
+        self.scale = state["scale"]
+        self.growth_tracker = state["growth_tracker"]
+
+
+def _make_simple_opt_state(torch, fill: float, *, with_scaler=False, extra_group=None):
+    dtype = torch.bfloat16 if with_scaler else torch.float32
+    model = torch.nn.Linear(4, 4, bias=False).to(dtype=dtype)
+    model.weight.data.fill_(fill)
+    opt_param = (
+        torch.nn.Parameter(model.weight.detach().float().clone())
+        if with_scaler
+        else model.weight
+    )
+    group = {"params": [opt_param], "lr": 1e-3}
+    if extra_group:
+        group.update(extra_group)
+    opt = torch.optim.AdamW([group])
+    opt.state[opt_param] = {
+        "step": torch.tensor(2.0),
+        "exp_avg": torch.full_like(opt_param, 0.25),
+        "exp_avg_sq": torch.full_like(opt_param, 0.5),
+    }
+    if with_scaler:
+        wrapper = SimpleNamespace(
+            optimizer=opt,
+            grad_scaler=_TestGradScaler(torch),
+            float16_groups=[[model.weight]],
+            fp32_from_float16_groups=[[opt_param]],
+            fp32_from_fp32_groups=[[]],
+        )
+    else:
+        wrapper = SimpleNamespace(optimizer=opt)
+    return {"model": model, "optimizer": wrapper}
+
+
+def test_megatron_optimizer_preflight_validation_and_scheduler_keys(tmp_path):
+    torch = pytest.importorskip("torch")
+    from copy import deepcopy
+    from gdcp import desc
+
+    # P1-5: Megatron ParamGroupOverride scheduler keys round-trip cleanly
+    sched_keys = {"start_wd": 0.1, "end_wd": 0.01, "optimizer": "adam"}
+    src = _make_simple_opt_state(torch, 5.0, with_scaler=True, extra_group=sched_keys)
+    path = tmp_path / "opt-sched"
+    MegatronCheckpointer.save(path, src, checkpoint_format="safetensors")
+
+    dst = _make_simple_opt_state(
+        torch,
+        17.0,
+        with_scaler=True,
+        extra_group={"start_wd": 0.0, "end_wd": 0.0, "optimizer": "other"},
+    )
+    MegatronCheckpointer.load(path, dst)
+    loaded_group = dst["optimizer"].optimizer.param_groups[0]
+    assert loaded_group["start_wd"] == 0.1
+    assert loaded_group["end_wd"] == 0.01
+    assert loaded_group["optimizer"] == "adam"
+
+    # P1-4: Corrupting group options or grad_scaler values fails BEFORE mutating live weights/optimizer
+    obj_path = path / "optimizer" / "objects.json"
+    clean_doc = desc.read_objects(obj_path)
+    mutations = [
+        (
+            "lr-str",
+            lambda d: d["param_groups"][0].__setitem__("lr", "bad"),
+            "invalid Megatron optimizer group option lr",
+        ),
+        (
+            "betas-range",
+            lambda d: d["param_groups"][0].__setitem__("betas", [1.5, 0.9]),
+            "invalid Megatron optimizer group option betas",
+        ),
+        (
+            "betas-len",
+            lambda d: d["param_groups"][0].__setitem__("betas", []),
+            "invalid Megatron optimizer group option betas",
+        ),
+        (
+            "lr-missing",
+            lambda d: d["param_groups"][0].pop("lr"),
+            "missing required option lr",
+        ),
+        (
+            "scaler-bad",
+            lambda d: d["_gdcp_megatron_optimizer"]["grad_scalers"][0].__setitem__(
+                "scale", "bad"
+            ),
+            "invalid grad scaler value",
+        ),
+    ]
+    for _, mutate, pattern in mutations:
+        doc = deepcopy(clean_doc)
+        mutate(doc)
+        desc.write_objects(obj_path, doc)
+        target = _make_simple_opt_state(torch, 17.0, with_scaler=True)
+        target["optimizer"].optimizer.state.clear()
+        with pytest.raises(ValueError, match=pattern):
+            MegatronCheckpointer.load(path, target)
+        assert torch.equal(
+            target["model"].weight, torch.full((4, 4), 17.0, dtype=torch.bfloat16)
+        )
+        assert not target["optimizer"].optimizer.state
+        assert target["optimizer"].grad_scaler.scale.item() == 64.0
+
+
+def _corrupt_rank1_opt_schedule(path_b: Path, fmt: str) -> None:
+    import json
+    from gdcp import desc, hf
+
+    if fmt == "hf":
+        obj_path = path_b / "optimizer.json"
+        doc = desc.read_objects(obj_path)
+        doc[hf._OPTIMIZER_TENSORS] = list(doc[hf._OPTIMIZER_TENSORS][1:])
+        desc.write_objects(obj_path, doc)
+        return
+    manifest_path = path_b / desc.MANIFEST_NAME
+    doc = json.loads(manifest_path.read_text())
+    doc["components"]["optimizer"]["tensors"].reverse()
+    manifest_path.write_text(json.dumps(doc))
+
+
+def _run_two_rank_schedule_load(
+    tmp_path, monkeypatch, fmt, path_a, path_b, expect_fail
+):
+    torch = pytest.importorskip("torch")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, local
+    from gdcp.adapters import _megatron_optimizer, megatron
+    from gdcp.state import RankContext
+    from gdtensor_conn.coord import ThreadCoordinator
+
+    coord = ThreadCoordinator(2, timeout=5)
+    current = local()
+    dp_group = object()
+    slots = [None, None]
+    gate = Barrier(2)
+
+    def thread_gather(ctx, value):
+        slots[ctx.rank] = value
+        gate.wait()
+        out = list(slots)
+        gate.wait()
+        return out
+
+    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: [0, 1])
+    monkeypatch.setattr(megatron, "get_world_size", lambda g: 2)
+    monkeypatch.setattr(megatron, "gather", thread_gather)
+    monkeypatch.setattr(
+        _megatron_optimizer, "_gather_opt", thread_gather, raising=False
+    )
+
+    from contextlib import nullcontext
+
+    def run(rank):
+        current.value = RankContext(rank, 2, coord)
+        target = _make_simple_opt_state(torch, 17.0)
+        target["model"].pg_collection = SimpleNamespace(dp=dp_group)
+        target["optimizer"].optimizer.state.clear()
+        path = path_a if rank == 0 else path_b
+        guard = (
+            pytest.raises(RuntimeError, match="ranks disagree")
+            if expect_fail
+            else nullcontext()
+        )
+        with guard:
+            megatron.load_checkpoint(
+                path, target, context_fn=lambda process_group=None: current.value
+            )
+        expected = 17.0 if expect_fail else 5.0
+        assert torch.equal(target["model"].weight, torch.full((4, 4), expected))
+        assert coord.vote(True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run, range(2)))
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "dcp", "hf"])
+def test_megatron_load_cross_rank_optimizer_schedule_agreement(
+    tmp_path, monkeypatch, fmt
+):
+    torch = pytest.importorskip("torch")
+    import shutil
+
+    src = _make_simple_opt_state(torch, 5.0)
+    copy_a = tmp_path / f"copy-a-{fmt}"
+    copy_b = tmp_path / f"copy-b-{fmt}"
+    MegatronCheckpointer.save(copy_a, src, checkpoint_format=fmt)
+    shutil.copytree(copy_a, copy_b)
+
+    # P0-3a: Rank-local copies at different paths with identical logical schedule succeed.
+    _run_two_rank_schedule_load(tmp_path, monkeypatch, fmt, copy_a, copy_b, False)
+
+    # P0-3b: Divergent optimizer schedule on rank 1 fails collectively before mutating weights.
+    _corrupt_rank1_opt_schedule(copy_b, fmt)
+    _run_two_rank_schedule_load(tmp_path, monkeypatch, fmt, copy_a, copy_b, True)
+
+
+def _deliver_chunks(buf, sizes, callback):
+    from gdtensor.builder import Err, Ok
+
+    for size in sizes:
+        view = (ctypes.c_ubyte * size).from_buffer(buf, 0)
+        res = callback(ctypes.addressof(view), size)
+        if type(res) is Err:
+            return res
+    return Ok(None)
+
+
+class _BadCountAccessor:
+    def __init__(self, deliver_sizes):
+        self.deliver_sizes = deliver_sizes
+        self.buf = bytearray(b"abcdefgh")
+
+    def read_to_buffer(self, rng, callback):
+        return _deliver_chunks(self.buf, self.deliver_sizes, callback)
+
+
+def test_owned_digest_rejects_short_and_over_read():
+    from gdcp.adapters import access_checks
+
+    # P2-1: Short read (2 of 4 bytes) and over-read (3+2 of 4 bytes) must fail.
+    for sizes in ([2], [3, 2]):
+        comp = SimpleNamespace(
+            source_accessor=None,
+            accessor=_BadCountAccessor(sizes),
+            data_request=SimpleNamespace(ownership={"k": ((0, 4),)}),
+        )
+        with pytest.raises(ValueError, match="accessor delivered"):
+            access_checks.owned_digest(comp, "k")
+
+
+def test_core_save_failure_calls_only_gdcp_abort(monkeypatch):
+    from gdcp import core
+    from gdcp.state import RankContext
+    from gdtensor.builder import CheckFailedError, Err
+
+    calls = []
+
+    class _UserAccessor:
+        def abort(self):
+            calls.append("abort")
+
+        def _gdcp_abort(self):
+            calls.append("_gdcp_abort")
+
+    agreement = SimpleNamespace(ctx=RankContext(0, 1), observe=lambda: None)
+    compute = SimpleNamespace(data_accessor=_UserAccessor())
+    storage = SimpleNamespace(
+        physical_layout=SimpleNamespace(
+            tensor_entries=[object()], container_format="safetensors"
+        )
+    )
+    monkeypatch.setattr(
+        core, "_rank_save", lambda ctx, c, s: Err(CheckFailedError("disk", "boom"))
+    )
+    monkeypatch.setattr(core, "_raise_io_interrupt", lambda s: None)
+
+    result = core._save_one(agreement, compute, storage)
+    assert type(result) is Err
+    assert calls == ["_gdcp_abort"]

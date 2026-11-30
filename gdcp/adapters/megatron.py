@@ -8,6 +8,7 @@ import os
 import pickle
 import pickletools
 import re
+import struct
 import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from importlib import import_module
 from itertools import chain, product
 from math import prod
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any, cast
 
 import torch
@@ -64,34 +66,72 @@ _QUANTIZED_PARAMETERS = {
     "NVFP4Tensor",
     "GroupedTensor",
 }
-_SAFE_TE_PICKLE_PREFIXES = (
-    "torch",
-    "transformer_engine",
-    "megatron.core.safe_globals",
-    "collections",
-    "copyreg",
-    "_codecs",
-    "enum",
-    "dataclasses",
-    "numpy",
+_SAFE_TE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builtins", "bool"),
+        ("builtins", "bytearray"),
+        ("builtins", "bytes"),
+        ("builtins", "complex"),
+        ("builtins", "dict"),
+        ("builtins", "float"),
+        ("builtins", "frozenset"),
+        ("builtins", "int"),
+        ("builtins", "list"),
+        ("builtins", "object"),
+        ("builtins", "range"),
+        ("builtins", "set"),
+        ("builtins", "slice"),
+        ("builtins", "str"),
+        ("builtins", "tuple"),
+        ("collections", "OrderedDict"),
+        ("collections", "deque"),
+        ("copyreg", "_reconstructor"),
+        ("_codecs", "encode"),
+        ("torch", "Size"),
+        ("torch", "FloatStorage"),
+        ("torch", "DoubleStorage"),
+        ("torch", "HalfStorage"),
+        ("torch", "BFloat16Storage"),
+        ("torch", "ByteStorage"),
+        ("torch", "CharStorage"),
+        ("torch", "ShortStorage"),
+        ("torch", "IntStorage"),
+        ("torch", "LongStorage"),
+        ("torch", "BoolStorage"),
+        ("torch._utils", "_rebuild_tensor_v2"),
+        ("torch._utils", "_rebuild_tensor"),
+        ("torch._tensor", "_rebuild_from_type_v2"),
+        ("torch.storage", "UntypedStorage"),
+        ("torch.storage", "_load_from_bytes"),
+        ("megatron.core.safe_globals", "safe_load_from_bytes"),
+        ("megatron.core.extensions.transformer_engine", "TEDelayedScaling"),
+        ("transformer_engine.common.recipe", "DelayedScaling"),
+        ("transformer_engine.common.recipe", "Float8CurrentScaling"),
+        ("transformer_engine.common.recipe", "Float8BlockScaling"),
+        ("transformer_engine.common.recipe", "MXFP8BlockScaling"),
+        ("transformer_engine.common.recipe", "NVFP4BlockScaling"),
+        ("transformer_engine.common.recipe", "CustomRecipe"),
+        ("transformer_engine.common.recipe", "Format"),
+        ("transformer_engine.common.recipe", "_FormatHelper"),
+        ("transformer_engine.common.recipe", "MMParams"),
+        ("transformer_engine.common.recipe", "QParams"),
+        ("transformer_engine.common.recipe", "Recipe"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy", "ndarray"),
+        ("numpy", "dtype"),
+        ("numpy.dtypes", "Float32DType"),
+        ("numpy.dtypes", "Float64DType"),
+        ("numpy.dtypes", "Int32DType"),
+        ("numpy.dtypes", "Int64DType"),
+        ("numpy.dtypes", "UInt8DType"),
+        ("numpy.dtypes", "UInt32DType"),
+        ("numpy.dtypes", "BoolDType"),
+    }
 )
-_SAFE_TE_BUILTINS = {
-    "bool",
-    "bytearray",
-    "bytes",
-    "complex",
-    "dict",
-    "float",
-    "frozenset",
-    "int",
-    "list",
-    "object",
-    "range",
-    "set",
-    "slice",
-    "str",
-    "tuple",
-}
+_UNSUPPORTED_PACKED_MODULES = {"MambaMixer", "GatedDeltaNet", "GatedDeltaProduct"}
 
 
 @dataclass(frozen=True)
@@ -245,15 +285,14 @@ def _parallel_state():
 
 def _iter_groups(axis, sources, collections):
     names = ("expt_tp", "etp") if axis == "etp" else (axis,)
-    for name in names:
-        for collection in collections:
-            group = getattr(collection, name, None)
-            if group is not None:
-                yield group
-        for source in sources:
-            group = getattr(source, f"{name}_group", None)
-            if group is not None:
-                yield group
+    for name, collection in product(names, collections):
+        group = getattr(collection, name, None)
+        if group is not None:
+            yield group
+    for name, source in product(names, sources):
+        group = getattr(source, f"{name}_group", None)
+        if group is not None:
+            yield group
 
 
 def _find_group(axis, sources, collections, mpu):
@@ -384,11 +423,13 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
     }
     dp_cp_members = _group_members(dp_cp, ctx.global_rank)
     for axis in ("tp", "pp", "cp", "dp", "embd", "ep", "etp", "expt_dp"):
-        for group in _iter_groups(axis, sources, collections):
-            if _group_members(group, ctx.global_rank) != members[axis]:
-                raise ValueError(
-                    f"Megatron model chunks disagree on {axis.upper()} process group membership"
-                )
+        if any(
+            _group_members(group, ctx.global_rank) != members[axis]
+            for group in _iter_groups(axis, sources, collections)
+        ):
+            raise ValueError(
+                f"Megatron model chunks disagree on {axis.upper()} process group membership"
+            )
     for collection in collections:
         if (group := getattr(collection, "dp_cp", None)) is not None and (
             _group_members(group, ctx.global_rank) != dp_cp_members
@@ -539,6 +580,10 @@ def _parameter_layout(name, tensor, parameter, gated, tp_size):
         return list(tensor.shape) or [1], Replicate()
     if parameter.shape != tensor.shape:
         raise ValueError(f"{name}: model state tensor differs from its parameter shape")
+    if getattr(parameter, "partition_sizes", None) is not None:
+        raise NotImplementedError(
+            f"{name}: Megatron parameters with partition_sizes are not supported"
+        )
     shape = list(parameter.shape) or [1]
     if not getattr(parameter, "tensor_model_parallel", False):
         return shape, Replicate()
@@ -648,94 +693,102 @@ def _grouped_linears(path, experts, config, indices, gated):
     return linears
 
 
+def _check_module_support(path, module, config):
+    if type(module).__name__ in _UNSUPPORTED_PACKED_MODULES:
+        raise NotImplementedError(
+            f"{path}: Megatron {type(module).__name__} is not supported"
+        )
+    if getattr(module, "in_proj_split_sections", None) is not None:
+        raise NotImplementedError(
+            f"{path}: Megatron split-section projections are not supported"
+        )
+    if getattr(module, "linear_qkv_down_proj", None) is not None:
+        raise NotImplementedError(
+            f"{path}: Megatron fused MLA linear_qkv_down_proj is not supported"
+        )
+    if getattr(config, "fp8_param_gather", False) or getattr(
+        getattr(module, "ddp_config", None), "fp8_param_gather", False
+    ):
+        raise NotImplementedError("Megatron fp8_param_gather is not supported")
+    if getattr(config, "use_transformer_engine_op_fuser", False) or getattr(
+        module, "_with_fused_impl", False
+    ):
+        raise NotImplementedError(
+            "Megatron TransformerEngine op fuser is not supported"
+        )
+    if getattr(config, "hierarchical_context_parallel_sizes", None):
+        raise NotImplementedError(
+            "Megatron hierarchical context parallelism is not supported"
+        )
+    if (
+        getattr(config, "gtp_weight_remat_size", None)
+        or getattr(config, "gtp_remat_size", None)
+        or 1
+    ) > 1:
+        raise NotImplementedError("Megatron GTP rematerialization is not supported")
+    if (
+        getattr(config, "expert_gtp_weight_remat_size", None)
+        or getattr(config, "expert_gtp_remat_size", None)
+        or 1
+    ) > 1:
+        raise NotImplementedError(
+            "Megatron expert GTP rematerialization is not supported"
+        )
+    if getattr(config, "moe_latent_size", None):
+        raise NotImplementedError("Megatron MoE latent projections are not supported")
+    if (
+        getattr(config, "mtp_num_layers", None)
+        or getattr(module, "mtp_num_layers", None)
+        or getattr(module, "mtp_process", False)
+    ):
+        raise NotImplementedError("Megatron MTP is not supported")
+
+
+def _moe_layer_entry(path, module, config, gated):
+    expert_module = getattr(module, "experts", None)
+    kind = type(expert_module).__name__
+    if kind not in ("SequentialMLP", "TEGroupedMLP"):
+        raise NotImplementedError(
+            f"{path}: Megatron MoE experts must use SequentialMLP or TEGroupedMLP, got {kind}"
+        )
+    local_experts = getattr(expert_module, "local_experts", None)
+    try:
+        indices = tuple(getattr(module, "local_expert_indices", ()))
+    except TypeError as exc:
+        raise ValueError(f"{path}: invalid Megatron local_expert_indices") from exc
+    bad_sequential = kind == "SequentialMLP" and (
+        not isinstance(local_experts, nn.ModuleList)
+        or len(indices) != len(local_experts)
+    )
+    if (
+        any(type(index) is not int or index < 0 for index in indices)
+        or len(set(indices)) != len(indices)
+        or bad_sequential
+    ):
+        raise ValueError(f"{path}: invalid Megatron local_expert_indices")
+    if any(
+        getattr(module, attr, None) is not None
+        for attr in ("fc1_latent_proj", "fc2_latent_proj", "latent_proj")
+    ):
+        raise NotImplementedError("Megatron MoE latent projections are not supported")
+    linears = (
+        _grouped_linears(path, expert_module, config, indices, gated)
+        if kind == "TEGroupedMLP"
+        else {}
+    )
+    return indices, getattr(config, "num_moe_experts", None), linears
+
+
 def _chunk_layout(model, tp_size):
     gated, vocab = set(), set()
     layers, experts = {}, {}
     for path, module in model.named_modules():
         config = getattr(module, "config", None)
-        if getattr(config, "fp8_param_gather", False) or getattr(
-            getattr(module, "ddp_config", None), "fp8_param_gather", False
-        ):
-            raise NotImplementedError("Megatron fp8_param_gather is not supported")
-        if getattr(config, "use_transformer_engine_op_fuser", False) or getattr(
-            module, "_with_fused_impl", False
-        ):
-            raise NotImplementedError(
-                "Megatron TransformerEngine op fuser is not supported"
-            )
-        if getattr(config, "hierarchical_context_parallel_sizes", None):
-            raise NotImplementedError(
-                "Megatron hierarchical context parallelism is not supported"
-            )
-        if (
-            getattr(config, "gtp_weight_remat_size", None)
-            or getattr(config, "gtp_remat_size", None)
-            or 1
-        ) > 1:
-            raise NotImplementedError("Megatron GTP rematerialization is not supported")
-        if (
-            getattr(config, "expert_gtp_weight_remat_size", None)
-            or getattr(config, "expert_gtp_remat_size", None)
-            or 1
-        ) > 1:
-            raise NotImplementedError(
-                "Megatron expert GTP rematerialization is not supported"
-            )
-        if getattr(config, "moe_latent_size", None):
-            raise NotImplementedError(
-                "Megatron MoE latent projections are not supported"
-            )
+        _check_module_support(path, module, config)
         if type(module).__name__ == "MoELayer" or (
             hasattr(module, "local_expert_indices") and hasattr(module, "experts")
         ):
-            expert_module = getattr(module, "experts", None)
-            kind = type(expert_module).__name__
-            if kind not in ("SequentialMLP", "TEGroupedMLP"):
-                raise NotImplementedError(
-                    f"{path}: Megatron MoE experts must use SequentialMLP or TEGroupedMLP, got {kind}"
-                )
-            local_experts = getattr(expert_module, "local_experts", None)
-            try:
-                indices = tuple(getattr(module, "local_expert_indices", ()))
-            except TypeError as exc:
-                raise ValueError(
-                    f"{path}: invalid Megatron local_expert_indices"
-                ) from exc
-            if (
-                any(type(index) is not int or index < 0 for index in indices)
-                or len(set(indices)) != len(indices)
-                or (
-                    kind == "SequentialMLP"
-                    and (
-                        not isinstance(local_experts, nn.ModuleList)
-                        or len(indices) != len(local_experts)
-                    )
-                )
-            ):
-                raise ValueError(f"{path}: invalid Megatron local_expert_indices")
-            if any(
-                getattr(module, attr, None) is not None
-                for attr in (
-                    "fc1_latent_proj",
-                    "fc2_latent_proj",
-                    "latent_proj",
-                )
-            ):
-                raise NotImplementedError(
-                    "Megatron MoE latent projections are not supported"
-                )
-            linears = (
-                _grouped_linears(path, expert_module, config, indices, gated)
-                if kind == "TEGroupedMLP"
-                else {}
-            )
-            experts[path] = (indices, getattr(config, "num_moe_experts", None), linears)
-        if (
-            getattr(config, "mtp_num_layers", None)
-            or getattr(module, "mtp_num_layers", None)
-            or getattr(module, "mtp_process", False)
-        ):
-            raise NotImplementedError("Megatron MTP is not supported")
+            experts[path] = _moe_layer_entry(path, module, config, gated)
         _attention_layout(module, config, tp_size)
         fc1 = getattr(module, "linear_fc1", None)
         if fc1 is not None and getattr(config, "gated_linear_unit", False):
@@ -855,16 +908,96 @@ def _supports_active_extra_state(module: nn.Module, *, grouped: bool) -> bool:
     return True
 
 
-def _validate_te_pickle_stream(name: str, raw: bytes) -> None:
-    def allowed_global(mod: str, attr: str) -> bool:
-        if mod == "builtins":
-            return attr in _SAFE_TE_BUILTINS
-        return any(
-            mod == prefix or mod.startswith(prefix + ".")
-            for prefix in _SAFE_TE_PICKLE_PREFIXES
+def _safe_load_storage_from_bytes(data: bytes):
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+
+
+class _SafeTEUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str):
+        if (module, name) not in _SAFE_TE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"disallowed TransformerEngine _extra_state global {module}.{name}"
+            )
+        if (module, name) in (
+            ("torch.storage", "_load_from_bytes"),
+            ("megatron.core.safe_globals", "safe_load_from_bytes"),
+        ):
+            return _safe_load_storage_from_bytes
+        return super().find_class(module, name)
+
+
+_SAFE_TE_PICKLE_MODULE = SimpleNamespace(
+    Unpickler=_SafeTEUnpickler,
+    UnpicklingError=pickle.UnpicklingError,
+    load=lambda stream, **kw: _SafeTEUnpickler(stream, **kw).load(),
+    loads=lambda data, **kw: _SafeTEUnpickler(io.BytesIO(data), **kw).load(),
+)
+_STRING_OPCODES = frozenset(
+    {
+        "STRING",
+        "BINSTRING",
+        "SHORT_BINSTRING",
+        "UNICODE",
+        "BINUNICODE",
+        "SHORT_BINUNICODE",
+        "BINUNICODE8",
+    }
+)
+
+
+def _check_te_global(name: str, mod: str, attr: str) -> None:
+    if (mod, attr) not in _SAFE_TE_GLOBALS:
+        raise ValueError(
+            f"{name}: disallowed TransformerEngine _extra_state global {mod}.{attr}"
         )
 
-    saw_stop = False
+
+def _step_te_pickle_op(name, op, arg, memo, recent, last_string, next_memo):
+    if op in ("INST", "EXT1", "EXT2", "EXT4"):
+        raise ValueError(
+            f"{name}: unsupported pickle opcode {op} in TransformerEngine _extra_state"
+        )
+    if op == "GLOBAL":
+        if not isinstance(arg, str) or " " not in arg:
+            raise ValueError(
+                f"{name}: invalid GLOBAL reference in TransformerEngine _extra_state"
+            )
+        _check_te_global(name, *arg.split(" ", 1))
+        recent.clear()
+        return None, next_memo
+    if op == "STACK_GLOBAL":
+        if len(recent) < 2:
+            raise ValueError(
+                f"{name}: invalid STACK_GLOBAL in TransformerEngine _extra_state"
+            )
+        attr, mod = recent.pop(), recent.pop()
+        _check_te_global(name, mod, attr)
+        recent.clear()
+        return None, next_memo
+    if op in _STRING_OPCODES:
+        if isinstance(arg, str):
+            recent.append(arg)
+            return arg, next_memo
+        recent.clear()
+        return None, next_memo
+    if op in ("PUT", "BINPUT", "LONG_BINPUT"):
+        if isinstance(arg, int):
+            memo[arg] = last_string
+        return last_string, next_memo
+    if op == "MEMOIZE":
+        memo[next_memo] = last_string
+        return last_string, next_memo + 1
+    if op in ("GET", "BINGET", "LONG_BINGET"):
+        val = memo.get(arg) if isinstance(arg, int) else None
+        if val is not None:
+            recent.append(val)
+            return val, next_memo
+    recent.clear()
+    return None, next_memo
+
+
+def _validate_te_pickle_stream(name: str, raw: bytes) -> None:
+    stop_pos: int | None = None
     next_memo = 0
     memo: dict[int, str | None] = {}
     recent: list[str] = []
@@ -875,101 +1008,135 @@ def _validate_te_pickle_stream(name: str, raw: bytes) -> None:
         raise ValueError(
             f"{name}: malformed TransformerEngine _extra_state payload"
         ) from exc
-    for opcode, arg, _ in ops:
-        op = opcode.name
-        if op == "STOP":
-            saw_stop = True
+    for opcode, arg, pos in ops:
+        if opcode.name == "STOP":
+            stop_pos = pos
             break
-        if op in ("INST", "EXT1", "EXT2", "EXT4"):
-            raise ValueError(
-                f"{name}: unsupported pickle opcode {op} in TransformerEngine _extra_state"
-            )
-        if op == "GLOBAL":
-            if not isinstance(arg, str) or " " not in arg:
-                raise ValueError(
-                    f"{name}: invalid GLOBAL reference in TransformerEngine _extra_state"
-                )
-            mod, attr = arg.split(" ", 1)
-            if not allowed_global(mod, attr):
-                raise ValueError(
-                    f"{name}: disallowed TransformerEngine _extra_state global {mod}.{attr}"
-                )
-            recent.clear()
-            last_string = None
-        elif op == "STACK_GLOBAL":
-            if len(recent) < 2:
-                raise ValueError(
-                    f"{name}: invalid STACK_GLOBAL in TransformerEngine _extra_state"
-                )
-            attr = recent.pop()
-            mod = recent.pop()
-            if not allowed_global(mod, attr):
-                raise ValueError(
-                    f"{name}: disallowed TransformerEngine _extra_state global {mod}.{attr}"
-                )
-            recent.clear()
-            last_string = None
-        elif op in (
-            "STRING",
-            "BINSTRING",
-            "SHORT_BINSTRING",
-            "UNICODE",
-            "BINUNICODE",
-            "SHORT_BINUNICODE",
-            "BINUNICODE8",
-        ):
-            if isinstance(arg, str):
-                recent.append(arg)
-                last_string = arg
-            else:
-                recent.clear()
-                last_string = None
-        elif op in ("PUT", "BINPUT", "LONG_BINPUT"):
-            if isinstance(arg, int):
-                memo[arg] = last_string
-        elif op == "MEMOIZE":
-            memo[next_memo] = last_string
-            next_memo += 1
-        elif op in ("GET", "BINGET", "LONG_BINGET"):
-            val = memo.get(arg) if isinstance(arg, int) else None
-            if val is not None:
-                recent.append(val)
-                last_string = val
-            else:
-                recent.clear()
-                last_string = None
-        else:
-            recent.clear()
-            last_string = None
-    if not saw_stop:
-        raise ValueError(f"{name}: truncated TransformerEngine _extra_state payload")
+        last_string, next_memo = _step_te_pickle_op(
+            name, opcode.name, arg, memo, recent, last_string, next_memo
+        )
+    if stop_pos is None or stop_pos + 1 != len(raw):
+        raise ValueError(
+            f"{name}: truncated or trailing TransformerEngine _extra_state payload"
+        )
 
 
-def _validate_te_extra_payload(name: str, fmt: str, raw: bytes) -> None:
+def _read_te_zip_pickles(name: str, stream: io.BytesIO) -> list[bytes]:
+    with zipfile.ZipFile(stream) as archive:
+        pkl_names = [item for item in archive.namelist() if item.endswith(".pkl")]
+        if not any(item.endswith("data.pkl") for item in pkl_names):
+            raise ValueError(f"{name}: malformed TransformerEngine BytesIO archive")
+        return [archive.read(member) for member in pkl_names]
+
+
+def _validate_te_zip_archive(name: str, stream: io.BytesIO) -> None:
+    try:
+        members = _read_te_zip_pickles(name, stream)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            f"{name}: malformed TransformerEngine BytesIO archive"
+        ) from exc
+    for payload in members:
+        _validate_te_pickle_stream(name, payload)
+
+
+def _decode_te_extra_state(name: str, fmt: str, raw: bytes) -> Any:
     if fmt == "u8":
         _validate_te_pickle_stream(name, raw)
-        return
+        try:
+            return _SafeTEUnpickler(io.BytesIO(raw)).load()
+        except Exception as exc:
+            raise ValueError(f"{name}: {exc}") from exc
     stream = io.BytesIO(raw)
     if zipfile.is_zipfile(stream):
         stream.seek(0)
+        _validate_te_zip_archive(name, stream)
         try:
-            with zipfile.ZipFile(stream) as archive:
-                names = archive.namelist()
-                pkl_names = [item for item in names if item.endswith("data.pkl")]
-                if not pkl_names:
-                    raise ValueError(
-                        f"{name}: malformed TransformerEngine BytesIO archive"
-                    )
-                for member in pkl_names:
-                    _validate_te_pickle_stream(name, archive.read(member))
-        except ValueError:
-            raise
+            return torch.load(
+                io.BytesIO(raw),
+                map_location="cpu",
+                weights_only=False,
+                pickle_module=_SAFE_TE_PICKLE_MODULE,
+            )
         except Exception as exc:
-            raise ValueError(
-                f"{name}: malformed TransformerEngine BytesIO archive"
-            ) from exc
-        return
+            raise ValueError(f"{name}: {exc}") from exc
     _validate_te_pickle_stream(name, raw)
+    try:
+        return _SafeTEUnpickler(io.BytesIO(raw)).load()
+    except Exception as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+
+
+def _validate_te_decoded_state(name: str, decoded: Any) -> None:
+    if not isinstance(decoded, dict) or not isinstance(
+        decoded.get("extra_fp8_variables"), dict
+    ):
+        raise ValueError(f"{name}: malformed TransformerEngine _extra_state structure")
+    recipe = decoded.get("recipe")
+    if recipe is None or type(recipe).__name__ not in (
+        "DelayedScaling",
+        "TEDelayedScaling",
+    ):
+        return
+    history_len = getattr(recipe, "amax_history_len", None)
+    if type(history_len) is not int or history_len <= 0:
+        raise ValueError(
+            f"{name}: invalid TransformerEngine DelayedScaling history length"
+        )
+    for field in ("scale_fwd", "amax_history_fwd", "scale_bwd", "amax_history_bwd"):
+        tensor = decoded.get(field)
+        if not isinstance(tensor, Tensor) or tensor.numel() == 0:
+            raise ValueError(
+                f"{name}: missing or empty TransformerEngine _extra_state field {field}"
+            )
+    if (
+        decoded["amax_history_fwd"].numel() % history_len
+        or decoded["amax_history_bwd"].numel() % history_len
+    ):
+        raise ValueError(
+            f"{name}: TransformerEngine _extra_state history shape disagrees with amax_history_len"
+        )
+
+
+def _validate_grouped_te_decoded(
+    name: str, module: nn.Module, states: list[Any]
+) -> None:
+    recipes = [state.get("recipe") for state in states]
+    if any(r is not None for r in recipes) and any(r is None for r in recipes):
+        raise ValueError(f"{name}: inconsistent TEGroupedLinear _extra_state recipes")
+    first = recipes[0]
+    if first is None or type(first).__name__ not in (
+        "DelayedScaling",
+        "TEDelayedScaling",
+    ):
+        return
+    history_len = getattr(first, "amax_history_len", None)
+    if type(history_len) is not int or history_len <= 0:
+        raise ValueError(
+            f"{name}: invalid TEGroupedLinear DelayedScaling history length"
+        )
+    if any(getattr(r, "amax_history_len", None) != history_len for r in recipes):
+        raise ValueError(f"{name}: inconsistent TEGroupedLinear amax_history_len")
+    for field in ("scale_fwd", "amax_history_fwd", "scale_bwd", "amax_history_bwd"):
+        sizes = {state[field].numel() for state in states}
+        if len(sizes) > 1:
+            raise ValueError(
+                f"{name}: inconsistent TEGroupedLinear _extra_state {field} shapes"
+            )
+    for field in ("amax_history_fwd", "amax_history_bwd"):
+        total = sum(state[field].numel() for state in states)
+        if total % history_len:
+            raise ValueError(
+                f"{name}: TEGroupedLinear {field} size is not divisible by amax_history_len"
+            )
+
+
+def _validate_te_extra_payload(name: str, fmt: str, raw: bytes) -> Any:
+    decoded = _decode_te_extra_state(name, fmt, raw)
+    _validate_te_decoded_state(name, decoded)
+    return decoded
 
 
 def _apply_grouped_extra(
@@ -983,54 +1150,68 @@ def _apply_grouped_extra(
         )
 
 
+def _hash_bytes(digest, tag: bytes, data: bytes) -> None:
+    digest.update(tag)
+    digest.update(len(data).to_bytes(8, "little"))
+    digest.update(data)
+
+
 def _hash_te_value(digest, value):
-    if isinstance(value, Tensor):
+    if value is None:
+        digest.update(b"N")
+    elif type(value) is bool:
+        digest.update(b"B1" if value else b"B0")
+    elif isinstance(value, int):
+        _hash_bytes(digest, b"I", str(value).encode("ascii"))
+    elif isinstance(value, float):
+        digest.update(b"F")
+        digest.update(struct.pack("<d", value))
+    elif isinstance(value, str):
+        _hash_bytes(digest, b"S", value.encode("utf-8"))
+    elif isinstance(value, (bytes, bytearray)):
+        _hash_bytes(digest, b"Y", bytes(value))
+    elif isinstance(value, Tensor):
         cpu = value.detach().cpu().contiguous()
-        digest.update(b"T")
-        digest.update(str(cpu.dtype).encode("ascii"))
-        digest.update(str(tuple(cpu.shape)).encode("ascii"))
-        digest.update(cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
+        _hash_bytes(digest, b"T", str(cpu.dtype).encode("ascii"))
+        digest.update(len(cpu.shape).to_bytes(8, "little"))
+        for dim in cpu.shape:
+            digest.update(dim.to_bytes(8, "little"))
+        _hash_bytes(digest, b"t", cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
     elif isinstance(value, enum.Enum):
-        digest.update(b"E")
-        digest.update(
-            f"{type(value).__module__}.{type(value).__qualname__}.{value.name}".encode(
-                "utf-8"
-            )
-        )
+        label = f"{type(value).__module__}.{type(value).__qualname__}.{value.name}"
+        _hash_bytes(digest, b"E", label.encode("utf-8"))
     elif isinstance(value, type):
-        digest.update(b"C")
-        digest.update(f"{value.__module__}.{value.__qualname__}".encode("utf-8"))
+        label = f"{value.__module__}.{value.__qualname__}"
+        _hash_bytes(digest, b"C", label.encode("utf-8"))
     elif isinstance(value, dict):
         digest.update(b"D")
-        for key in sorted(value, key=str):
+        digest.update(len(value).to_bytes(8, "little"))
+        for key in sorted(
+            value, key=lambda item: (type(item).__qualname__, repr(item))
+        ):
             _hash_te_value(digest, key)
             _hash_te_value(digest, value[key])
+        digest.update(b"d")
     elif isinstance(value, (list, tuple)):
         digest.update(b"L" if isinstance(value, list) else b"P")
+        digest.update(len(value).to_bytes(8, "little"))
         for item in value:
             _hash_te_value(digest, item)
+        digest.update(b"l" if isinstance(value, list) else b"p")
     elif hasattr(value, "__dict__"):
-        digest.update(b"O")
-        digest.update(
-            f"{type(value).__module__}.{type(value).__qualname__}".encode("ascii")
-        )
+        label = f"{type(value).__module__}.{type(value).__qualname__}"
+        _hash_bytes(digest, b"O", label.encode("utf-8"))
         _hash_te_value(digest, value.__dict__)
     else:
-        digest.update(b"V")
-        digest.update(repr(value).encode("utf-8"))
+        label = f"{type(value).__module__}.{type(value).__qualname__}:{value!r}"
+        _hash_bytes(digest, b"V", label.encode("utf-8"))
 
 
 def _extra_digest(module: nn.Module, name: str, fmt: str, raw: bytes) -> bytes:
     if _is_te_module(module):
-        _validate_te_extra_payload(name, fmt, raw)
-        if fmt == "u8":
-            decoded = pickle.loads(raw)
-        else:
-            decoded = torch.load(
-                io.BytesIO(raw), map_location="cpu", weights_only=False
-            )
+        decoded = _validate_te_extra_payload(name, fmt, raw)
         digest = sha256()
-        digest.update(fmt.encode("ascii"))
+        _hash_bytes(digest, b"M", fmt.encode("ascii"))
         _hash_te_value(digest, decoded)
         return digest.digest()
     return sha256(raw).digest()
@@ -1088,23 +1269,27 @@ def _record_extra(
     bindings.append((module, keys, grouped, coords))
 
 
+def _merge_extra_report(rank, report, topology, entries, owners, writers, loading):
+    for name, (domain, coords, grid, fmt, digest) in report.items():
+        owner = (topology.pp_rank, topology.ep_rank if domain == "expert" else None)
+        if (
+            owners.setdefault(name, (domain, grid, owner)) != (domain, grid, owner)
+            or coords in entries[name]
+        ):
+            raise ValueError(
+                f"{name}: conflicting TransformerEngine _extra_state owners"
+            )
+        entries[name][coords] = (fmt, digest)
+        if not loading and digest is not None:
+            writers.setdefault((name, digest), rank)
+
+
 def _agree_extra(reports, topologies, *, loading):
     entries = defaultdict(dict)
     owners = {}
     writers: dict[tuple[str, bytes], int] = {}
     for rank, (report, topology) in enumerate(zip(reports, topologies, strict=True)):
-        for name, (domain, coords, grid, fmt, digest) in report.items():
-            owner = (topology.pp_rank, topology.ep_rank if domain == "expert" else None)
-            if (
-                owners.setdefault(name, (domain, grid, owner)) != (domain, grid, owner)
-                or coords in entries[name]
-            ):
-                raise ValueError(
-                    f"{name}: conflicting TransformerEngine _extra_state owners"
-                )
-            entries[name][coords] = (fmt, digest)
-            if not loading and digest is not None:
-                writers.setdefault((name, digest), rank)
+        _merge_extra_report(rank, report, topology, entries, owners, writers, loading)
     for name, replicas in entries.items():
         _, grid, _ = owners[name]
         if len(replicas) != prod(grid):
@@ -1170,6 +1355,81 @@ def _decode_extra_payload(name, entry):
     return entry["fmt"], raw
 
 
+def _build_pending_extra(module, keys, grouped, coords, decoded):
+    if not any(name in decoded for name in keys):
+        return None
+    if not all(name in decoded for name in keys):
+        raise ValueError(f"{keys[0]}: incomplete TEGroupedLinear _extra_state slots")
+    if not _supports_active_extra_state(module, grouped=grouped):
+        raise ValueError(
+            f"{keys[0]}: target module has no TransformerEngine _extra_state setter"
+        )
+    validate_pickle = _is_te_module(module)
+    values: list[Tensor | io.BytesIO] = []
+    decoded_states: list[Any] = []
+    for name in keys:
+        replicas = decoded[name]
+        fmt, raw = replicas[None if None in replicas else coords]
+        if validate_pickle:
+            decoded_states.append(_validate_te_extra_payload(name, fmt, raw))
+        values.append(
+            torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone()
+            if fmt == "u8"
+            else io.BytesIO(raw)
+        )
+    if grouped and validate_pickle:
+        _validate_grouped_te_decoded(keys[0], module, decoded_states)
+    if grouped:
+        payload = {
+            "_extra_state" if i == 0 else f"_extra_state{i}": value
+            for i, value in enumerate(values)
+        }
+        return partial(_apply_grouped_extra, module, keys[0]), payload
+    return module.set_extra_state, values[0]
+
+
+def _decode_extra_entry(name, entry, entries, domain, grid):
+    if not isinstance(entry, dict) or entry.get("domain") != domain:
+        raise ValueError(f"{name}: invalid TransformerEngine _extra_state domain")
+    if entry.get("mode") == "replicated" and entry.keys() == {
+        "mode",
+        "domain",
+        "fmt",
+        "b64",
+    }:
+        return {
+            None: _decode_extra_payload(
+                name, {key: entry[key] for key in ("fmt", "b64")}
+            )
+        }
+    if entry.get("mode") == "per_replica" and entry.keys() == {
+        "mode",
+        "domain",
+        "grid",
+        "entries",
+    }:
+        shape = entry["grid"]
+        if (
+            not isinstance(shape, list)
+            or any(type(size) is not int for size in shape)
+            or shape != list(grid)
+        ):
+            raise ValueError(
+                f"{name}: TransformerEngine _extra_state replica grid differs from target {grid}"
+            )
+        coords = {f"{t},{d}": (t, d) for t, d in entries[name]}
+        replicas = entry["entries"]
+        if not isinstance(replicas, dict) or replicas.keys() != coords.keys():
+            raise ValueError(
+                f"{name}: invalid TransformerEngine _extra_state replica entries"
+            )
+        return {
+            coord: _decode_extra_payload(name, replicas[key])
+            for key, coord in coords.items()
+        }
+    raise ValueError(f"{name}: invalid TransformerEngine _extra_state mode")
+
+
 def _prepare_extra_restore(saved, entries, owners, bindings):
     if not isinstance(saved, dict):
         raise ValueError("invalid TransformerEngine te_extra_state metadata")
@@ -1178,103 +1438,279 @@ def _prepare_extra_restore(saved, entries, owners, bindings):
             raise ValueError(
                 f"{name}: active target TransformerEngine _extra_state is missing from checkpoint"
             )
-
-    decoded: dict[str, dict[tuple[int, int] | None, tuple[str, bytes]]] = {}
+    decoded: dict[str, dict[Any, tuple[str, bytes]]] = {}
     for name, entry in saved.items():
         if name not in owners:
             raise ValueError(
                 f"{name}: saved TransformerEngine _extra_state has no target owner"
             )
         domain, grid, _ = owners[name]
-        if not isinstance(entry, dict) or entry.get("domain") != domain:
-            raise ValueError(f"{name}: invalid TransformerEngine _extra_state domain")
-        if entry.get("mode") == "replicated" and entry.keys() == {
-            "mode",
-            "domain",
-            "fmt",
-            "b64",
-        }:
-            decoded[name] = {
-                None: _decode_extra_payload(
-                    name, {key: entry[key] for key in ("fmt", "b64")}
-                )
-            }
-        elif entry.get("mode") == "per_replica" and entry.keys() == {
-            "mode",
-            "domain",
-            "grid",
-            "entries",
-        }:
-            shape = entry["grid"]
-            if (
-                not isinstance(shape, list)
-                or any(type(size) is not int for size in shape)
-                or shape != list(grid)
-            ):
-                raise ValueError(
-                    f"{name}: TransformerEngine _extra_state replica grid differs from target {grid}"
-                )
-            coords = {f"{t},{d}": (t, d) for t, d in entries[name]}
-            replicas = entry["entries"]
-            if not isinstance(replicas, dict) or replicas.keys() != coords.keys():
-                raise ValueError(
-                    f"{name}: invalid TransformerEngine _extra_state replica entries"
-                )
-            decoded[name] = {
-                coord: _decode_extra_payload(name, replicas[key])
-                for key, coord in coords.items()
-            }
-        else:
-            raise ValueError(f"{name}: invalid TransformerEngine _extra_state mode")
-
+        decoded[name] = _decode_extra_entry(name, entry, entries, domain, grid)
     pending: list[tuple[Callable[[Any], Any], Any]] = []
     for module, keys, grouped, coords in bindings:
-        if not any(name in decoded for name in keys):
-            continue
-        if not all(name in decoded for name in keys):
-            raise ValueError(
-                f"{keys[0]}: incomplete TEGroupedLinear _extra_state slots"
-            )
-        if not _supports_active_extra_state(module, grouped=grouped):
-            raise ValueError(
-                f"{keys[0]}: target module has no TransformerEngine _extra_state setter"
-            )
-        validate_pickle = _is_te_module(module)
-        values: list[Tensor | io.BytesIO] = []
-        for name in keys:
-            replicas = decoded[name]
-            fmt, raw = replicas[None if None in replicas else coords]
-            if validate_pickle:
-                _validate_te_extra_payload(name, fmt, raw)
-            values.append(
-                torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone()
-                if fmt == "u8"
-                else io.BytesIO(raw)
-            )
-        if grouped:
-            pending.append(
-                (
-                    partial(_apply_grouped_extra, module, keys[0]),
-                    {
-                        "_extra_state" if i == 0 else f"_extra_state{i}": value
-                        for i, value in enumerate(values)
-                    },
-                )
-            )
-        else:
-            pending.append((module.set_extra_state, values[0]))
+        item = _build_pending_extra(module, keys, grouped, coords, decoded)
+        if item is not None:
+            pending.append(item)
     return pending
+
+
+def _check_unquantized_tensor(raw, tensor):
+    if type(tensor) not in (Tensor, nn.Parameter) or any(
+        base.__name__ in _QUANTIZED_PARAMETERS for base in type(tensor).__mro__
+    ):
+        raise NotImplementedError(
+            f"{raw}: unsupported Megatron tensor type {type(tensor).__name__}; quantized parameters are unsupported"
+        )
+
+
+def _route_grouped_linear(
+    root,
+    canonical_root,
+    field,
+    fc,
+    indices,
+    raw_parameters,
+    values,
+    routed,
+    grouped_extra,
+    entries,
+    local_raw,
+    bindings,
+    topology,
+    loading,
+):
+    linear_path = root.removesuffix(".local_experts") + f".{field}"
+    keys = []
+    for i, index in enumerate(indices):
+        expert_path = f"{canonical_root}.{index}.{field}"
+        keys.append(f"{expert_path}._extra_state")
+        routed.update(
+            (f"{linear_path}.{slot}{i}", f"{expert_path}.{slot}")
+            for slot in ("weight", "bias")
+            if f"{linear_path}.{slot}{i}" in raw_parameters
+        )
+    extra = f"{linear_path}._extra_state"
+    if keys and extra in values:
+        _record_extra(
+            entries,
+            local_raw,
+            bindings,
+            fc,
+            keys,
+            "expert",
+            values[extra],
+            topology,
+            loading,
+            grouped=True,
+        )
+        grouped_extra.add(extra)
+
+
+def _route_chunk_experts(
+    experts,
+    layers,
+    raw_parameters,
+    values,
+    expert_indices,
+    entries,
+    local_raw,
+    bindings,
+    topology,
+    loading,
+):
+    prefixes, routed, grouped_extra = {}, {}, set()
+    for path, (indices, total, linears) in experts.items():
+        # Canonicalize the layer before installing the global expert index.
+        root = f"{path}.experts.local_experts" if path else "experts.local_experts"
+        canonical_root = _canonical_key(root, layers, False)
+        if canonical_root in expert_indices:
+            raise ValueError(f"{canonical_root}: duplicate Megatron MoE layer")
+        expert_indices[canonical_root] = (indices, total)
+        prefixes.update(
+            {
+                f"{root}.{i}": f"{canonical_root}.{index}"
+                for i, index in enumerate(indices)
+            }
+        )
+        for field, fc in linears.items():
+            _route_grouped_linear(
+                root,
+                canonical_root,
+                field,
+                fc,
+                indices,
+                raw_parameters,
+                values,
+                routed,
+                grouped_extra,
+                entries,
+                local_raw,
+                bindings,
+                topology,
+                loading,
+            )
+    routed.update(
+        (raw, name)
+        for raw in values
+        if (name := _expert_key(raw, prefixes)) is not None
+    )
+    return routed, grouped_extra
+
+
+def _index_chunk_parameters(
+    raw_parameters, names, routed, vocab, domains, canonical, unpadded_vocab_size
+):
+    for raw, parameter in raw_parameters.items():
+        if not getattr(parameter, "allreduce", True) and raw not in routed:
+            raise NotImplementedError(
+                f"{raw}: allreduce=False requires a SequentialMLP expert or a TEGroupedMLP expert"
+            )
+        if raw not in names:
+            continue
+        domain = "expert" if raw in routed else "dense"
+        if domains.setdefault(id(parameter), domain) != domain:
+            raise ValueError(
+                f"{raw}: Megatron parameter alias crosses dense and expert owners"
+            )
+        canonical.setdefault(id(parameter), names[raw])
+    if unpadded_vocab_size is None:
+        return {}
+    vocab_slots = {}
+    for raw, parameter in raw_parameters.items():
+        if raw not in names:
+            continue
+        if id(parameter) in vocab and raw not in _VOCAB_SLOTS:
+            raise NotImplementedError(
+                f"{raw}: unsupported VocabParallelEmbedding slot for unpadded_vocab_size"
+            )
+        if raw in _VOCAB_SLOTS:
+            vocab_slots[canonical[id(parameter)]] = raw
+    return vocab_slots
+
+
+def _vocab_spec_rows(
+    name, raw, tensor, placement, routed, topology, vocab_slots, unpadded_vocab_size
+):
+    if name not in vocab_slots:
+        return None
+    slot = vocab_slots[name]
+    valid_dim = tensor.ndim == 1 if slot.endswith(".bias") else tensor.ndim >= 2
+    vocab_tp = placement == Shard(0) or (
+        type(placement) is Replicate and topology.tp_size == 1
+    )
+    if raw in routed or not vocab_tp or not valid_dim:
+        raise ValueError(
+            f"{name}: unpadded_vocab_size requires a dense vocabulary tensor "
+            "with stride-1 row sharding and the expected weight or bias rank"
+        )
+    padded_rows = tensor.shape[0]
+    if unpadded_vocab_size > padded_rows * topology.tp_size:
+        raise ValueError(
+            f"{name}: unpadded_vocab_size={unpadded_vocab_size} exceeds "
+            f"padded vocabulary size {padded_rows * topology.tp_size}"
+        )
+    return padded_rows
+
+
+def _record_chunk_value(
+    raw,
+    tensor,
+    model,
+    names,
+    routed,
+    grouped_extra,
+    raw_parameters,
+    gated,
+    vocab,
+    vocab_slots,
+    canonical,
+    origins,
+    aliases,
+    parameters,
+    tensors,
+    specs,
+    embedding_keys,
+    entries,
+    local_raw,
+    bindings,
+    topology,
+    loading,
+    unpadded_vocab_size,
+):
+    suffix = raw.rsplit(".", 1)[-1]
+    if _EXTRA_SUFFIX.match(suffix):
+        if suffix != "_extra_state":
+            raise NotImplementedError(
+                f"{raw}: numbered _extra_state entries are not supported in model state_dict"
+            )
+        if raw not in grouped_extra:
+            module = model.get_submodule(raw.rpartition(".")[0])
+            domain = "expert" if raw in routed else "dense"
+            _record_extra(
+                entries,
+                local_raw,
+                bindings,
+                module,
+                [names[raw]],
+                domain,
+                tensor,
+                topology,
+                loading,
+            )
+        return
+    if not isinstance(tensor, Tensor):
+        raise NotImplementedError(f"{raw}: non-tensor Megatron model state")
+    _check_unquantized_tensor(raw, tensor)
+    name = names[raw]
+    parameter = raw_parameters.get(raw)
+    if raw in (_EMBEDDING, _OUTPUT) and parameter is not None:
+        embedding_keys.add(raw)
+    if name in origins:
+        if parameter is not None and origins[name] is parameter:
+            return
+        raise ValueError(f"{name}: duplicate Megatron canonical key within PP stage")
+    origins[name] = parameter
+    if parameter is not None:
+        first = canonical[id(parameter)]
+        if first != name:
+            aliases[name] = first
+            return
+        parameters[name] = parameter
+    tensors[name] = tensor
+    shape, placement = _parameter_layout(
+        name,
+        tensor,
+        parameter,
+        gated,
+        topology.etp_size if raw in routed else topology.tp_size,
+    )
+    padded_rows = _vocab_spec_rows(
+        name, raw, tensor, placement, routed, topology, vocab_slots, unpadded_vocab_size
+    )
+    if padded_rows is not None:
+        shape[0] = unpadded_vocab_size
+    specs[name] = TensorSpec(
+        tuple(tensor.shape),
+        tensor.dtype,
+        shape,
+        placement,
+        parameter is not None
+        and (
+            raw in (_EMBEDDING, _OUTPUT)
+            or id(parameter) in vocab
+            or getattr(parameter, "is_embedding_or_output_parameter", False)
+        ),
+        "expert" if raw in routed else "dense",
+        padded_rows,
+    )
 
 
 def _model_tensors(chunks, topology, tied, loading=False, unpadded_vocab_size=None):
     tensors: dict[str, Tensor] = {}
     parameters: dict[str, nn.Parameter] = {}
     canonical, domains = {}, {}
-    aliases = {}
-    specs = {}
-    origins = {}
-    layer_indices = []
-    embedding_keys = set()
+    aliases, specs, origins = {}, {}, {}
+    layer_indices, embedding_keys = [], set()
     chunk_signatures, expert_signatures, expert_indices = [], [], {}
     entries, local_raw, bindings = {}, {}, []
     for wrapper, model in chunks:
@@ -1284,86 +1720,32 @@ def _model_tensors(chunks, topology, tied, loading=False, unpadded_vocab_size=No
         layer_indices.extend(index for _, index in layers.values())
         raw_parameters = dict(model.named_parameters(remove_duplicate=False))
         for raw, parameter in raw_parameters.items():
-            if type(parameter) not in (nn.Parameter, Tensor) or any(
-                base.__name__ in _QUANTIZED_PARAMETERS
-                for base in type(parameter).__mro__
-            ):
-                raise NotImplementedError(
-                    f"{raw}: unsupported Megatron parameter type {type(parameter).__name__}; quantized parameters are unsupported"
-                )
+            _check_unquantized_tensor(raw, parameter)
         values = model.state_dict()
-        prefixes, routed = {}, {}
-        grouped_extra = set()
-        for path, (indices, total, linears) in experts.items():
-            # Canonicalize the layer before installing the global expert index.
-            root = f"{path}.experts.local_experts" if path else "experts.local_experts"
-            canonical_root = _canonical_key(root, layers, False)
-            if canonical_root in expert_indices:
-                raise ValueError(f"{canonical_root}: duplicate Megatron MoE layer")
-            expert_indices[canonical_root] = (indices, total)
-            prefixes.update(
-                {
-                    f"{root}.{i}": f"{canonical_root}.{index}"
-                    for i, index in enumerate(indices)
-                }
-            )
-            for field, fc in linears.items():
-                linear_path = root.removesuffix(".local_experts") + f".{field}"
-                keys = []
-                for i, index in enumerate(indices):
-                    expert_path = f"{canonical_root}.{index}.{field}"
-                    keys.append(f"{expert_path}._extra_state")
-                    for slot in ("weight", "bias"):
-                        raw = f"{linear_path}.{slot}{i}"
-                        if raw in raw_parameters:
-                            routed[raw] = f"{expert_path}.{slot}"
-                extra = f"{linear_path}._extra_state"
-                if keys and extra in values:
-                    _record_extra(
-                        entries,
-                        local_raw,
-                        bindings,
-                        fc,
-                        keys,
-                        "expert",
-                        values[extra],
-                        topology,
-                        loading,
-                        grouped=True,
-                    )
-                    grouped_extra.add(extra)
-        routed.update(
-            (raw, name)
-            for raw in values
-            if (name := _expert_key(raw, prefixes)) is not None
+        routed, grouped_extra = _route_chunk_experts(
+            experts,
+            layers,
+            raw_parameters,
+            values,
+            expert_indices,
+            entries,
+            local_raw,
+            bindings,
+            topology,
+            loading,
         )
         names = {
             raw: routed.get(raw) or _canonical_key(raw, layers, tied) for raw in values
         }
-        for raw, parameter in raw_parameters.items():
-            if not getattr(parameter, "allreduce", True) and raw not in routed:
-                raise NotImplementedError(
-                    f"{raw}: allreduce=False requires a SequentialMLP expert or a TEGroupedMLP expert"
-                )
-            if raw in names:
-                domain = "expert" if raw in routed else "dense"
-                if domains.setdefault(id(parameter), domain) != domain:
-                    raise ValueError(
-                        f"{raw}: Megatron parameter alias crosses dense and expert owners"
-                    )
-                canonical.setdefault(id(parameter), names[raw])
-        vocab_slots = {}
-        if unpadded_vocab_size is not None:
-            for raw, parameter in raw_parameters.items():
-                if raw not in names:
-                    continue
-                name = canonical[id(parameter)]
-                if id(parameter) in vocab and raw not in _VOCAB_SLOTS:
-                    raise NotImplementedError(
-                        f"{raw}: unsupported VocabParallelEmbedding slot for unpadded_vocab_size"
-                    )
-                if raw in _VOCAB_SLOTS:
-                    vocab_slots[name] = raw
+        vocab_slots = _index_chunk_parameters(
+            raw_parameters,
+            names,
+            routed,
+            vocab,
+            domains,
+            canonical,
+            unpadded_vocab_size,
+        )
         chunk_signatures.append(
             (
                 tuple(layers.items()),
@@ -1376,95 +1758,30 @@ def _model_tensors(chunks, topology, tied, loading=False, unpadded_vocab_size=No
         )
         expert_signatures.append(tuple(routed.items()))
         for raw, tensor in values.items():
-            suffix = raw.rsplit(".", 1)[-1]
-            if _EXTRA_SUFFIX.match(suffix):
-                if suffix != "_extra_state":
-                    raise NotImplementedError(
-                        f"{raw}: numbered _extra_state entries are not supported in model state_dict"
-                    )
-                if raw not in grouped_extra:
-                    path = raw.rpartition(".")[0]
-                    module = model.get_submodule(path)
-                    domain = "expert" if raw in routed else "dense"
-                    _record_extra(
-                        entries,
-                        local_raw,
-                        bindings,
-                        module,
-                        [names[raw]],
-                        domain,
-                        tensor,
-                        topology,
-                        loading,
-                    )
-                continue
-            if not isinstance(tensor, Tensor):
-                raise NotImplementedError(f"{raw}: non-tensor Megatron model state")
-            if type(tensor) not in (Tensor, nn.Parameter) or any(
-                base.__name__ in _QUANTIZED_PARAMETERS for base in type(tensor).__mro__
-            ):
-                raise NotImplementedError(
-                    f"{raw}: unsupported Megatron tensor type {type(tensor).__name__}; quantized parameters are unsupported"
-                )
-            name = names[raw]
-            parameter = raw_parameters.get(raw)
-            if raw in (_EMBEDDING, _OUTPUT) and parameter is not None:
-                embedding_keys.add(raw)
-            if name in origins:
-                if parameter is not None and origins[name] is parameter:
-                    continue
-                raise ValueError(
-                    f"{name}: duplicate Megatron canonical key within PP stage"
-                )
-            origins[name] = parameter
-            if parameter is not None:
-                first = canonical[id(parameter)]
-                if first != name:
-                    aliases[name] = first
-                    continue
-                parameters[name] = parameter
-            tensors[name] = tensor
-            shape, placement = _parameter_layout(
-                name,
+            _record_chunk_value(
+                raw,
                 tensor,
-                parameter,
+                model,
+                names,
+                routed,
+                grouped_extra,
+                raw_parameters,
                 gated,
-                topology.etp_size if raw in routed else topology.tp_size,
-            )
-            padded_rows = None
-            if name in vocab_slots:
-                slot = vocab_slots[name]
-                valid_dim = (
-                    tensor.ndim == 1 if slot.endswith(".bias") else tensor.ndim >= 2
-                )
-                vocab_tp = placement == Shard(0) or (
-                    type(placement) is Replicate and topology.tp_size == 1
-                )
-                if raw in routed or not vocab_tp or not valid_dim:
-                    raise ValueError(
-                        f"{name}: unpadded_vocab_size requires a dense vocabulary tensor "
-                        "with stride-1 row sharding and the expected weight or bias rank"
-                    )
-                padded_rows = tensor.shape[0]
-                if unpadded_vocab_size > padded_rows * topology.tp_size:
-                    raise ValueError(
-                        f"{name}: unpadded_vocab_size={unpadded_vocab_size} exceeds "
-                        f"padded vocabulary size {padded_rows * topology.tp_size}"
-                    )
-                shape[0] = unpadded_vocab_size
-            specs[name] = TensorSpec(
-                tuple(tensor.shape),
-                tensor.dtype,
-                shape,
-                placement,
-                parameter is not None
-                and (
-                    raw in (_EMBEDDING, _OUTPUT)
-                    or id(parameter) in vocab
-                    or getattr(parameter, "is_embedding_or_output_parameter", False)
-                ),
-                "expert" if raw in routed else "dense",
-                padded_rows,
+                vocab,
+                vocab_slots,
+                canonical,
+                origins,
+                aliases,
+                parameters,
+                tensors,
+                specs,
+                embedding_keys,
+                entries,
+                local_raw,
+                bindings,
+                topology,
+                loading,
+                unpadded_vocab_size,
             )
     return (
         tensors,
@@ -1508,6 +1825,89 @@ def _model_tensors(chunks, topology, tied, loading=False, unpadded_vocab_size=No
     )
 
 
+def _agree_stage_dense(stage, last, tied, dense, specs, owners, aliases, layer_owners):
+    local_specs, parameters, local_aliases, layers, embedding_keys, *_ = dense
+    if tied:
+        expected = {_EMBEDDING} if stage == 0 else {_OUTPUT} if stage == last else set()
+        if expected != embedding_keys or (expected and _EMBEDDING not in parameters):
+            raise ValueError(
+                "Megatron tied embedding owners must be the first and last PP stages"
+            )
+    for index in layers:
+        if index in layer_owners:
+            raise ValueError(f"Megatron canonical layer {index} has multiple owners")
+        layer_owners[index] = stage
+    for name, spec in local_specs:
+        if name in aliases or (name in specs and not (tied and name == _EMBEDDING)):
+            raise ValueError(
+                f"{name}: duplicate Megatron canonical key across PP stages"
+            )
+        if specs.setdefault(name, spec) != spec:
+            raise ValueError(f"{name}: Megatron tied embedding layouts disagree")
+        existing = cast(tuple[int, ...], owners.get(name, ()))
+        owners[name] = (*existing, stage)
+    for name, canonical in local_aliases:
+        if name in specs or name in aliases:
+            raise ValueError(f"{name}: duplicate Megatron alias across PP stages")
+        aliases[name] = canonical
+
+
+def _record_expert_specs(
+    stage, ep, expert_specs, expert_aliases, specs, owners, aliases
+):
+    for name, spec in expert_specs:
+        if name in specs or name in aliases:
+            raise ValueError(f"{name}: duplicate Megatron canonical expert key")
+        specs[name] = spec
+        owners[name] = ((stage, ep),)
+    for name, canonical in expert_aliases:
+        if name in specs or name in aliases:
+            raise ValueError(f"{name}: duplicate Megatron canonical expert alias")
+        aliases[name] = canonical
+
+
+def _agree_stage_experts(stage, reports, expert_grid, topology, specs, owners, aliases):
+    coverage = defaultdict(list)
+    reference_paths = None
+    for ep in range(topology.ep_size):
+        expert = reports[expert_grid[stage, ep, 0, 0]][1]
+        if any(
+            reports[expert_grid[stage, ep, t, d]][1] != expert
+            for t, d in product(range(topology.etp_size), range(topology.edp_size))
+        ):
+            raise ValueError(
+                "ranks disagree on ordered Megatron local_expert_indices or model layout within a PP/EP owner"
+            )
+        expert_specs, _, expert_aliases, _, indices = expert
+        paths = {path: total for path, (_, total) in indices.items()}
+        if reference_paths is not None and paths != reference_paths:
+            raise ValueError("Megatron MoE layer inventory disagrees across EP")
+        reference_paths = paths
+        for path, (local_indices, _) in indices.items():
+            coverage[path].extend(local_indices)
+        _record_expert_specs(
+            stage, ep, expert_specs, expert_aliases, specs, owners, aliases
+        )
+    if reference_paths is None:
+        return
+    for path, indices in coverage.items():
+        total = reference_paths[path]
+        if sorted(indices) != list(range(len(indices) if total is None else total)):
+            raise ValueError(
+                f"{path}: Megatron local_expert_indices must partition global experts"
+            )
+
+
+def _check_tied_embedding_groups(grid, group_reports, last):
+    for (p, t, d), rank in grid.items():
+        record = group_reports[rank]
+        if record.embd_members is None:
+            continue
+        endpoints = {group_reports[grid[s, t, d]].global_rank for s in (0, last)}
+        if p not in (0, last) or set(record.embd_members) != endpoints:
+            raise ValueError("Megatron embedding group disagrees with the PP endpoints")
+
+
 def _agree_inventory(reports, grid, expert_grid, group_reports, topology, tied, ctx):
     specs = {}
     owners: dict[str, tuple[int, ...] | tuple[tuple[int, int], ...]] = {}
@@ -1524,88 +1924,18 @@ def _agree_inventory(reports, grid, expert_grid, group_reports, topology, tied, 
             raise ValueError(
                 "ranks disagree on the ordered Megatron model layout or DDP sync within a PP stage"
             )
-        local_specs, parameters, local_aliases, layers, embedding_keys, *_ = dense
-        if tied:
-            expected = (
-                {_EMBEDDING} if stage == 0 else {_OUTPUT} if stage == last else set()
-            )
-            if expected != embedding_keys or (
-                expected and _EMBEDDING not in parameters
-            ):
-                raise ValueError(
-                    "Megatron tied embedding owners must be the first and last PP stages"
-                )
-        for index in layers:
-            if index in layer_owners:
-                raise ValueError(
-                    f"Megatron canonical layer {index} has multiple owners"
-                )
-            layer_owners[index] = stage
-        for name, spec in local_specs:
-            if name in aliases or (name in specs and not (tied and name == _EMBEDDING)):
-                raise ValueError(
-                    f"{name}: duplicate Megatron canonical key across PP stages"
-                )
-            if specs.setdefault(name, spec) != spec:
-                raise ValueError(f"{name}: Megatron tied embedding layouts disagree")
-            existing = cast(tuple[int, ...], owners.get(name, ()))
-            owners[name] = (*existing, stage)
-        for name, canonical in local_aliases:
-            if name in specs or name in aliases:
-                raise ValueError(f"{name}: duplicate Megatron alias across PP stages")
-            aliases[name] = canonical
-        coverage = defaultdict(list)
-        reference_paths = None
-        for ep in range(topology.ep_size):
-            expert = reports[expert_grid[stage, ep, 0, 0]][1]
-            if any(
-                reports[expert_grid[stage, ep, t, d]][1] != expert
-                for t, d in product(range(topology.etp_size), range(topology.edp_size))
-            ):
-                raise ValueError(
-                    "ranks disagree on ordered Megatron local_expert_indices or model layout within a PP/EP owner"
-                )
-            expert_specs, _, expert_aliases, _, indices = expert
-            paths = {path: total for path, (_, total) in indices.items()}
-            if reference_paths is not None and paths != reference_paths:
-                raise ValueError("Megatron MoE layer inventory disagrees across EP")
-            reference_paths = paths
-            for path, (local_indices, _) in indices.items():
-                coverage[path].extend(local_indices)
-            for name, spec in expert_specs:
-                if name in specs or name in aliases:
-                    raise ValueError(f"{name}: duplicate Megatron canonical expert key")
-                specs[name] = spec
-                owners[name] = ((stage, ep),)
-            for name, canonical in expert_aliases:
-                if name in specs or name in aliases:
-                    raise ValueError(
-                        f"{name}: duplicate Megatron canonical expert alias"
-                    )
-                aliases[name] = canonical
-        if reference_paths is not None:
-            for path, indices in coverage.items():
-                total = reference_paths[path]
-                if sorted(indices) != list(
-                    range(len(indices) if total is None else total)
-                ):
-                    raise ValueError(
-                        f"{path}: Megatron local_expert_indices must partition global experts"
-                    )
+        _agree_stage_dense(
+            stage, last, tied, dense, specs, owners, aliases, layer_owners
+        )
+        _agree_stage_experts(
+            stage, reports, expert_grid, topology, specs, owners, aliases
+        )
     if set(layer_owners) != set(range(len(layer_owners))):
         raise ValueError(
             "Megatron canonical layer indices must be contiguous from zero"
         )
     if tied:
-        for (p, t, d), rank in grid.items():
-            record = group_reports[rank]
-            if record.embd_members is None:
-                continue
-            endpoints = {group_reports[grid[s, t, d]].global_rank for s in (0, last)}
-            if p not in (0, last) or set(record.embd_members) != endpoints:
-                raise ValueError(
-                    "Megatron embedding group disagrees with the PP endpoints"
-                )
+        _check_tied_embedding_groups(grid, group_reports, last)
 
     meshes: dict[tuple[int, ...] | tuple[tuple[int, int], ...], ComputeMesh] = {
         stages: _tensor_mesh(
@@ -1817,111 +2147,173 @@ def _vocab_model_transfers(key, spec, stages, topology, cells, loading):
         yield from optim._vocab_transfers(key, physical, canonical, loading=loading)
 
 
+def _exchange_one_vocab_key(
+    ctx, transport, key, spec, key_owners, topology, cells, source, target, loading
+):
+    rows = spec.shape[0]
+    start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
+    if _local_vocab_rows(spec, topology.tp_size):
+        if loading:
+            runtime._collective(
+                ctx,
+                lambda: (
+                    target.narrow(0, 0, end - start).copy_(source)
+                    if target is not None
+                    else None
+                ),
+                label="Megatron vocabulary model copy",
+            )
+        return
+    limit = max(1, optim._WINDOW_BUDGET // spec.dtype.itemsize)
+    batches = iter(
+        optim._batches(
+            _vocab_model_transfers(key, spec, key_owners, topology, cells, loading),
+            limit,
+        )
+    )
+
+    def consume(item, payload):
+        assert target is not None
+        dest, indices = _flat_slice(target, item.output_offset, item.count)
+        if indices is None:
+            dest.copy_(payload)
+        else:
+            target[indices] = payload.to(target.device)
+
+    def prepare_round(pending):
+        if pending is not None:
+            optim._unpack_exchange(pending, consume)
+        batch = next(batches, None)
+        if batch is None:
+            return None
+        sends = sum(item.count for item in batch if item.sender == transport.rank)
+        receives = sum(item.count for item in batch if item.receiver == transport.rank)
+        send = torch.empty(sends, dtype=spec.dtype, device=transport.device)
+        receive = torch.empty(receives, dtype=spec.dtype, device=transport.device)
+        return optim._pack_exchange(
+            transport,
+            batch,
+            lambda item: _flat_slice(source, item.input_offset, item.count)[0],
+            send,
+            receive,
+        )
+
+    guard = (
+        torch.cuda.device(transport.device)
+        if transport.device.type == "cuda"
+        else nullcontext()
+    )
+    with guard:
+        _run_vocab_exchange_loop(ctx, transport, prepare_round)
+
+
+def _run_vocab_exchange_loop(ctx, transport, prepare_round):
+    pending = None
+    while True:
+        pending = runtime._collective(
+            ctx,
+            lambda: prepare_round(pending),
+            label="Megatron vocabulary model exchange",
+        )
+        if pending is None:
+            break
+        optim._exchange_packed(transport, pending)
+
+
 @torch.no_grad()
 def _exchange_model_vocab(
     ctx, topology, cells, owners, specs, physical, canonical, *, loading
 ):
     transport = optim._vocab_transport(ctx)
     for key, spec in specs.items():
-        padded = spec.vocab_padded_rows
-        if padded is None:
+        if spec.vocab_padded_rows is None:
             continue
-        rows = spec.shape[0]
-        start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
         source, target = (
             (canonical.get(key), physical.get(key))
             if loading
             else (physical.get(key), canonical.get(key))
         )
-        if _local_vocab_rows(spec, topology.tp_size):
-            if loading:
-                runtime._collective(
-                    ctx,
-                    lambda: (
-                        target.narrow(0, 0, end - start).copy_(source)
-                        if target is not None
-                        else None
-                    ),
-                    label="Megatron vocabulary model copy",
-                )
-            continue
-        limit = max(1, optim._WINDOW_BUDGET // spec.dtype.itemsize)
-        batches = iter(
-            optim._batches(
-                _vocab_model_transfers(
-                    key, spec, owners[key], topology, cells, loading
-                ),
-                limit,
-            )
+        _exchange_one_vocab_key(
+            ctx,
+            transport,
+            key,
+            spec,
+            owners[key],
+            topology,
+            cells,
+            source,
+            target,
+            loading,
         )
-        pending = None
 
-        def consume(item, payload):
-            assert target is not None
-            dest, indices = _flat_slice(target, item.output_offset, item.count)
-            if indices is None:
-                dest.copy_(payload)
-            else:
-                target[indices] = payload.to(target.device)
 
-        def prepare_round():
-            if pending is not None:
-                optim._unpack_exchange(pending, consume)
-            batch = next(batches, None)
-            if batch is None:
-                return None
-            sends = sum(item.count for item in batch if item.sender == transport.rank)
-            receives = sum(
-                item.count for item in batch if item.receiver == transport.rank
-            )
-            send = torch.empty(sends, dtype=spec.dtype, device=transport.device)
-            receive = torch.empty(receives, dtype=spec.dtype, device=transport.device)
-            return optim._pack_exchange(
-                transport,
-                batch,
-                lambda item: _flat_slice(source, item.input_offset, item.count)[0],
-                send,
-                receive,
-            )
-
-        guard = (
-            torch.cuda.device(transport.device)
-            if transport.device.type == "cuda"
-            else nullcontext()
-        )
-        with guard:
-            while True:
-                pending = runtime._collective(
-                    ctx, prepare_round, label="Megatron vocabulary model exchange"
-                )
-                if pending is None:
-                    break
-                optim._exchange_packed(transport, pending)
+def _reserve_file_bytes(fd: int, nbytes: int) -> None:
+    if nbytes <= 0:
+        return
+    fallocate = getattr(os, "posix_fallocate", None)
+    if fallocate is not None:
+        fallocate(fd, 0, nbytes)
+        return
+    remaining = nbytes
+    zeros = b"\x00" * min(remaining, 1024 * 1024)
+    while remaining > 0:
+        chunk = zeros if remaining >= len(zeros) else b"\x00" * remaining
+        written = os.write(fd, chunk)
+        if written <= 0:
+            raise OSError("incomplete write reserving model staging file")
+        remaining -= written
 
 
 def _allocate_spool_tensor(
     path: str, shape: tuple[int, ...], dtype: torch.dtype
 ) -> Tensor:
     numel = prod(shape)
-    nbytes = numel * dtype.itemsize
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        if nbytes > 0:
-            fallocate = getattr(os, "posix_fallocate", None)
-            if fallocate is not None:
-                fallocate(fd, 0, nbytes)
-            else:
-                remaining = nbytes
-                zeros = b"\x00" * min(remaining, 1024 * 1024)
-                while remaining > 0:
-                    chunk = zeros if remaining >= len(zeros) else b"\x00" * remaining
-                    written = os.write(fd, chunk)
-                    if written <= 0:
-                        raise OSError("incomplete write reserving model staging file")
-                    remaining -= written
+        _reserve_file_bytes(fd, numel * dtype.itemsize)
     finally:
         os.close(fd)
     return torch.from_file(path, shared=True, size=numel, dtype=dtype).view(shape)
+
+
+def _merge_gathered_extra(extra_entries, extra_owners, gathered_payloads):
+    payloads = {}
+    for part in gathered_payloads:
+        payloads.update(part)
+    return _encode_extra_objects(extra_entries, extra_owners, payloads)
+
+
+def _make_sync_model(topology, stages_to_sync, chunks, syncs):
+    def sync_model():
+        if topology.pp_rank in stages_to_sync:
+            _sync_parameters(chunks, syncs)
+
+    return sync_model
+
+
+def _alloc_one_vocab_staging(live, spec, topology, *, loading, external):
+    rows, *tail = spec.shape
+    start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
+    if external:
+        return torch.empty((end - start, *tail), dtype=live.dtype, device="meta")
+    if not loading and _local_vocab_rows(spec, topology.tp_size):
+        return live.narrow(0, 0, end - start)
+    return live.new_empty((end - start, *tail))
+
+
+def _alloc_model_spool_tensors(tensors, vocab_staging, spool_root, targets, staging):
+    for index, (key, live) in enumerate(tensors.items()):
+        if key in vocab_staging:
+            continue
+        targets[key] = live
+        staging[key] = _allocate_spool_tensor(
+            f"{spool_root}/{index}", tuple(live.shape), live.dtype
+        )
+
+
+def _pop_staging_tensors(accessor, vocab_staging, model_staging):
+    for key in chain(vocab_staging, model_staging):
+        accessor.tensors.pop(key, None)
 
 
 class MegatronAdapter:
@@ -1992,6 +2384,87 @@ class MegatronAdapter:
             )
         return state
 
+    def _gather_extra_objects(
+        self, ctx, extra_entries, extra_owners, extra_writers, local_raw
+    ):
+        contributed = {
+            (name, digest): local_raw[name]
+            for (name, digest), writer in extra_writers.items()
+            if writer == ctx.rank
+        }
+        gathered_payloads = gather(ctx, contributed)
+        return runtime._collective(
+            ctx,
+            lambda: _merge_gathered_extra(
+                extra_entries, extra_owners, gathered_payloads
+            ),
+            label="Megatron extra state encoding",
+        )
+
+    def _allocate_vocab_staging(self, tensors, specs, topology):
+        vocab_meta = self.vocab_metadata
+        assert vocab_meta is not None
+        self.vocab_staging.update(
+            {
+                key: _alloc_one_vocab_staging(
+                    tensors[key],
+                    specs[key],
+                    topology,
+                    loading=self.loading,
+                    external=self.data_accessor is not None,
+                )
+                for key in vocab_meta["keys"]
+                if key in tensors
+            }
+        )
+        if (
+            self.loading
+            and self.data_accessor is None
+            and self.optimizer is not None
+            and self.optimizer.has_aliased
+        ):
+            self._allocate_model_spool(tensors)
+
+    def _allocate_model_spool(self, tensors):
+        # Keep all model weights intact until the aliased master verdict.
+        # Back non-vocabulary staging with preallocated files to avoid SIGBUS.
+        spool_dir = os.environ.get("GDCP_MEGATRON_SPOOL_DIR") or None
+        self.model_spool = TemporaryDirectory(
+            prefix="gdcp-megatron-model-", dir=spool_dir
+        )
+        _alloc_model_spool_tensors(
+            tensors,
+            self.vocab_staging,
+            self.model_spool.name,
+            self.model_targets,
+            self.model_staging,
+        )
+        assert self.optimizer is not None
+        self.optimizer.model_staging = self.model_staging
+        self.optimizer.vocab_staging = self.vocab_staging
+
+    @torch.no_grad()
+    def _apply_vocab_commit(self, tensors, specs, topology):
+        for key in self.vocab_staging:
+            target = tensors[key]
+            rows = specs[key].shape[0]
+            start = topology.tp_rank * target.shape[0]
+            valid = max(0, min(rows - start, target.shape[0]))
+            target.narrow(0, valid, target.shape[0] - valid).zero_()
+        for key, live in self.model_targets.items():
+            live.copy_(self.model_staging[key])
+
+    def _make_vocab_commit(self, ctx, exchange, tensors, specs, topology):
+        def commit():
+            exchange()
+            runtime._collective(
+                ctx,
+                lambda: self._apply_vocab_commit(tensors, specs, topology),
+                label="Megatron vocabulary model commit",
+            )
+
+        return commit
+
     def _describe_model(self, checkpoint_state, ctx, local):
         chunks, topology, syncs = local
         cells, expert_cells, group_reports = _stage_meshes(ctx, topology)
@@ -2046,26 +2519,14 @@ class MegatronAdapter:
         if self.loading:
             self.te_extra_entries, self.te_extra_owners = extra_entries, extra_owners
         elif extra_writers:
-            contributed = {
-                (name, digest): local_raw[name]
-                for (name, digest), writer in extra_writers.items()
-                if writer == ctx.rank
-            }
-            gathered_payloads = gather(ctx, contributed)
-
-            def encode_extra():
-                payloads = {}
-                for part in gathered_payloads:
-                    payloads.update(part)
-                return _encode_extra_objects(extra_entries, extra_owners, payloads)
-
-            encoded = runtime._collective(
+            self._attach_extra_objects(
+                model_objects,
                 ctx,
-                encode_extra,
-                label="Megatron extra state encoding",
+                extra_entries,
+                extra_owners,
+                extra_writers,
+                local_raw,
             )
-            if encoded:
-                model_objects[_TE_EXTRA] = encoded
         shape_hints = {
             key: "padded vocabulary size changed; use the same padded vocabulary size across TP sizes"
             for key, spec in specs.items()
@@ -2095,15 +2556,7 @@ class MegatronAdapter:
             if any(reports[rank][2]) and not reports[rank][3]
         }
         if stages_to_sync:
-
-            def sync_model():
-                if topology.pp_rank in stages_to_sync:
-                    _sync_parameters(chunks, syncs)
-
-            if self.loading:
-                self.sync_model = sync_model
-            else:
-                runtime._collective(ctx, sync_model, label="Megatron parameter sync")
+            self._configure_sync(ctx, topology, stages_to_sync, chunks, syncs)
 
         if self.vocab_metadata is not None:
             tensors = self._stage_model_vocab(
@@ -2149,101 +2602,63 @@ class MegatronAdapter:
             return [model_component, placeholder]
         return [model_component, self.optimizer.save_component()]
 
+    def _attach_extra_objects(
+        self, model_objects, ctx, extra_entries, extra_owners, extra_writers, local_raw
+    ):
+        encoded = self._gather_extra_objects(
+            ctx, extra_entries, extra_owners, extra_writers, local_raw
+        )
+        if encoded:
+            model_objects[_TE_EXTRA] = encoded
+
+    def _configure_sync(self, ctx, topology, stages_to_sync, chunks, syncs):
+        sync_model = _make_sync_model(topology, stages_to_sync, chunks, syncs)
+        if self.loading:
+            self.sync_model = sync_model
+            return
+        runtime._collective(ctx, sync_model, label="Megatron parameter sync")
+
     def _stage_model_vocab(self, tensors, specs, owners, cells, topology, ctx):
-        vocab_meta = self.vocab_metadata
-        assert vocab_meta is not None
-
-        def allocate():
-            for key in vocab_meta["keys"]:
-                if key not in tensors:
-                    continue
-                live, spec = tensors[key], specs[key]
-                rows, *tail = spec.shape
-                start, end = optim._chunk(rows, topology.tp_size, topology.tp_rank)
-                if self.data_accessor is not None:
-                    staging = torch.empty(
-                        (end - start, *tail), dtype=live.dtype, device="meta"
-                    )
-                elif not self.loading and _local_vocab_rows(spec, topology.tp_size):
-                    staging = live.narrow(0, 0, end - start)
-                else:
-                    staging = live.new_empty((end - start, *tail))
-                self.vocab_staging[key] = staging
-
-            if (
-                self.loading
-                and self.data_accessor is None
-                and self.optimizer is not None
-                and self.optimizer.has_aliased
-            ):
-                # Keep all model weights intact until the aliased master verdict.
-                # Back non-vocabulary staging with preallocated files to avoid SIGBUS.
-                spool_dir = os.environ.get("GDCP_MEGATRON_SPOOL_DIR") or None
-                self.model_spool = TemporaryDirectory(
-                    prefix="gdcp-megatron-model-", dir=spool_dir
-                )
-                for index, (key, live) in enumerate(tensors.items()):
-                    if key in self.vocab_staging:
-                        continue
-                    self.model_targets[key] = live
-                    self.model_staging[key] = _allocate_spool_tensor(
-                        f"{self.model_spool.name}/{index}",
-                        tuple(live.shape),
-                        live.dtype,
-                    )
-                self.optimizer.model_staging = self.model_staging
-                self.optimizer.vocab_staging = self.vocab_staging
-
-        runtime._collective(ctx, allocate, label="Megatron vocabulary model staging")
+        runtime._collective(
+            ctx,
+            lambda: self._allocate_vocab_staging(tensors, specs, topology),
+            label="Megatron vocabulary model staging",
+        )
         if self.data_accessor is None:
-            exchange = partial(
-                _exchange_model_vocab,
-                ctx,
-                topology,
-                cells,
-                owners,
-                specs,
-                tensors,
-                self.vocab_staging,
-                loading=self.loading,
-            )
-            if self.loading:
-
-                def commit():
-                    exchange()
-
-                    def apply():
-                        with torch.no_grad():
-                            for key in self.vocab_staging:
-                                target = tensors[key]
-                                rows = specs[key].shape[0]
-                                start = topology.tp_rank * target.shape[0]
-                                valid = max(0, min(rows - start, target.shape[0]))
-                                target.narrow(0, valid, target.shape[0] - valid).zero_()
-                            for key, live in self.model_targets.items():
-                                live.copy_(self.model_staging[key])
-
-                    runtime._collective(
-                        ctx, apply, label="Megatron vocabulary model commit"
-                    )
-
-                self.commit_vocab = commit
-            else:
-                exchange()
+            self._schedule_vocab_exchange(ctx, topology, cells, owners, specs, tensors)
         return runtime._collective(
             ctx,
             lambda: tensors | self.vocab_staging | self.model_staging,
             label="Megatron vocabulary inventory merge",
         )
 
+    def _schedule_vocab_exchange(self, ctx, topology, cells, owners, specs, tensors):
+        exchange = partial(
+            _exchange_model_vocab,
+            ctx,
+            topology,
+            cells,
+            owners,
+            specs,
+            tensors,
+            self.vocab_staging,
+            loading=self.loading,
+        )
+        if self.loading:
+            self.commit_vocab = self._make_vocab_commit(
+                ctx, exchange, tensors, specs, topology
+            )
+            return
+        exchange()
+
     def validate_vocab(self, model_objects):
         version = model_objects.get("_gdcp_megatron_model")
         requested = self.unpadded_vocab_size
+        if version == 1 and requested is not None:
+            raise ValueError(
+                "Megatron checkpoint was saved without unpadded_vocab_size"
+            )
         if version == 1:
-            if requested is not None:
-                raise ValueError(
-                    "Megatron checkpoint was saved without unpadded_vocab_size"
-                )
             return
         if type(version) is not int or version != 2:
             raise ValueError(
@@ -2270,8 +2685,9 @@ class MegatronAdapter:
         self.commit_vocab = None
         if self.staging_accessor is not None:
             # The source mapping and the accessor request share this inventory.
-            for key in chain(self.vocab_staging, self.model_staging):
-                self.staging_accessor.tensors.pop(key, None)
+            _pop_staging_tensors(
+                self.staging_accessor, self.vocab_staging, self.model_staging
+            )
             self.staging_accessor = None
         self.vocab_staging.clear()
         self.model_staging.clear()
@@ -2369,6 +2785,169 @@ def save_checkpoint(
     )
 
 
+def _read_component_objects(selected, component_name, entry):
+    if entry is None or entry["objects"] is None:
+        return {}
+    filename = entry["objects"]
+    runtime.desc._safe_relative(filename)
+    return runtime.desc.read_objects(
+        runtime._hdfs.local_file(selected / component_name / filename)
+    )
+
+
+def _hf_optimizer_summary(selected, objects, opt_tensors):
+    headers = runtime.hf.read_headers(selected)
+    keys = (
+        opt_tensors
+        if opt_tensors is not None
+        else {key for key in headers if key.startswith("optimizer.")}
+    )
+    return {
+        "order": [
+            [key, headers[key]["shape"], headers[key]["dtype"]]
+            for key in sorted(keys)
+            if key in headers
+        ],
+        "inventory": sorted(opt_tensors) if opt_tensors is not None else None,
+        "objects": objects.get("optimizer"),
+    }
+
+
+def _load_agreement_digest(selected, dispatch, state, adapter):
+    want_optimizer = any(c.name == "optimizer" for c in state.components)
+    if dispatch == "hf":
+        objects, opt_tensors = runtime.hf._load_objects(selected, {"model"})
+        model_objects = objects.get("model", {})
+        opt_summary = (
+            _hf_optimizer_summary(selected, objects, opt_tensors)
+            if want_optimizer and "optimizer" in objects
+            else None
+        )
+    else:
+        manifest = runtime.desc.read_manifest(selected, _validate_components=False)
+        model_objects = _read_component_objects(
+            selected, "model", manifest.components.get("model")
+        )
+        if _TE_EXTRA in model_objects:
+            state.components[0].objects[_TE_EXTRA] = None
+        opt_entry = manifest.components.get("optimizer") if want_optimizer else None
+        opt_summary = None
+        if opt_entry is not None:
+            opt_summary = {
+                "order": [
+                    [t["id"], t["shape"], t["dtype"]] for t in opt_entry["tensors"]
+                ],
+                "objects": _read_component_objects(selected, "optimizer", opt_entry),
+            }
+    runtime.core._validate_load_call(lambda: adapter.validate_vocab(model_objects))
+    if not want_optimizer or opt_summary is None:
+        return None
+    return sha256(runtime.desc.json_bytes(opt_summary)).hexdigest()
+
+
+def _dispatch_load(
+    selected, options, state, ctx, preflight, validate_groups, common_only
+):
+    if options["dispatch"] == "hf":
+        return runtime.hf._load_agreed(
+            selected,
+            state,
+            ctx,
+            preflight=preflight,
+            validate_groups=validate_groups,
+            optional_rank_state=common_only,
+        )
+    backend = None
+    if options["dispatch"] == "dcp":
+        from .dcp import DcpBackend
+
+        backend = DcpBackend()
+    return runtime.core._load_agreed(
+        selected,
+        state,
+        ctx,
+        backend=backend,
+        preflight=preflight,
+        validate_groups=validate_groups,
+        optional_rank_state=common_only,
+    )
+
+
+def _run_megatron_load(
+    root,
+    checkpoint_state,
+    adapter,
+    ctx,
+    common_only,
+    data_accessor,
+    collective_fn,
+    finish_fn,
+):
+    state = collective_fn(ctx, lambda: adapter.describe(checkpoint_state, ctx))
+    validate_groups = adapter.optimizer_validator(checkpoint_state, state, ctx)
+
+    def preflight(objects):
+        runtime._collective(
+            ctx,
+            lambda: adapter.prepare_restore(checkpoint_state, objects),
+            label="Megatron model checkpoint metadata",
+        )
+        if adapter.sync_model is not None and adapter.model_spool is None:
+            runtime._collective(
+                ctx, adapter.sync_model, label="Megatron parameter sync"
+            )
+        return adapter.prepare_rank_state
+
+    def load_options(local):
+        options = runtime._load_agreement_options(
+            local,
+            state,
+            preflight,
+            validate_groups,
+            common_only,
+            data_accessor is not None,
+            allow_native_formats=False,
+        )
+        if not state.components:
+            return options
+        selected = local / options.get("generation", "")
+        schedule_digest = _load_agreement_digest(
+            selected, options["dispatch"], state, adapter
+        )
+        if schedule_digest is not None:
+            options["megatron_optimizer_schedule"] = schedule_digest
+        return options
+
+    with ExitStack() as stack:
+        local, options = runtime._unwrap(
+            runtime.core._read_agreement(
+                stack,
+                root,
+                state,
+                ctx,
+                load_options,
+                latest=True,
+                allow_native_formats=False,
+            )
+        )
+        selected = local / options.get("generation", "")
+        result = _dispatch_load(
+            selected, options, state, ctx, preflight, validate_groups, common_only
+        )
+    runtime._unwrap(result)
+    collective_fn(ctx, lambda: finish_fn(state))
+    if adapter.sync_model is not None and adapter.model_spool is not None:
+        runtime._collective(ctx, adapter.sync_model, label="Megatron parameter sync")
+    if adapter.commit_vocab is not None:
+        adapter.commit_vocab()
+        runtime._collective(
+            ctx,
+            adapter.release_model_staging,
+            label="Megatron vocabulary staging cleanup",
+        )
+    collective_fn(ctx, lambda: adapter.restore(checkpoint_state, state))
+
+
 def load_checkpoint(
     path,
     checkpoint_state,
@@ -2397,106 +2976,15 @@ def load_checkpoint(
 
     root = collective_fn(ctx, prepare_target)
     try:
-        state = collective_fn(ctx, lambda: adapter.describe(checkpoint_state, ctx))
-        validate_groups = adapter.optimizer_validator(checkpoint_state, state, ctx)
-
-        def preflight(objects):
-            runtime._collective(
-                ctx,
-                lambda: adapter.prepare_restore(checkpoint_state, objects),
-                label="Megatron model checkpoint metadata",
-            )
-            if adapter.sync_model is not None and adapter.model_spool is None:
-                runtime._collective(
-                    ctx, adapter.sync_model, label="Megatron parameter sync"
-                )
-            return adapter.prepare_rank_state
-
-        def load_options(local):
-            options = runtime._load_agreement_options(
-                local,
-                state,
-                preflight,
-                validate_groups,
-                common_only,
-                data_accessor is not None,
-                allow_native_formats=False,
-            )
-            if state.components:
-                selected = local / options.get("generation", "")
-                if options["dispatch"] == "hf":
-                    objects, _ = runtime.hf._load_objects(selected, {"model"})
-                    model_objects = objects.get("model", {})
-                else:
-                    # Manifest formats compare exact object keys before preflight.
-                    manifest = runtime.desc.read_manifest(
-                        selected, _validate_components=False
-                    )
-                    model = manifest.components.get("model")
-                    model_objects = {}
-                    if model is not None and model["objects"] is not None:
-                        filename = model["objects"]
-                        runtime.desc._safe_relative(filename)
-                        model_objects = runtime.desc.read_objects(
-                            runtime._hdfs.local_file(selected / "model" / filename)
-                        )
-                        if _TE_EXTRA in model_objects:
-                            state.components[0].objects[_TE_EXTRA] = None
-                runtime.core._validate_load_call(
-                    lambda: adapter.validate_vocab(model_objects)
-                )
-            return options
-
-        with ExitStack() as stack:
-            local, options = runtime._unwrap(
-                runtime.core._read_agreement(
-                    stack,
-                    root,
-                    state,
-                    ctx,
-                    load_options,
-                    latest=True,
-                    allow_native_formats=False,
-                )
-            )
-            selected = local / options.get("generation", "")
-            if options["dispatch"] == "hf":
-                result = runtime.hf._load_agreed(
-                    selected,
-                    state,
-                    ctx,
-                    preflight=preflight,
-                    validate_groups=validate_groups,
-                    optional_rank_state=common_only,
-                )
-            else:
-                backend = None
-                if options["dispatch"] == "dcp":
-                    from .dcp import DcpBackend
-
-                    backend = DcpBackend()
-                result = runtime.core._load_agreed(
-                    selected,
-                    state,
-                    ctx,
-                    backend=backend,
-                    preflight=preflight,
-                    validate_groups=validate_groups,
-                    optional_rank_state=common_only,
-                )
-        runtime._unwrap(result)
-        collective_fn(ctx, lambda: finish_fn(state))
-        if adapter.sync_model is not None and adapter.model_spool is not None:
-            runtime._collective(
-                ctx, adapter.sync_model, label="Megatron parameter sync"
-            )
-        if adapter.commit_vocab is not None:
-            adapter.commit_vocab()
-            runtime._collective(
-                ctx,
-                adapter.release_model_staging,
-                label="Megatron vocabulary staging cleanup",
-            )
-        collective_fn(ctx, lambda: adapter.restore(checkpoint_state, state))
+        _run_megatron_load(
+            root,
+            checkpoint_state,
+            adapter,
+            ctx,
+            common_only,
+            data_accessor,
+            collective_fn,
+            finish_fn,
+        )
     finally:
         adapter.release_model_staging()
