@@ -1,6 +1,7 @@
 """Distributed torchrun worker for the GDCP FSDP2 acceptance suite."""
 
 import argparse
+import gc
 import io
 import json
 import logging
@@ -581,6 +582,7 @@ def main():
     try:
         globals()[args.action](args)
     finally:
+        gc.collect()
         destroy_process_group()
 
 

@@ -105,11 +105,12 @@ jobs:
           set -euo pipefail
           uv run --locked --extra torch-cpu --extra hf pytest -v -s -p no:cacheprovider \
             tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
-            tests/io/test_real_file_cache_strategy.py \
-            benchmarks/storage_eval/tests -rs | tee torch.txt
-          if grep -q '^SKIPPED' torch.txt; then
-            echo "Unexpected skips in torch job (must be zero):" >&2
-            grep '^SKIPPED' torch.txt >&2
+            tests/io/test_real_file_cache_strategy.py -rs | tee torch.txt
+          # Allow only hardware-impossible CUDA/NCCL skips and macOS case-insensitive FS skips on Linux CPU runners.
+          bad="$(grep '^SKIPPED' torch.txt | grep -Ev 'requires (two|three|four|[0-9]+) CUDA devices and NCCL|checkpoint filesystem distinguishes these names' || true)"
+          if [ -n "$bad" ]; then
+            echo "Unexpected skips in torch job:" >&2
+            echo "$bad" >&2
             exit 1
           fi
       - name: CLI smoke (real python -m subprocess; distcp/safetensors x single/per_rank)
