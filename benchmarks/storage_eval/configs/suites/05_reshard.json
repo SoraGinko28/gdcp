@@ -1,0 +1,502 @@
+{
+  "name": "reshard",
+  "defaults": {
+    "category": "reshard",
+    "pattern": "prng",
+    "sink": "check"
+  },
+  "cases": [
+    {
+      "case_id": "reshard-tiny-w4-safetensors",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w4-dcp",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w4-hf",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w4-safetensors",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w4-dcp",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w4-hf",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w8-safetensors",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w8-dcp",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w8-hf",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w8-safetensors",
+      "model": "kimi-k2-tiny",
+      "ranks": 8,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w8-dcp",
+      "model": "kimi-k2-tiny",
+      "ranks": 8,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w8-hf",
+      "model": "kimi-k2-tiny",
+      "ranks": 8,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w6",
+          "ranks": 6
+        },
+        {
+          "name": "fsdp-w4",
+          "ranks": 4
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 8,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 8,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w64-safetensors",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w64-dcp",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tiny-w64-hf",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w64-safetensors",
+      "model": "kimi-k2-tiny",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w64-dcp",
+      "model": "kimi-k2-tiny",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-kimi-k2-tiny-w64-hf",
+      "model": "kimi-k2-tiny",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w48",
+          "ranks": 48
+        },
+        {
+          "name": "fsdp-w32",
+          "ranks": 32
+        },
+        {
+          "name": "hsdp-same-world",
+          "ranks": 64,
+          "layout": "hsdp"
+        },
+        {
+          "name": "hsdp-tp-same-world",
+          "ranks": 64,
+          "layout": "hsdp-tp-mixed"
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tp2-to-tp4-safetensors",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "safetensors",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "tp4",
+          "ranks": 8,
+          "layout": "dp-tp-mixed",
+          "tp": 4
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tp2-to-tp4-dcp",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "dcp",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "tp4",
+          "ranks": 8,
+          "layout": "dp-tp-mixed",
+          "tp": 4
+        }
+      ]
+    },
+    {
+      "case_id": "reshard-tp2-to-tp4-hf",
+      "model": "tiny",
+      "ranks": 8,
+      "checkpoint_format": "hf",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "tp4",
+          "ranks": 8,
+          "layout": "dp-tp-mixed",
+          "tp": 4
+        }
+      ]
+    }
+  ]
+}

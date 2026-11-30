@@ -1,0 +1,63 @@
+{
+  "name": "example-4node",
+  "description": "Template 4-node shared-filesystem cluster inventory (replace placeholder hosts, IPs, mount, and Python path)",
+  "entry_hosts": [
+    "entry-01.example.internal"
+  ],
+  "default_entry_host": "entry-01.example.internal",
+  "entry_user": "root",
+  "auth_mode": "ssh-to-entry-host + key-from-host-to-node",
+  "ssh_config": "/etc/ssh/cluster_ssh_config",
+  "master_addr": "10.0.0.1",
+  "mount": "/mnt/shared-fs",
+  "forbidden_mount_paths": [
+    "checkpoints",
+    "reserved-*"
+  ],
+  "guards": {
+    "max_vm_pss_gib": 100,
+    "min_vm_mem_available_gib": 8
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "host": "group-a",
+      "ssh_target": "node-a-01",
+      "address": "10.0.0.1",
+      "interface": "eth1",
+      "local_ranks": 8,
+      "mount": "/mnt/shared-fs",
+      "python": "/opt/gdcp-env/venv/bin/python"
+    },
+    {
+      "id": 2,
+      "host": "group-a",
+      "ssh_target": "node-a-02",
+      "address": "10.0.0.2",
+      "interface": "eth1",
+      "local_ranks": 8,
+      "mount": "/mnt/shared-fs",
+      "python": "/opt/gdcp-env/venv/bin/python"
+    },
+    {
+      "id": 3,
+      "host": "group-a",
+      "ssh_target": "node-a-03",
+      "address": "10.0.0.3",
+      "interface": "eth1",
+      "local_ranks": 8,
+      "mount": "/mnt/shared-fs",
+      "python": "/opt/gdcp-env/venv/bin/python"
+    },
+    {
+      "id": 4,
+      "host": "group-a",
+      "ssh_target": "node-a-04",
+      "address": "10.0.0.4",
+      "interface": "eth1",
+      "local_ranks": 8,
+      "mount": "/mnt/shared-fs",
+      "python": "/opt/gdcp-env/venv/bin/python"
+    }
+  ]
+}

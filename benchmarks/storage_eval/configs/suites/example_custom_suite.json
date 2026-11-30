@@ -1,0 +1,58 @@
+{
+  "description": "Example custom storage evaluation suite demonstrating Model, Parallelism, and Reshard scaling",
+  "cases": [
+    {
+      "case_id": "custom_dense_param_override_dcp",
+      "category": "custom",
+      "model": "7b",
+      "num_layers": 4,
+      "tie_word_embeddings": true,
+      "ranks": 4,
+      "layout": "dp-tp-mixed",
+      "dp_shard": 2,
+      "tp": 2,
+      "checkpoint_format": "dcp",
+      "state": "adamw-master",
+      "description": "Parametric 4-layer tied Qwen2-7B slice on 2x2 DPxTP"
+    },
+    {
+      "case_id": "custom_moe_param_experts_safetensors",
+      "category": "custom",
+      "model": "kimi-k2-2l",
+      "num_experts": 32,
+      "ranks": 4,
+      "layout": "hsdp",
+      "dp_replicate": 2,
+      "dp_shard": 2,
+      "checkpoint_format": "safetensors",
+      "state": "adamw",
+      "description": "Parametric Kimi-K2 MoE with 32 routed experts on 2x2 HSDP"
+    },
+    {
+      "case_id": "custom_reshard_fsdp_to_hsdp_tp_hf",
+      "category": "reshard",
+      "model": "tiny",
+      "ranks": 4,
+      "layout": "fsdp",
+      "checkpoint_format": "hf",
+      "state": "adamw-master",
+      "sink": "check",
+      "reshard_targets": [
+        {
+          "name": "hsdp-tp-2x1x2",
+          "ranks": 4,
+          "layout": "hsdp-tp-mixed",
+          "dp_replicate": 2,
+          "dp_shard": 1,
+          "tp": 2
+        },
+        {
+          "name": "fsdp-w3-uneven",
+          "ranks": 3,
+          "layout": "fsdp"
+        }
+      ],
+      "description": "HF format cross-layout and uneven cross-world reshard with byte check"
+    }
+  ]
+}

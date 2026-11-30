@@ -37,16 +37,17 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
       - name: Format
-        run: uv run --locked ruff format --check gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked ruff format --check gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Lint
-        run: uv run --locked ruff check --no-cache gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked ruff check --no-cache gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Compile
-        run: uv run --locked python -m compileall -q gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked python -m compileall -q gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Pure core + IO tests (no torch; zero skip)
         # Real DCP cache cases run in the torch job, with the same zero-skip gate.
         run: |
           set -euo pipefail
           uv run --locked pytest -v -p no:cacheprovider tests/core tests/io tests/gdcp/test_state.py tests/gdcp/test_core.py tests/gdcp/test_api.py \
+            benchmarks/storage_eval/tests/test_cluster_controller.py \
             --ignore=tests/io/test_real_file_cache_strategy.py -rs | tee no_torch.txt
           bad="$(grep '^SKIPPED' no_torch.txt || true)"
           if [ -n "$bad" ]; then
@@ -104,7 +105,8 @@ jobs:
           set -euo pipefail
           uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
             tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
-            tests/io/test_real_file_cache_strategy.py -rs | tee torch.txt
+            tests/io/test_real_file_cache_strategy.py \
+            benchmarks/storage_eval/tests -rs | tee torch.txt
           if grep -q '^SKIPPED' torch.txt; then
             echo "Unexpected skips in torch job (must be zero):" >&2
             grep '^SKIPPED' torch.txt >&2
