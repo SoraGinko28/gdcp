@@ -44,7 +44,8 @@ def _worker(rank, init_file, root, op):
 
 
 def _spawn(root, op):
-    init_file = Path(root) / "init"
+    init_file = Path(root) / f"init.{op}"
+    init_file.unlink(missing_ok=True)
     init_file.touch()
     ctx = mp.get_context("spawn")
     procs = [

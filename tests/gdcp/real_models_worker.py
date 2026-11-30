@@ -1,7 +1,9 @@
 """Batch tiny real-architecture checks into a few CPU/Gloo launches."""
 
 import argparse
+import gc
 import json
+import shutil
 from pathlib import Path
 
 from torch.distributed import barrier, destroy_process_group, get_rank
@@ -24,8 +26,20 @@ def _files(root):
     }
 
 
+def _guard_save_disk(path, needed):
+    iobench = Path("/data00/iobench")
+    resolved = Path(path).resolve()
+    if iobench.is_dir() and resolved.is_relative_to(iobench.resolve()):
+        disk_guard(needed + 2_000_000_000)
+        return
+    probe = resolved.parent
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    assert shutil.disk_usage(probe).free > needed
+
+
 def _save(path, state, info, fmt):
-    disk_guard(info["nominal_state_bytes"] + 2_000_000_000)
+    _guard_save_disk(path, info["nominal_state_bytes"])
     return timed(
         lambda: FSDP2Checkpointer.save(
             path,
@@ -187,7 +201,9 @@ def main():
     init_process_group("gloo")
     try:
         _run(args, get_rank(), get_world_size())
+        barrier()
     finally:
+        gc.collect()
         destroy_process_group()
 
 

@@ -37,16 +37,17 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
       - name: Format
-        run: uv run --locked ruff format --check gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked ruff format --check gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Lint
-        run: uv run --locked ruff check --no-cache gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked ruff check --no-cache gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Compile
-        run: uv run --locked python -m compileall -q gdtensor gdtensor_conn gdcp tests
+        run: uv run --locked python -m compileall -q gdtensor gdtensor_conn gdcp tests benchmarks
       - name: Pure core + IO tests (no torch; zero skip)
         # Real DCP cache cases run in the torch job, with the same zero-skip gate.
         run: |
           set -euo pipefail
           uv run --locked pytest -v -p no:cacheprovider tests/core tests/io tests/gdcp/test_state.py tests/gdcp/test_core.py tests/gdcp/test_api.py \
+            benchmarks/storage_eval/tests/test_cluster_controller.py \
             --ignore=tests/io/test_real_file_cache_strategy.py -rs | tee no_torch.txt
           bad="$(grep '^SKIPPED' no_torch.txt || true)"
           if [ -n "$bad" ]; then
@@ -90,30 +91,32 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install locked CPU torch dependencies
-        run: uv sync --locked --extra torch-cpu
+        run: uv sync --locked --extra torch-cpu --extra hf
       - name: Type check (ty)
         run: |
-          uv run --locked --extra torch-cpu ty check --error-on-warning
-          uv run --locked --extra torch-cpu ty check --error-on-warning gdcp
+          uv run --locked --extra torch-cpu --extra hf ty check --error-on-warning
+          uv run --locked --extra torch-cpu --extra hf ty check --error-on-warning gdcp
       - name: Type check (Pyrefly)
         run: |
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn gdcp
+          uv run --locked --extra torch-cpu --extra hf pyrefly check --min-severity=warn
+          uv run --locked --extra torch-cpu --extra hf pyrefly check --min-severity=warn gdcp
       - name: Bridge, LAWA, sim DCP and checkpoint distcp (zero skip)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+          uv run --locked --extra torch-cpu --extra hf pytest -v -s -p no:cacheprovider \
             tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
             tests/io/test_real_file_cache_strategy.py -rs | tee torch.txt
-          if grep -q '^SKIPPED' torch.txt; then
-            echo "Unexpected skips in torch job (must be zero):" >&2
-            grep '^SKIPPED' torch.txt >&2
+          # Allow only hardware-impossible CUDA/NCCL skips and macOS case-insensitive FS skips on Linux CPU runners.
+          bad="$(grep '^SKIPPED' torch.txt | grep -Ev 'requires (two|three|four|[0-9]+) CUDA devices and NCCL|checkpoint filesystem distinguishes these names' || true)"
+          if [ -n "$bad" ]; then
+            echo "Unexpected skips in torch job:" >&2
+            echo "$bad" >&2
             exit 1
           fi
       - name: CLI smoke (real python -m subprocess; distcp/safetensors x single/per_rank)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+          uv run --locked --extra torch-cpu --extra hf pytest -v -s -p no:cacheprovider \
             tests/sim/test_cli_smoke.py -rs | tee cli.txt
           if grep -q '^SKIPPED' cli.txt; then
             echo "CLI smoke was skipped (torch must import; only torch importorskip is legal):" >&2
@@ -125,7 +128,35 @@ jobs:
             exit 1
           fi
       - name: "Behavioral mutations (torch: DCP contiguous-guard)"
-        run: uv run --locked --extra torch-cpu python tests/mutation_check.py --group torch
+        run: uv run --locked --extra torch-cpu --extra hf python tests/mutation_check.py --group torch
+
+  storage-eval:
+    name: Storage eval suite (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.9.24"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install locked CPU torch dependencies
+        run: uv sync --locked --extra torch-cpu
+      - name: Type check storage eval (ty)
+        run: uv run --locked --extra torch-cpu ty check --error-on-warning benchmarks
+      - name: Type check storage eval (Pyrefly)
+        run: uv run --locked --extra torch-cpu pyrefly check --min-severity=warn benchmarks
+      - name: Storage eval suite tests (zero skip)
+        run: |
+          set -euo pipefail
+          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+            benchmarks/storage_eval/tests -rs | tee storage_eval.txt
+          if grep -q '^SKIPPED' storage_eval.txt; then
+            echo "Unexpected skips in storage-eval job (must be zero):" >&2
+            grep '^SKIPPED' storage_eval.txt >&2
+            exit 1
+          fi
 
   formal:
     name: Formal proofs (Lean v4.34.0 + TLC v1.8.0)
@@ -144,7 +175,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [checks, torch, formal]
+    needs: [checks, torch, storage-eval, formal]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -152,8 +183,10 @@ jobs:
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           TORCH_RESULT: ${{ needs.torch.result }}
+          STORAGE_EVAL_RESULT: ${{ needs.storage-eval.result }}
           FORMAL_RESULT: ${{ needs.formal.result }}
         run: |
           test "$CHECKS_RESULT" = success
           test "$TORCH_RESULT" = success
+          test "$STORAGE_EVAL_RESULT" = success
           test "$FORMAL_RESULT" = success

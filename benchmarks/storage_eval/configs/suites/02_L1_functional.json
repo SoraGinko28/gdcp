@@ -1,0 +1,152 @@
+{
+  "name": "L1-functional",
+  "defaults": {
+    "category": "L1-functional",
+    "pattern": "prng",
+    "state": "adamw-master",
+    "sink": "check"
+  },
+  "cases": [
+    {
+      "case_id": "l1-tiny-safetensors",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-tiny-dcp",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "dcp",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-tiny-hf",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "hf",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-kimi-k2-tiny-safetensors",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-kimi-k2-tiny-dcp",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "dcp",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-kimi-k2-tiny-hf",
+      "model": "kimi-k2-tiny",
+      "ranks": 4,
+      "checkpoint_format": "hf",
+      "layout": "dp-tp-mixed",
+      "tp": 2,
+      "reshard_targets": [
+        {
+          "name": "hsdp-w4",
+          "ranks": 4,
+          "layout": "hsdp"
+        },
+        {
+          "name": "fsdp-w3",
+          "ranks": 3
+        }
+      ]
+    },
+    {
+      "case_id": "l1-model",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "state": "model",
+      "layout": "placement",
+      "placement_policy": "mixed-o-proj"
+    },
+    {
+      "case_id": "l1-sgd",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "state": "sgd",
+      "layout": "placement",
+      "placement_policy": "mixed-o-proj"
+    },
+    {
+      "case_id": "l1-flat",
+      "model": "tiny",
+      "ranks": 4,
+      "checkpoint_format": "safetensors",
+      "state": "flat",
+      "layout": "placement",
+      "placement_policy": "mixed-o-proj"
+    }
+  ]
+}

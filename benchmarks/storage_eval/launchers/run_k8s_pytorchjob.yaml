@@ -1,0 +1,107 @@
+# Kubernetes PyTorchJob template for multi-node GDCP meta-device storage evaluation.
+# Mounts local emptyDir for benchmark logs/cache and a PVC for the filesystem under test.
+apiVersion: kubeflow.org/v1
+kind: PyTorchJob
+metadata:
+  name: gdcp-storage-eval
+spec:
+  nprocPerNode: "8"
+  pytorchReplicaSpecs:
+    Master:
+      replicas: 1
+      template:
+        spec:
+          containers:
+            - name: pytorch
+              image: YOUR_IMAGE_WITH_TORCH_AND_GDCP
+              env:
+                - name: PYTHONPATH
+                  value: "/workspace/gdcp"
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: GLOO_SOCKET_IFNAME
+                  value: "eth0"
+              command:
+                - python3
+                - -m
+                - torch.distributed.run
+                - --nnodes=4
+                - --node-rank=$(RANK)
+                - --nproc-per-node=8
+                - --master-addr=$(MASTER_ADDR)
+                - --master-port=$(MASTER_PORT)
+                - -m
+                - benchmarks.storage_eval.run
+                - --implementation=gdcp
+                - --launcher=env
+                - --config=32b
+                - --layout=hsdp-tp-mixed
+                - --mesh=2x8x2
+                - --checkpoint-format=dcp
+                - --state=adamw-master
+                - --checkpoint-root=/mnt/target-fs/gdcp-eval-k8s
+                - --output=/tmp/gdcp-eval-out
+              volumeMounts:
+                - name: target-fs
+                  mountPath: /mnt/target-fs
+                - name: local-scratch
+                  mountPath: /tmp
+          volumes:
+            - name: target-fs
+              persistentVolumeClaim:
+                claimName: TARGET_STORAGE_PVC
+            - name: local-scratch
+              emptyDir: {}
+    Worker:
+      replicas: 3
+      template:
+        spec:
+          containers:
+            - name: pytorch
+              image: YOUR_IMAGE_WITH_TORCH_AND_GDCP
+              env:
+                - name: PYTHONPATH
+                  value: "/workspace/gdcp"
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: GLOO_SOCKET_IFNAME
+                  value: "eth0"
+              command:
+                - python3
+                - -m
+                - torch.distributed.run
+                - --nnodes=4
+                - --node-rank=$(RANK)
+                - --nproc-per-node=8
+                - --master-addr=$(MASTER_ADDR)
+                - --master-port=$(MASTER_PORT)
+                - -m
+                - benchmarks.storage_eval.run
+                - --implementation=gdcp
+                - --launcher=env
+                - --config=32b
+                - --layout=hsdp-tp-mixed
+                - --mesh=2x8x2
+                - --checkpoint-format=dcp
+                - --state=adamw-master
+                - --checkpoint-root=/mnt/target-fs/gdcp-eval-k8s
+                - --output=/tmp/gdcp-eval-out
+              volumeMounts:
+                - name: target-fs
+                  mountPath: /mnt/target-fs
+                - name: local-scratch
+                  mountPath: /tmp
+          volumes:
+            - name: target-fs
+              persistentVolumeClaim:
+                claimName: TARGET_STORAGE_PVC
+            - name: local-scratch
+              emptyDir: {}

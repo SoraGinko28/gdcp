@@ -1,0 +1,413 @@
+{
+  "name": "L2-benchmark",
+  "defaults": {
+    "category": "L2-benchmark",
+    "pattern": "prng"
+  },
+  "cases": [
+    {
+      "case_id": "l2-model-1b-safetensors",
+      "model": "1b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-1b-dcp",
+      "model": "1b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-1b-hf",
+      "model": "1b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-3b-safetensors",
+      "model": "3b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-3b-dcp",
+      "model": "3b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-3b-hf",
+      "model": "3b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-7b-safetensors",
+      "model": "7b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-7b-dcp",
+      "model": "7b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-7b-hf",
+      "model": "7b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-8b-safetensors",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-8b-dcp",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-8b-hf",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-14b-safetensors",
+      "model": "14b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-14b-dcp",
+      "model": "14b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-14b-hf",
+      "model": "14b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-32b-safetensors",
+      "model": "32b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-32b-dcp",
+      "model": "32b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-32b-hf",
+      "model": "32b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-70b-safetensors",
+      "model": "70b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-70b-dcp",
+      "model": "70b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-70b-hf",
+      "model": "70b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-2l-safetensors",
+      "model": "kimi-k2-2l",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-2l-dcp",
+      "model": "kimi-k2-2l",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-2l-hf",
+      "model": "kimi-k2-2l",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-4l-safetensors",
+      "model": "kimi-k2-4l",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-4l-dcp",
+      "model": "kimi-k2-4l",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-model-kimi-k2-4l-hf",
+      "model": "kimi-k2-4l",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-cluster-w4-safetensors",
+      "model": "8b",
+      "ranks": 4,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-cluster-w4-dcp",
+      "model": "8b",
+      "ranks": 4,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-cluster-w4-hf",
+      "model": "8b",
+      "ranks": 4,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-cluster-w8-safetensors",
+      "model": "8b",
+      "ranks": 8,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-cluster-w8-dcp",
+      "model": "8b",
+      "ranks": 8,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-cluster-w8-hf",
+      "model": "8b",
+      "ranks": 8,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-cluster-w16-safetensors",
+      "model": "8b",
+      "ranks": 16,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-cluster-w16-dcp",
+      "model": "8b",
+      "ranks": 16,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-cluster-w16-hf",
+      "model": "8b",
+      "ranks": 16,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-cluster-w32-safetensors",
+      "model": "8b",
+      "ranks": 32,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-cluster-w32-dcp",
+      "model": "8b",
+      "ranks": 32,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-cluster-w32-hf",
+      "model": "8b",
+      "ranks": 32,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-cluster-w48-safetensors",
+      "model": "8b",
+      "ranks": 48,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l2-cluster-w48-dcp",
+      "model": "8b",
+      "ranks": 48,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l2-cluster-w48-hf",
+      "model": "8b",
+      "ranks": 48,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l2-layout-hsdp-safetensors",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "layout": "hsdp"
+    },
+    {
+      "case_id": "l2-layout-hsdp-dcp",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "layout": "hsdp"
+    },
+    {
+      "case_id": "l2-layout-hsdp-hf",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "layout": "hsdp"
+    },
+    {
+      "case_id": "l2-layout-dp-tp-mixed-safetensors",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "layout": "dp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-dp-tp-mixed-dcp",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "layout": "dp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-dp-tp-mixed-hf",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "layout": "dp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-hsdp-tp-mixed-safetensors",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "layout": "hsdp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-hsdp-tp-mixed-dcp",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "layout": "hsdp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-hsdp-tp-mixed-hf",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "layout": "hsdp-tp-mixed"
+    },
+    {
+      "case_id": "l2-layout-placement-safetensors",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "layout": "placement"
+    },
+    {
+      "case_id": "l2-layout-placement-dcp",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "layout": "placement"
+    },
+    {
+      "case_id": "l2-layout-placement-hf",
+      "model": "8b",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "layout": "placement"
+    },
+    {
+      "case_id": "l2-files-hf-single",
+      "model": "1b",
+      "ranks": 8,
+      "checkpoint_format": "hf",
+      "state": "model",
+      "max_shard_size": null
+    },
+    {
+      "case_id": "l2-files-hf-1gb",
+      "model": "1b",
+      "ranks": 8,
+      "checkpoint_format": "hf",
+      "state": "model",
+      "max_shard_size": "1GB"
+    },
+    {
+      "case_id": "l2-files-safetensors-per-rank",
+      "model": "1b",
+      "ranks": 8,
+      "checkpoint_format": "safetensors",
+      "state": "model",
+      "max_shard_size": null
+    },
+    {
+      "case_id": "l2-files-dcp",
+      "model": "1b",
+      "ranks": 8,
+      "checkpoint_format": "dcp",
+      "state": "model",
+      "max_shard_size": null
+    },
+    {
+      "case_id": "l2-empty-shard-safetensors",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "safetensors",
+      "state": "model",
+      "phases": [
+        "save",
+        "load"
+      ],
+      "sink": "check"
+    },
+    {
+      "case_id": "l2-empty-shard-dcp",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "dcp",
+      "state": "model",
+      "phases": [
+        "save",
+        "load"
+      ],
+      "sink": "check"
+    },
+    {
+      "case_id": "l2-empty-shard-hf",
+      "model": "tiny",
+      "ranks": 64,
+      "checkpoint_format": "hf",
+      "state": "model",
+      "phases": [
+        "save",
+        "load"
+      ],
+      "sink": "check"
+    }
+  ]
+}

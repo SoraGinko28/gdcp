@@ -1,0 +1,45 @@
+{
+  "name": "L3-extreme",
+  "defaults": {
+    "category": "L3-extreme",
+    "pattern": "prng"
+  },
+  "cases": [
+    {
+      "case_id": "l3-110b-safetensors",
+      "model": "110b",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l3-110b-dcp",
+      "model": "110b",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l3-110b-hf",
+      "model": "110b",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    },
+    {
+      "case_id": "l3-kimi-k2-safetensors",
+      "model": "kimi-k2",
+      "ranks": 64,
+      "checkpoint_format": "safetensors"
+    },
+    {
+      "case_id": "l3-kimi-k2-dcp",
+      "model": "kimi-k2",
+      "ranks": 64,
+      "checkpoint_format": "dcp"
+    },
+    {
+      "case_id": "l3-kimi-k2-hf",
+      "model": "kimi-k2",
+      "ranks": 64,
+      "checkpoint_format": "hf"
+    }
+  ]
+}

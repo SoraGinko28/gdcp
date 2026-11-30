@@ -1,0 +1,68 @@
+{
+  "name": "L0-smoke",
+  "defaults": {
+    "category": "L0-smoke",
+    "pattern": "prng",
+    "state": "adamw",
+    "sink": "check"
+  },
+  "cases": [
+    {
+      "case_id": "l0-tiny-safetensors",
+      "model": "tiny",
+      "ranks": 2,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w1",
+          "ranks": 1
+        }
+      ]
+    },
+    {
+      "case_id": "l0-tiny-dcp",
+      "model": "tiny",
+      "ranks": 2,
+      "checkpoint_format": "dcp",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w1",
+          "ranks": 1
+        }
+      ]
+    },
+    {
+      "case_id": "l0-tiny-hf",
+      "model": "tiny",
+      "ranks": 2,
+      "checkpoint_format": "hf",
+      "reshard_targets": [
+        {
+          "name": "fsdp-w1",
+          "ranks": 1
+        }
+      ]
+    },
+    {
+      "case_id": "l0-kimi-k2-tiny-safetensors",
+      "model": "kimi-k2-tiny",
+      "ranks": 2,
+      "checkpoint_format": "safetensors",
+      "reshard_targets": []
+    },
+    {
+      "case_id": "l0-kimi-k2-tiny-dcp",
+      "model": "kimi-k2-tiny",
+      "ranks": 2,
+      "checkpoint_format": "dcp",
+      "reshard_targets": []
+    },
+    {
+      "case_id": "l0-kimi-k2-tiny-hf",
+      "model": "kimi-k2-tiny",
+      "ranks": 2,
+      "checkpoint_format": "hf",
+      "reshard_targets": []
+    }
+  ]
+}
