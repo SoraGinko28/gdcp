@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed as _dist
@@ -670,7 +670,8 @@ def _run_rank(
     options.run_id = run_id[0]
     hosts: list[Any] = [None] * world_size
     dist.all_gather_object(hosts, (node_rank, hostname))
-    node_hosts = [host for _, host in sorted(dict(hosts).items())]
+    host_pairs = cast(list[tuple[int, str]], hosts)
+    node_hosts = [host for _, host in sorted(dict(host_pairs).items())]
     mount_point, fs_type, rel_path = _mount_info(options.checkpoint)
     anchor = _clock_anchor()
     hook_ctx = StorageHookContext(
@@ -970,11 +971,12 @@ def _run_rank(
         gathered_reports: list[Any] | None = [None] * world_size if rank == 0 else None
         dist.gather_object(reports, gathered_reports, dst=0)
         if rank == 0 and gathered_reports is not None:
+            rank_reports = cast(list[dict[str, Any]], gathered_reports)
             files = _inventory_files(options.checkpoint)
             total_bytes = sum(files.values())
             phase_summaries = {}
             for phase_key, base_phase in schedule:
-                rows = [row[phase_key] for row in gathered_reports]
+                rows = [row[phase_key] for row in rank_reports]
                 repeat = int(phase_key.partition("#r")[2] or "1")
                 checkpoint = _checkpoint_for_repeat(options, has_save, repeat)
                 checkpoint_bytes = sum(inventories[checkpoint].values())
@@ -1002,7 +1004,7 @@ def _run_rank(
                 "source_topology": options.source_topology_json,
                 "run_id": options.run_id,
                 "clock_anchors": [
-                    row[schedule[0][0]]["clock_anchor"] for row in gathered_reports
+                    row[schedule[0][0]]["clock_anchor"] for row in rank_reports
                 ],
                 "checkpoint_bytes": total_bytes,
                 "delete_seconds": None,
@@ -1012,7 +1014,7 @@ def _run_rank(
                     "hosts": sorted(
                         {
                             row[schedule[0][0]]["hostname"]
-                            for row in gathered_reports
+                            for row in rank_reports
                             if schedule and schedule[0][0] in row
                         }
                     ),
@@ -1020,7 +1022,7 @@ def _run_rank(
                 "files": files,
                 "file_count": len(files),
                 "bytes": total_bytes,
-                "ranks": gathered_reports,
+                "ranks": rank_reports,
                 "phases": phase_summaries,
                 "storage_metrics": {
                     "preflight": preflight_hook,
@@ -1035,7 +1037,7 @@ def _run_rank(
             for phase_key, _ in schedule:
                 node_results = [
                     row[phase_key]["storage_metrics"]
-                    for row in gathered_reports
+                    for row in rank_reports
                     if "storage_metrics" in row[phase_key]
                 ]
                 final_report["storage_metrics"]["phases"][phase_key] = safe_hook_call(
