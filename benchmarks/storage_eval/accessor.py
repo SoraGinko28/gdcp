@@ -103,7 +103,8 @@ class MetaAccessor(DTensorDataAccessor):
         self.maximum_range_tensor = None
         self.generated_bytes = self.loaded_bytes = self.verified_bytes = 0
         self.pattern_verified_bytes = self.scalar_verified_bytes = self.scalar_bytes = 0
-        self._source = self._sink = None
+        self._source: MetaSaveSource | None = None
+        self._sink: MetaLoadSink | None = None
         if request.mode == "save":
             self._prepare_source()
         else:
@@ -189,9 +190,10 @@ class MetaAccessor(DTensorDataAccessor):
                     local.dtype
                 ):
                     raise ValueError(f"{key}: expected CPU scalar metadata differs")
-                if (
+                expected_hex = expected["hex"]
+                if not isinstance(expected_hex, str) or (
                     data.numpy().tobytes()
-                    != bytes.fromhex(expected["hex"])[offset : offset + size]
+                    != bytes.fromhex(expected_hex)[offset : offset + size]
                 ):
                     raise ValueError(
                         f"{key}: CPU scalar byte mismatch at local byte {offset}"
@@ -354,7 +356,9 @@ class MetaAccessor(DTensorDataAccessor):
             maximum_range_bytes=self.maximum_range_bytes,
             maximum_range_tensor=self.maximum_range_tensor,
             largest_local_tensor=largest_key,
-            largest_local_tensor_bytes=self.tensor_bytes.get(largest_key, 0),
+            largest_local_tensor_bytes=(
+                self.tensor_bytes.get(largest_key, 0) if largest_key is not None else 0
+            ),
             generated_bytes=self.generated_bytes,
             loaded_bytes=self.loaded_bytes,
             verified_bytes=self.verified_bytes,

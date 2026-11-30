@@ -119,8 +119,14 @@ class StorageMetricsHook:
         return _publish_result(self._todo, (context,), {})
 
     preflight = on_case_start = on_case_end = on_step_start = on_step_end = _todo
-    start_sampler = stop_sampler = evict_cache = on_checkpoint_published = _todo
+    evict_cache = on_checkpoint_published = _todo
     before_delete = after_delete = on_abort = _todo
+
+    def start_sampler(self, context: StorageHookContext) -> Any:
+        return self._todo(context)
+
+    def stop_sampler(self, context: StorageHookContext) -> Any:
+        return self._todo(context)
 
     def before_phase(self, phase, context):
         return self._todo(context)

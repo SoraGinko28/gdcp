@@ -139,11 +139,11 @@ class StageProfiler:
             stages = {item[0] for item in self.stack} or {"other"}
             for stage in stages:
                 row = self._row(phase, stage)
-                row["peak_rss_bytes"] = max(row["peak_rss_bytes"], values["rss"])
-                if values.get("pss") is not None:
-                    row["peak_pss_bytes"] = max(
-                        row["peak_pss_bytes"] or 0, values["pss"]
-                    )
+                rss = values["rss"] or 0
+                row["peak_rss_bytes"] = max(row["peak_rss_bytes"], rss)
+                pss = values.get("pss")
+                if pss is not None:
+                    row["peak_pss_bytes"] = max(row["peak_pss_bytes"] or 0, pss)
         return values
 
     def _sample_loop(self):

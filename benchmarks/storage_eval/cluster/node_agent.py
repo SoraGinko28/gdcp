@@ -120,7 +120,7 @@ async def _run(spec):
             return await asyncio.wait_for(
                 safe_hook_call_async(fn, *args), timeout=spec.get("hook_timeout", 10)
             )
-        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+        except TimeoutError:
             return {
                 "schema_version": 1,
                 "hook": hook.name,

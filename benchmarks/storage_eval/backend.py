@@ -305,7 +305,7 @@ def measure(call):
     }
 
 
-def _measure_phase(action):
+def _measure_phase(action) -> tuple[dict[str, Any], dict[str, int]]:
     interval = {}
 
     def timed_action():
@@ -579,7 +579,7 @@ def _cpu_scalars(driver, built):
     }
 
 
-def _cache_evidence(checkpoint):
+def _cache_evidence(checkpoint) -> dict[str, Any]:
     if sys.platform == "linux":
         from benchmarks.storage_eval.cache_control import checkpoint_residency
 
@@ -1225,7 +1225,7 @@ def main(argv=None):
     options = build_parser().parse_args(argv)
     phases = _parse_phases(options)
     if not get_driver(options.framework).capabilities.implemented:
-        get_driver(options.framework).build()
+        cast(Any, get_driver(options.framework)).build()
     if options.max_shard_size is not None and options.checkpoint_format != "hf":
         raise ValueError("--max-shard-size requires --checkpoint-format hf")
     has_save = "save" in phases

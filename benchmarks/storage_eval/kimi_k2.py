@@ -6,11 +6,19 @@ safetensors header. FP8 scale tensors and nonpersistent RoPE decode caches
 are not architecture parameters. This checkpoint fixture has no forward pass.
 """
 
+from __future__ import annotations
 
-def parameter_specs(config):
+from collections.abc import Iterator
+from typing import Any
+
+
+def parameter_specs(config: Any) -> Iterator[tuple[str, tuple[int, ...], bool]]:
     """Yield (published name, logical shape, trainable) without allocation."""
-    get = config.get if isinstance(config, dict) else lambda key: getattr(config, key)
-    hidden = get("hidden_size")
+
+    def get(key: str) -> Any:
+        return config.get(key) if isinstance(config, dict) else getattr(config, key)
+
+    hidden: int = int(get("hidden_size"))
 
     def norm(prefix, width):
         yield prefix + ".weight", (width,), True

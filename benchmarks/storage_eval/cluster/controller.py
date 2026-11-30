@@ -175,30 +175,30 @@ class SSH:
 
     def port(self, node):
         source = "import socket,sys;s=socket.socket();s.bind((sys.argv[1],0));print(s.getsockname()[1])"
-        return int(
-            self.call(
-                node, [node.get("python", "python3"), "-c", source, node["address"]]
-            )
+        raw = self.call(
+            node, [node.get("python", "python3"), "-c", source, node["address"]]
         )
+        assert raw is not None
+        return int(raw)
 
     def delete(self, node, step, mount, seconds):
-        return json.loads(
-            self.agent(
-                node,
-                [
-                    "delete",
-                    "--path",
-                    step["checkpoint"],
-                    "--mount",
-                    mount,
-                    "--run-id",
-                    step["run_id"],
-                    "--seconds",
-                    seconds,
-                ],
-                seconds=seconds + 12,
-            )
-        )["delete_seconds"]
+        raw = self.agent(
+            node,
+            [
+                "delete",
+                "--path",
+                step["checkpoint"],
+                "--mount",
+                mount,
+                "--run-id",
+                step["run_id"],
+                "--seconds",
+                seconds,
+            ],
+            seconds=seconds + 12,
+        )
+        assert raw is not None
+        return json.loads(raw)["delete_seconds"]
 
     def check_fresh_checkpoint(self, node, step, mount):
         self.agent(
@@ -216,7 +216,9 @@ class SSH:
 
     def orphans(self, node, run_id, *, reap=False):
         action = "reap" if reap else "orphans"
-        return json.loads(self.agent(node, [action, run_id]))
+        raw = self.agent(node, [action, run_id])
+        assert raw is not None
+        return json.loads(raw)
 
 
 def _fanout(items, fn):
@@ -574,7 +576,8 @@ class Controller:
             raise RuntimeError(
                 "Checkpoint retained because process drain could not be verified"
             )
-        ctx.window = {"start_ns": time.time_ns(), "end_ns": None}
+        window: dict[str, Any] = {"start_ns": time.time_ns(), "end_ns": None}
+        ctx.window = window
         self.status["storage"]["before_delete"] = safe_hook_call(
             hook.before_delete, ctx
         )
@@ -589,7 +592,7 @@ class Controller:
             )
             return seconds
         finally:
-            ctx.window["end_ns"] = time.time_ns()
+            window["end_ns"] = time.time_ns()
             self.status["storage"]["after_delete"] = safe_hook_call(
                 hook.after_delete, ctx
             )
@@ -601,9 +604,10 @@ class Controller:
         case_hook, _ = open_storage_hook(
             first.get("storage_hook"), first.get("storage_hook_config")
         )
-        storage = self.status["storage"] = {
+        storage: dict[str, Any] = {
             "case_start": safe_hook_call(case_hook.on_case_start, case_ctx),
         }
+        self.status["storage"] = storage
         active = first
         error = None
         owns_checkpoint = False

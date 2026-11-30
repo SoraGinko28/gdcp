@@ -4,6 +4,7 @@ import ctypes
 import time
 import zlib
 from dataclasses import replace
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -24,7 +25,7 @@ from benchmarks.storage_eval.patterns import (
 from benchmarks.storage_eval.stages import stage_buckets
 
 
-def _request(tensors, *, mode="save", ownership=None):
+def _request(tensors, *, mode: Literal["save", "load"] = "save", ownership=None):
     ownership = ownership or {
         key: ((0, tensor.numel() * tensor.element_size()),)
         for key, tensor in tensors.items()

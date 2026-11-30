@@ -34,7 +34,7 @@ def _tp_plan(model: torch.nn.Module, tp_size: int, style: str) -> dict:
     for name, parameter in model.named_parameters(remove_duplicate=False):
         aliases.setdefault(id(parameter), []).append(name)
     tied = {name for names in aliases.values() if len(names) > 1 for name in names}
-    plan = {}
+    plan: dict[str, Any] = {}
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):
             continue
