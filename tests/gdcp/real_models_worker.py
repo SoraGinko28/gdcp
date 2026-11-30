@@ -201,6 +201,7 @@ def main():
     init_process_group("gloo")
     try:
         _run(args, get_rank(), get_world_size())
+        barrier()
     finally:
         gc.collect()
         destroy_process_group()

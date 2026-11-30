@@ -1,5 +1,6 @@
 """GDCP v1 optimizer ownership corner cases on real Gloo process groups."""
 
+import gc
 from pathlib import Path
 from datetime import timedelta
 
@@ -89,18 +90,33 @@ def _unsupported_state(root, mesh):
     assert not root.exists()
 
 
-def plain_worker(rank, world, rendezvous, root):
+def _run_gloo(rank, world, rendezvous, body, *, timeout=None):
+    kwargs = {"timeout": timeout} if timeout is not None else {}
     init_process_group(
-        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world,
+        **kwargs,
     )
     try:
-        mesh = DeviceMesh("cpu", list(range(world)))
-        for fmt in FORMATS:
-            _plain_cases(Path(root), rank, mesh, fmt)
-        _unsupported_state(Path(root) / "unsupported-placement", mesh)
-        print(f"optimizer audit plain rank {rank} PASS", flush=True)
+        body()
+        barrier()
     finally:
+        gc.collect()
         destroy_process_group()
+
+
+def _plain_body(rank, world, root):
+    mesh = DeviceMesh("cpu", list(range(world)))
+    for fmt in FORMATS:
+        _plain_cases(Path(root), rank, mesh, fmt)
+    _unsupported_state(Path(root) / "unsupported-placement", mesh)
+    print(f"optimizer audit plain rank {rank} PASS", flush=True)
+
+
+def plain_worker(rank, world, rendezvous, root):
+    _run_gloo(rank, world, rendezvous, lambda: _plain_body(rank, world, root))
 
 
 def _submesh_case(root, parameter_mesh, state_mesh, fmt, placement):
@@ -132,32 +148,28 @@ def _submesh_case(root, parameter_mesh, state_mesh, fmt, placement):
     )
 
 
-def submesh_worker(rank, world, rendezvous, root):
-    init_process_group(
-        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world
+def _submesh_body(rank, world, root):
+    parameter_mesh = DeviceMesh("cpu", list(range(world)))
+    meshes = DeviceMesh(
+        "cpu",
+        torch.arange(world).reshape(2, 2),
+        mesh_dim_names=("replica", "state"),
     )
-    try:
-        parameter_mesh = DeviceMesh("cpu", list(range(world)))
-        meshes = DeviceMesh(
-            "cpu",
-            torch.arange(world).reshape(2, 2),
-            mesh_dim_names=("replica", "state"),
-        )
-        unnamed = DeviceMesh("cpu", torch.arange(world).reshape(2, 2))
-        reverse_group = new_group([1, 0, 3, 2], backend="gloo", sort_ranks=False)
-        assert isinstance(reverse_group, ProcessGroup)
-        reverse = DeviceMesh.from_group(
-            reverse_group, "cpu", mesh=[1, 0, 3, 2], mesh_dim_names=("reverse",)
-        )
-        for fmt in FORMATS:
-            _submesh_format(
-                Path(root) / "siblings", parameter_mesh, meshes["state"], fmt
-            )
-            _submesh_format(Path(root) / "unnamed-2d", parameter_mesh, unnamed, fmt)
-            _submesh_format(Path(root) / "reverse", parameter_mesh, reverse, fmt)
-        print(f"optimizer audit submesh rank {rank} PASS", flush=True)
-    finally:
-        destroy_process_group()
+    unnamed = DeviceMesh("cpu", torch.arange(world).reshape(2, 2))
+    reverse_group = new_group([1, 0, 3, 2], backend="gloo", sort_ranks=False)
+    assert isinstance(reverse_group, ProcessGroup)
+    reverse = DeviceMesh.from_group(
+        reverse_group, "cpu", mesh=[1, 0, 3, 2], mesh_dim_names=("reverse",)
+    )
+    for fmt in FORMATS:
+        _submesh_format(Path(root) / "siblings", parameter_mesh, meshes["state"], fmt)
+        _submesh_format(Path(root) / "unnamed-2d", parameter_mesh, unnamed, fmt)
+        _submesh_format(Path(root) / "reverse", parameter_mesh, reverse, fmt)
+    print(f"optimizer audit submesh rank {rank} PASS", flush=True)
+
+
+def submesh_worker(rank, world, rendezvous, root):
+    _run_gloo(rank, world, rendezvous, lambda: _submesh_body(rank, world, root))
 
 
 def _submesh_format(root, parameter_mesh, state_mesh, fmt):
@@ -165,42 +177,40 @@ def _submesh_format(root, parameter_mesh, state_mesh, fmt):
     _submesh_case(root / "replicated", parameter_mesh, state_mesh, fmt, Replicate())
 
 
+def _sole_submesh_body(rank, world, root):
+    parameter_mesh = DeviceMesh("cpu", list(range(world)))
+    state_mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("state",))
+    for fmt in FORMATS:
+        _submesh_format(Path(root), parameter_mesh, state_mesh, fmt)
+    print(f"optimizer sole submesh rank {rank} PASS", flush=True)
+
+
 def sole_submesh_worker(rank, world, rendezvous, root):
-    init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=world,
+    _run_gloo(
+        rank,
+        world,
+        rendezvous,
+        lambda: _sole_submesh_body(rank, world, root),
         timeout=timedelta(seconds=20),
     )
-    try:
-        parameter_mesh = DeviceMesh("cpu", list(range(world)))
-        state_mesh = DeviceMesh("cpu", [0, 1], mesh_dim_names=("state",))
-        for fmt in FORMATS:
-            _submesh_format(Path(root), parameter_mesh, state_mesh, fmt)
-        print(f"optimizer sole submesh rank {rank} PASS", flush=True)
-    finally:
-        destroy_process_group()
+
+
+def _independent_world_body(rank, world, root, action):
+    mesh = DeviceMesh("cpu", list(range(world)))
+    model = model_for(mesh)
+    for fmt in FORMATS:
+        _independent_world_format(Path(root) / fmt, model, mesh, action)
+    print(f"optimizer independent world {world} {action} rank {rank} PASS", flush=True)
 
 
 def independent_world_worker(rank, world, rendezvous, root, action):
-    init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=world,
+    _run_gloo(
+        rank,
+        world,
+        rendezvous,
+        lambda: _independent_world_body(rank, world, root, action),
         timeout=timedelta(seconds=20),
     )
-    try:
-        mesh = DeviceMesh("cpu", list(range(world)))
-        model = model_for(mesh)
-        for fmt in FORMATS:
-            _independent_world_format(Path(root) / fmt, model, mesh, action)
-        print(
-            f"optimizer independent world {world} {action} rank {rank} PASS", flush=True
-        )
-    finally:
-        destroy_process_group()
 
 
 def _independent_world_format(path, model, mesh, action):
@@ -236,36 +246,36 @@ def _independent_world_format(path, model, mesh, action):
     )
 
 
+def _independent_subgroup_body(rank, world, root):
+    grid = DeviceMesh(
+        "cpu",
+        torch.arange(world).reshape(2, 2),
+        mesh_dim_names=("checkpoint", "job"),
+    )
+    state_meshes = [
+        DeviceMesh("cpu", [owner], mesh_dim_names=("state",)) for owner in range(2)
+    ]
+    mesh = grid["checkpoint"]
+    for fmt in FORMATS:
+        _independent_subgroup_format(
+            Path(root) / f"job-{rank % 2}" / fmt, mesh, state_meshes[rank % 2]
+        )
+    barrier()
+    for fmt in FORMATS:
+        _remap_independent_subgroup(
+            Path(root) / f"job-{1 - rank % 2}" / fmt, mesh, state_meshes[rank % 2]
+        )
+    print(f"optimizer independent subgroup rank {rank} PASS", flush=True)
+
+
 def independent_subgroup_worker(rank, world, rendezvous, root):
-    init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=world,
+    _run_gloo(
+        rank,
+        world,
+        rendezvous,
+        lambda: _independent_subgroup_body(rank, world, root),
         timeout=timedelta(seconds=20),
     )
-    try:
-        grid = DeviceMesh(
-            "cpu",
-            torch.arange(world).reshape(2, 2),
-            mesh_dim_names=("checkpoint", "job"),
-        )
-        state_meshes = [
-            DeviceMesh("cpu", [owner], mesh_dim_names=("state",)) for owner in range(2)
-        ]
-        mesh = grid["checkpoint"]
-        for fmt in FORMATS:
-            _independent_subgroup_format(
-                Path(root) / f"job-{rank % 2}" / fmt, mesh, state_meshes[rank % 2]
-            )
-        barrier()
-        for fmt in FORMATS:
-            _remap_independent_subgroup(
-                Path(root) / f"job-{1 - rank % 2}" / fmt, mesh, state_meshes[rank % 2]
-            )
-        print(f"optimizer independent subgroup rank {rank} PASS", flush=True)
-    finally:
-        destroy_process_group()
 
 
 def _independent_subgroup_format(path, mesh, state_mesh):
@@ -325,22 +335,22 @@ def _remap_independent_subgroup(path, mesh, state_mesh):
     _assert_subgroup_slots(optimizer.state[target.weight], state_mesh)
 
 
+def _independent_multidim_body(rank, world, root):
+    parameter_mesh = DeviceMesh("cpu", list(range(world)))
+    state_mesh = DeviceMesh("cpu", torch.arange(world).reshape(2, 2))
+    for fmt in FORMATS:
+        _multidim_state_format(Path(root) / fmt, parameter_mesh, state_mesh)
+    print(f"optimizer independent multidim rank {rank} PASS", flush=True)
+
+
 def independent_multidim_worker(rank, world, rendezvous, root):
-    init_process_group(
-        "gloo",
-        init_method=f"file://{rendezvous}",
-        rank=rank,
-        world_size=world,
+    _run_gloo(
+        rank,
+        world,
+        rendezvous,
+        lambda: _independent_multidim_body(rank, world, root),
         timeout=timedelta(seconds=20),
     )
-    try:
-        parameter_mesh = DeviceMesh("cpu", list(range(world)))
-        state_mesh = DeviceMesh("cpu", torch.arange(world).reshape(2, 2))
-        for fmt in FORMATS:
-            _multidim_state_format(Path(root) / fmt, parameter_mesh, state_mesh)
-        print(f"optimizer independent multidim rank {rank} PASS", flush=True)
-    finally:
-        destroy_process_group()
 
 
 def _multidim_state_format(path, parameter_mesh, state_mesh):

@@ -1,10 +1,11 @@
 """GDCP v1 optimizer acceptance cases, with real FSDP2 and a dense oracle."""
 
+import gc
 from pathlib import Path
 from typing import overload, Callable
 
 import torch
-from torch.distributed import init_process_group, destroy_process_group
+from torch.distributed import barrier, init_process_group, destroy_process_group
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
@@ -189,34 +190,40 @@ def roundtrip(root, mesh, kind, fmt):
     assert_equal(target, restored, oracle, oracle_optimizer)
 
 
+def _file_body(rank, world, root):
+    mesh = DeviceMesh("cpu", list(range(world)))
+    _matrix(root, mesh)
+    # Ambiguous local values are accepted only when every byte agrees.
+    model = model_for(mesh)
+    optimizer = torch.optim.SGD(model.parameters(), momentum=0.5)
+    optimizer.state[model.weight]["statistic"] = torch.tensor([1.0, 2.0, 3.0])
+    FSDP2Checkpointer.save(
+        Path(root) / "plain-identical", {"model": model, "optimizer": optimizer}
+    )
+    optimizer.state[model.weight]["statistic"][0] = rank
+    try:
+        FSDP2Checkpointer.save(
+            Path(root) / "plain-divergent", {"model": model, "optimizer": optimizer}
+        )
+    except ValueError as exc:
+        assert "state.weight.statistic" in str(exc) and "needs to be a DTensor" in str(
+            exc
+        )
+    else:
+        raise AssertionError("divergent plain state was accepted")
+    assert not (Path(root) / "plain-divergent").exists()
+    print(f"optimizer matrix rank {rank} PASS", flush=True)
+
+
 def file_worker(rank, world, rendezvous, root):
     init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world
     )
     try:
-        mesh = DeviceMesh("cpu", list(range(world)))
-        _matrix(root, mesh)
-        # Ambiguous local values are accepted only when every byte agrees.
-        model = model_for(mesh)
-        optimizer = torch.optim.SGD(model.parameters(), momentum=0.5)
-        optimizer.state[model.weight]["statistic"] = torch.tensor([1.0, 2.0, 3.0])
-        FSDP2Checkpointer.save(
-            Path(root) / "plain-identical", {"model": model, "optimizer": optimizer}
-        )
-        optimizer.state[model.weight]["statistic"][0] = rank
-        try:
-            FSDP2Checkpointer.save(
-                Path(root) / "plain-divergent", {"model": model, "optimizer": optimizer}
-            )
-        except ValueError as exc:
-            assert "state.weight.statistic" in str(
-                exc
-            ) and "needs to be a DTensor" in str(exc)
-        else:
-            raise AssertionError("divergent plain state was accepted")
-        assert not (Path(root) / "plain-divergent").exists()
-        print(f"optimizer matrix rank {rank} PASS", flush=True)
+        _file_body(rank, world, root)
+        barrier()
     finally:
+        gc.collect()
         destroy_process_group()
 
 
@@ -248,27 +255,31 @@ def layout_model(world, layout):
     return model
 
 
+def _layout_body(rank, world, root, action, layout):
+    model = layout_model(world, layout)
+    optimizer = optimizer_for("custom", model)
+    oracle = model_for()
+    reference = optimizer_for("custom", oracle)
+    for step in range(2):
+        update(oracle, reference, step)
+    if action == "save":
+        update(model, optimizer, 0)
+        update(model, optimizer, 1)
+        _save_formats(root, model, optimizer)
+    else:
+        _load_formats(root, model, optimizer, oracle, reference)
+    print(f"optimizer layout {world} {layout} {action} rank {rank} PASS", flush=True)
+
+
 def layout_worker(rank, world, rendezvous, root, action, layout):
     init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world
     )
     try:
-        model = layout_model(world, layout)
-        optimizer = optimizer_for("custom", model)
-        oracle = model_for()
-        reference = optimizer_for("custom", oracle)
-        for step in range(2):
-            update(oracle, reference, step)
-        if action == "save":
-            update(model, optimizer, 0)
-            update(model, optimizer, 1)
-            _save_formats(root, model, optimizer)
-        else:
-            _load_formats(root, model, optimizer, oracle, reference)
-        print(
-            f"optimizer layout {world} {layout} {action} rank {rank} PASS", flush=True
-        )
+        _layout_body(rank, world, root, action, layout)
+        barrier()
     finally:
+        gc.collect()
         destroy_process_group()
 
 

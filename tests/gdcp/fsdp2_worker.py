@@ -581,6 +581,7 @@ def main():
     init_process_group(args.backend)
     try:
         globals()[args.action](args)
+        barrier()
     finally:
         gc.collect()
         destroy_process_group()
