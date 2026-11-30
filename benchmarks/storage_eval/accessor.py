@@ -246,6 +246,7 @@ class MetaAccessor(DTensorDataAccessor):
                 address = source.address + ring_offset
                 global_start = global_range.global_tensor_offset + relative
                 if self.pattern == "prng":
+                    assert source.buffer is not None
                     with memoryview(source.buffer) as view:
                         fill_prng(
                             view[ring_offset : ring_offset + length], key, global_start
