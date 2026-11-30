@@ -91,19 +91,19 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install locked CPU torch dependencies
-        run: uv sync --locked --extra torch-cpu
+        run: uv sync --locked --extra torch-cpu --extra hf
       - name: Type check (ty)
         run: |
-          uv run --locked --extra torch-cpu ty check --error-on-warning
-          uv run --locked --extra torch-cpu ty check --error-on-warning gdcp
+          uv run --locked --extra torch-cpu --extra hf ty check --error-on-warning
+          uv run --locked --extra torch-cpu --extra hf ty check --error-on-warning gdcp
       - name: Type check (Pyrefly)
         run: |
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn gdcp
+          uv run --locked --extra torch-cpu --extra hf pyrefly check --min-severity=warn
+          uv run --locked --extra torch-cpu --extra hf pyrefly check --min-severity=warn gdcp
       - name: Bridge, LAWA, sim DCP and checkpoint distcp (zero skip)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+          uv run --locked --extra torch-cpu --extra hf pytest -v -s -p no:cacheprovider \
             tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
             tests/io/test_real_file_cache_strategy.py \
             benchmarks/storage_eval/tests -rs | tee torch.txt
@@ -115,7 +115,7 @@ jobs:
       - name: CLI smoke (real python -m subprocess; distcp/safetensors x single/per_rank)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+          uv run --locked --extra torch-cpu --extra hf pytest -v -s -p no:cacheprovider \
             tests/sim/test_cli_smoke.py -rs | tee cli.txt
           if grep -q '^SKIPPED' cli.txt; then
             echo "CLI smoke was skipped (torch must import; only torch importorskip is legal):" >&2
@@ -127,7 +127,7 @@ jobs:
             exit 1
           fi
       - name: "Behavioral mutations (torch: DCP contiguous-guard)"
-        run: uv run --locked --extra torch-cpu python tests/mutation_check.py --group torch
+        run: uv run --locked --extra torch-cpu --extra hf python tests/mutation_check.py --group torch
 
   storage-eval:
     name: Storage eval suite (CPU)
@@ -174,7 +174,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [checks, torch, formal]
+    needs: [checks, torch, storage-eval, formal]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -182,8 +182,10 @@ jobs:
         env:
           CHECKS_RESULT: ${{ needs.checks.result }}
           TORCH_RESULT: ${{ needs.torch.result }}
+          STORAGE_EVAL_RESULT: ${{ needs.storage-eval.result }}
           FORMAL_RESULT: ${{ needs.formal.result }}
         run: |
           test "$CHECKS_RESULT" = success
           test "$TORCH_RESULT" = success
+          test "$STORAGE_EVAL_RESULT" = success
           test "$FORMAL_RESULT" = success
