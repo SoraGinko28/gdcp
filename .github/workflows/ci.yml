@@ -129,6 +129,34 @@ jobs:
       - name: "Behavioral mutations (torch: DCP contiguous-guard)"
         run: uv run --locked --extra torch-cpu python tests/mutation_check.py --group torch
 
+  storage-eval:
+    name: Storage eval suite (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.9.24"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install locked CPU torch dependencies
+        run: uv sync --locked --extra torch-cpu
+      - name: Type check storage eval (ty)
+        run: uv run --locked --extra torch-cpu ty check --error-on-warning benchmarks
+      - name: Type check storage eval (Pyrefly)
+        run: uv run --locked --extra torch-cpu pyrefly check --min-severity=warn benchmarks
+      - name: Storage eval suite tests (zero skip)
+        run: |
+          set -euo pipefail
+          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+            benchmarks/storage_eval/tests -rs | tee storage_eval.txt
+          if grep -q '^SKIPPED' storage_eval.txt; then
+            echo "Unexpected skips in storage-eval job (must be zero):" >&2
+            grep '^SKIPPED' storage_eval.txt >&2
+            exit 1
+          fi
+
   formal:
     name: Formal proofs (Lean v4.34.0 + TLC v1.8.0)
     runs-on: ubuntu-latest

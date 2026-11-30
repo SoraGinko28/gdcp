@@ -18,9 +18,12 @@ from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import torch
-import torch.distributed as dist
+import torch.distributed as _dist
+
+dist: Any = _dist
 
 from benchmarks.storage_eval.frameworks import FRAMEWORKS, get_driver
 from benchmarks.storage_eval.frameworks.base import topology_for
@@ -512,10 +515,10 @@ def _save_scalar_records(
     writers,
     topology,
 ):
-    gathered = [None] * world_size if rank == 0 else None
+    gathered: list[Any] | None = [None] * world_size if rank == 0 else None
     dist.gather_object(local_records, gathered, dst=0)
-    result = [None]
-    if rank == 0:
+    result: list[Any] = [None]
+    if rank == 0 and gathered is not None:
         try:
             merged = {}
             for records in gathered:
@@ -545,7 +548,7 @@ def _save_scalar_records(
 
 
 def _load_scalar_records(path, explicit, rank):
-    result = [None]
+    result: list[Any] = [None]
     if rank == 0:
         try:
             data = json.loads(path.read_text()) if explicit or path.is_file() else None
@@ -665,7 +668,7 @@ def _run_rank(
     run_id = [options.run_id or os.environ.get("GDCP_EVAL_RUN_ID") or uuid.uuid4().hex]
     dist.broadcast_object_list(run_id, src=0)
     options.run_id = run_id[0]
-    hosts = [None] * world_size
+    hosts: list[Any] = [None] * world_size
     dist.all_gather_object(hosts, (node_rank, hostname))
     node_hosts = [host for _, host in sorted(dict(hosts).items())]
     mount_point, fs_type, rel_path = _mount_info(options.checkpoint)
@@ -794,7 +797,7 @@ def _run_rank(
                 file_inventory=inventories.get(checkpoint, {}),
                 writer_ranks=source_metadata.get("writer_ranks", []),
             )
-            local_cache = None
+            local_cache: dict[str, Any] | None = None
             if base_phase == "cold-load" and is_node_leader:
                 hook_evict = safe_hook_call(hook.evict_cache, ctx)
                 if hook_evict["status"] == "ok":
@@ -817,11 +820,12 @@ def _run_rank(
                 # Verify custom eviction independently from the hook's claimed metrics.
                 if sys.platform == "linux" and hook_evict["status"] == "ok":
                     local_cache["residency"] = _cache_evidence(checkpoint)
-                residency = local_cache.get("residency", {})
+                residency = local_cache.get("residency")
+                residency_dict = residency if isinstance(residency, dict) else {}
                 verified = (
                     sys.platform == "linux"
-                    and residency.get("method") == "fincore/mincore"
-                    and residency.get("near_zero_data_residency") is True
+                    and residency_dict.get("method") == "fincore/mincore"
+                    and residency_dict.get("near_zero_data_residency") is True
                 )
                 local_cache.update(
                     hostname=hostname,
@@ -836,9 +840,9 @@ def _run_rank(
                 local_cache = _cache_evidence(checkpoint)
                 local_cache.update(hostname=hostname, node_rank=node_rank)
             if base_phase in ("warm-load", "cold-load"):
-                caches = [None] * world_size if rank == 0 else None
+                caches: list[Any] | None = [None] * world_size if rank == 0 else None
                 dist.gather_object(local_cache, caches, dst=0)
-                if rank == 0:
+                if rank == 0 and caches is not None:
                     node_caches = [item for item in caches if item is not None]
                     if node_caches:
                         cache_payload = dict(node_caches[0])
@@ -963,9 +967,9 @@ def _run_rank(
             json.dumps(reports, indent=2)
         )
 
-        gathered_reports = [None] * world_size if rank == 0 else None
+        gathered_reports: list[Any] | None = [None] * world_size if rank == 0 else None
         dist.gather_object(reports, gathered_reports, dst=0)
-        if rank == 0:
+        if rank == 0 and gathered_reports is not None:
             files = _inventory_files(options.checkpoint)
             total_bytes = sum(files.values())
             phase_summaries = {}
@@ -987,7 +991,7 @@ def _run_rank(
                         ),
                     )
                 phase_summaries[phase_key] = summary
-            final_report = {
+            final_report: dict[str, Any] = {
                 "arguments": {
                     key: str(value) if isinstance(value, Path) else value
                     for key, value in vars(options).items()

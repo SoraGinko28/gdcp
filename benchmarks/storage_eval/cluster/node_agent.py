@@ -13,11 +13,12 @@ import socket
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 if not __package__:
     import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.storage_eval.cluster.guards import (
     GIB,
@@ -92,7 +93,7 @@ async def _run(spec):
         **spec.get("hook_context", {}),
     )
     status_path = directory / "node-status.json"
-    status = {
+    status: dict[str, Any] = {
         "state": "starting",
         "pss_gib": None,
         "pss_peak_gib": None,

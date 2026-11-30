@@ -1,7 +1,11 @@
 """FSDP2 model fixture and checkpoint driver."""
 
+from typing import Any
+
 import torch
-import torch.distributed as dist
+import torch.distributed as _dist
+
+dist: Any = _dist
 from gdcp import FSDP2Checkpointer
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
@@ -168,6 +172,7 @@ def real_pattern(tensors, component, rank, world, pattern, *, check=False):
             if pattern == "prng":
                 actual = flat[offset : offset + count].view(torch.uint8).numpy()
                 if check:
+                    assert scratch is not None
                     with (
                         memoryview(scratch) as buffer,
                         memoryview(actual) as actual_view,

@@ -12,11 +12,12 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 if not __package__:
     import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from benchmarks.storage_eval.cluster.guards import (
     assert_allowed_efs_path,
@@ -249,14 +250,14 @@ class Controller:
         self.interval = interval
         self.heartbeat_timeout = heartbeat_timeout
         self.delete_timeout = delete_timeout
-        self.remote = transport
+        self.remote: Any = transport
         self.mount = inventory["mount"]
         self.run_id = steps[0]["run_id"]
         self.ports = set()
         self.attempt = uuid.uuid4().hex[:12]
-        self.case_errors = {}
-        self.case_deletes = {}
-        self.status = {
+        self.case_errors: dict[str, Any] = {}
+        self.case_deletes: dict[str, Any] = {}
+        self.status: dict[str, Any] = {
             "run_id": self.run_id,
             "manifest": manifest,
             "state": "starting",

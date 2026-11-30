@@ -117,7 +117,7 @@ class StageProfiler:
         self.stop = threading.Event()
         self.lock = threading.RLock()
         self.observer_seconds = defaultdict(float)
-        self.last_memory = {"rss": 0, "pss": None}
+        self.last_memory: dict[str, int | None] = {"rss": 0, "pss": None}
 
     def _row(self, phase, stage):
         return self.rows[phase].setdefault(
@@ -157,11 +157,11 @@ class StageProfiler:
             frame = [name, started, 0.0]
             self.stack.append(frame)
             row = self._row(self.phase_name, name)
-            row["peak_rss_bytes"] = max(row["peak_rss_bytes"], self.last_memory["rss"])
-            if self.last_memory.get("pss") is not None:
-                row["peak_pss_bytes"] = max(
-                    row["peak_pss_bytes"] or 0, self.last_memory["pss"]
-                )
+            last_rss = self.last_memory["rss"] or 0
+            row["peak_rss_bytes"] = max(row["peak_rss_bytes"], last_rss)
+            last_pss = self.last_memory.get("pss")
+            if last_pss is not None:
+                row["peak_pss_bytes"] = max(row["peak_pss_bytes"] or 0, last_pss)
         try:
             yield
         finally:

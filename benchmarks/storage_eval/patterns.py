@@ -74,7 +74,9 @@ def _fill_words(target, pool, salt, index):
         index += count
 
 
-def fill_prng(target: memoryview | np.ndarray, key: str, global_byte_offset: int = 0):
+def fill_prng(
+    target: bytearray | memoryview | np.ndarray, key: str, global_byte_offset: int = 0
+):
     """Fill a writable contiguous byte buffer with the requested tensor interval."""
     if global_byte_offset < 0:
         raise ValueError("global_byte_offset must be nonnegative")

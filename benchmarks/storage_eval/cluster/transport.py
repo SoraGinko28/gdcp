@@ -32,10 +32,10 @@ from datetime import datetime, timezone  # noqa: UP017
 from pathlib import Path
 from typing import Any
 
-if __package__:
-    from .guards import assert_allowed_efs_path, run_with_timeout
-else:
-    from guards import assert_allowed_efs_path, run_with_timeout
+from benchmarks.storage_eval.cluster.guards import (
+    assert_allowed_efs_path,
+    run_with_timeout,
+)
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]

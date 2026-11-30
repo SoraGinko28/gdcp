@@ -343,7 +343,9 @@ class MetaAccessor(DTensorDataAccessor):
             setattr(self, name, None)
 
     def report(self):
-        largest_key = max(self.tensor_bytes, key=self.tensor_bytes.get, default=None)
+        largest_key = max(
+            self.tensor_bytes, key=lambda key: self.tensor_bytes[key], default=None
+        )
         return dict(
             component=self.request.component,
             mode=self.request.mode,

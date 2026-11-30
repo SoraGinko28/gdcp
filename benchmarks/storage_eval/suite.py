@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1346,7 +1346,7 @@ def run_suite(
             world_size=case.ranks,
         )
         case_started = time.perf_counter()
-        record = {
+        record: dict[str, Any] = {
             "index": idx,
             "case_id": case.case_id,
             "category": case.category,
@@ -1366,7 +1366,7 @@ def run_suite(
                 "load_hook": hook_error,
             },
         }
-        storage = record["storage_metrics"]
+        storage: dict[str, Any] = record["storage_metrics"]
         storage["case_start"] = safe_hook_call(hook.on_case_start, ctx)
         error = None
         try:
@@ -1376,17 +1376,15 @@ def run_suite(
                 raise FileExistsError(f"Checkpoint path already exists: {case_ckpt}")
             for name, target, phases, repeats, source in _case_steps(case):
                 step_out = case_out / ("run" if name == "main" else name)
-                step_ctx = StorageHookContext(
-                    **{
-                        **vars(ctx),
-                        "step": name,
-                        "output_dir": step_out,
-                        "layout": target.layout,
-                        "world_size": target.ranks,
-                        "source_topology": source,
-                        "target_topology": asdict(_parallel(target)),
-                        "source_run_id": run_id if source else None,
-                    }
+                step_ctx = replace(
+                    ctx,
+                    step=name,
+                    output_dir=step_out,
+                    layout=target.layout,
+                    world_size=target.ranks,
+                    source_topology=source,
+                    target_topology=asdict(_parallel(target)),
+                    source_run_id=run_id if source else None,
                 )
                 storage["active_step_start"] = safe_hook_call(
                     hook.on_step_start, step_ctx

@@ -110,11 +110,13 @@ def build_model(config, dtype):
                     and len(by_leaf["weight"][0]) == 2
                 )
                 parts = path.split(".") if path else []
-                parent = self
+                parent: nn.Module = self
                 for part in parts[:-1]:
-                    if part not in parent._modules:
+                    if part not in parent._modules or parent._modules[part] is None:
                         parent.add_module(part, nn.Module())
-                    parent = parent._modules[part]
+                    child = parent._modules[part]
+                    assert child is not None
+                    parent = child
                 if is_linear and parts:
                     out_features, in_features = by_leaf["weight"][0]
                     has_bias = "bias" in by_leaf
@@ -135,11 +137,16 @@ def build_model(config, dtype):
                         )
                     parent.add_module(parts[-1], linear_mod)
                 else:
-                    module = parent
+                    module: nn.Module = parent
                     if parts:
-                        if parts[-1] not in module._modules:
+                        if (
+                            parts[-1] not in module._modules
+                            or module._modules[parts[-1]] is None
+                        ):
                             module.add_module(parts[-1], nn.Module())
-                        module = module._modules[parts[-1]]
+                        leaf_mod = module._modules[parts[-1]]
+                        assert leaf_mod is not None
+                        module = leaf_mod
                     for leaf, shape, trainable in items:
                         module.register_parameter(
                             leaf,
