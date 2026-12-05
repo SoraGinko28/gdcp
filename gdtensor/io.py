@@ -8,10 +8,13 @@ from .internal.api import (
     d_tensors_view_rank_save as rank_save,
 )
 from .internal.plan import validate_single_writer_save, rank_load_files
+from .internal.write_chain import (
+    d_tensors_view_rank_chain_save as chain_save,
+)
 from .internal.chain import (
-    get_stat_inbound_traffic_of_chain_load as chain_stat_inbound_traffic,
-    get_stat_mem_overhead_of_chain_load as chain_stat_mem_overhead,
-    get_stat_outbound_traffic_of_chain_load as chain_stat_outbound_traffic,
+    get_stat_inbound_traffic_of_rw_chain as chain_stat_inbound_traffic,
+    get_stat_mem_overhead_of_rw_chain as chain_stat_mem_overhead,
+    get_stat_outbound_traffic_of_rw_chain as chain_stat_outbound_traffic,
 )
 
 __all__ = [
@@ -20,6 +23,7 @@ __all__ = [
     "rank_save",
     "validate_single_writer_save",
     "chain_load",
+    "chain_save",
     "chain_stat_mem_overhead",
     "chain_stat_outbound_traffic",
     "chain_stat_inbound_traffic",

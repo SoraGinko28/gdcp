@@ -280,7 +280,7 @@ def test_storage_view_and_index_visit_shared_labels_linearly():
 
 
 @pytest.mark.parametrize("load", [False, True], ids=["save", "load"])
-def test_validation_classifies_plan_pairs_once(load):
+def test_validation_checks_each_rectangular_transfer_once(load):
     compute, storage = _tables(96, 2)
     layout = build_layout(storage, 2, "safetensors", _file_namer(True))
     trace = Trace()
@@ -290,8 +290,9 @@ def test_validation_classifies_plan_pairs_once(load):
     def counted(frame, event, arg):
         if (
             event == "call"
-            and frame.f_code.co_name == "is_compute"
-            and "/gdtensor/internal/plan.py" in frame.f_code.co_filename
+            and frame.f_code.co_name == "_tile_copy"
+            and frame.f_back is not None
+            and frame.f_back.f_code.co_name == "_validate_tensor_tiles"
         ):
             calls.append(None)
 
@@ -303,5 +304,5 @@ def test_validation_classifies_plan_pairs_once(load):
     finally:
         sys.setprofile(previous)
     assert type(result) is gb.Ok, result
-    # The public executor records one read and one write per copy pair.
+    # This layout needs one tile per pair of public read and write callbacks.
     assert len(calls) == len(trace.ranges) // 2

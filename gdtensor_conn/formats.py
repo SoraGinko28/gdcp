@@ -36,15 +36,13 @@ import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
-
 from gdtensor.builder import (
     DTensorTable,
     PhysicalLayoutTable,
     TensorComponentPos,
     global_tensor_meta_of,
 )
-from ._geometry import nbytes_of, numel_of, owned_box
+from ._geometry import box_linear_bounds, nbytes_of, numel_of, owned_box, tensor_shape
 from ._layout import PayloadIndex, SlotPayload, build_payload_index, pos_key
 from ._result import catch, invalid, io_error, not_found
 from .iobackend import FileIO, SdkFileIO
@@ -60,25 +58,36 @@ COMMIT_MARKER_NAME = ".gdtensor_committed"
 # ------------------------------------------------------------------ headers
 
 
+def _is_whole_tensor(group, numel):
+    end = 0
+    for slot in group:
+        first, last = box_linear_bounds(slot.box)
+        if first != end or last - first != slot.nbytes // slot.itemsize:
+            return False
+        end = last
+    return end == numel
+
+
+def _whole_tensors(table: DTensorTable, slots: List[SlotPayload]) -> Dict[int, bool]:
+    by_t: Dict[int, List[SlotPayload]] = {}
+    for slot in slots:
+        by_t.setdefault(slot.tensor_order, []).append(slot)
+    return {
+        t: _is_whole_tensor(
+            group, numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
+        )
+        for t, group in by_t.items()
+    }
+
+
 def _whole_tensor_files(
     table: DTensorTable, index: PayloadIndex
 ) -> Dict[Tuple[str, int], bool]:
-    """(path, tensor_order) -> True if the file's slots form the full tensor."""
-    out = {}
-    for path, fp in index.files.items():
-        by_t: Dict[int, List[SlotPayload]] = {}
-        for s in fp.slots:
-            by_t.setdefault(s.tensor_order, []).append(s)
-        for t, slots in by_t.items():
-            numel = numel_of(global_tensor_meta_of(table.named_d_tensors[t]))
-            iv = np.concatenate([s.intervals for s in slots])
-            ok = (
-                iv[0, 0] == 0
-                and iv[-1, 1] == numel
-                and bool(np.all(iv[1:, 0] == iv[:-1, 1]))
-            )
-            out[(path, t)] = ok
-    return out
+    return {
+        (path, t): whole
+        for path, fp in index.files.items()
+        for t, whole in _whole_tensors(table, fp.slots).items()
+    }
 
 
 def _storage_box(nd, rank):
@@ -90,20 +99,20 @@ def _storage_box(nd, rank):
 
 def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> bytes:
     fp = index.files[path]
-    whole = _whole_tensor_files(table, index)
+    whole = _whole_tensors(table, fp.slots)
     header: Dict[str, dict] = {"__metadata__": {"format": "pt", "writer": "gdtensor"}}
     emitted = set()
     for s in fp.slots:
         nd = table.named_d_tensors[s.tensor_order]
         meta = global_tensor_meta_of(nd)
-        if whole[(path, s.tensor_order)] and s.tensor_order in emitted:
+        if whole[s.tensor_order] and s.tensor_order in emitted:
             continue
-        if whole[(path, s.tensor_order)]:
+        if whole[s.tensor_order]:
             emitted.add(s.tensor_order)
             begin = s.contiguous_payload_offset
             header[nd.global_tensor_id] = {
                 "dtype": meta.dtype,
-                "shape": list(meta.global_shape),
+                "shape": list(tensor_shape(meta)),
                 "data_offsets": [begin, begin + nbytes_of(meta)],
             }
             continue
@@ -162,6 +171,7 @@ class SaveSessionBase(_Base, StorageSaveSession):
         self.coord = coord  # barrier + vote across ranks; None = single rank
         self.state = "open"  # open -> committing -> committed | unknown | aborted
         self.data_start: Dict[str, int] = {}
+        self._staged: set[str] = set()
 
     def abspath(self, rel: str) -> str:  # writes go to the temp path
         return os.path.join(self.root, rel + self.tmp_suffix)
@@ -178,8 +188,15 @@ class SaveSessionBase(_Base, StorageSaveSession):
         header = self._header(path)
         self.data_start[path] = len(header)
         self.io.create_staging(full, len(header) + self.index.files[path].payload_size)
+        self._staged.add(path)
         if header and self.index.files[path].leader.rank == self.rank:
             self.io.pwrite(self.rank, full, 0, header)
+
+    def ensure_staging(self, path: str) -> None:
+        if self.state != "open":
+            raise invalid("session", f"write on {self.state} session")
+        if path not in self._staged:
+            self._open_file(path)
 
     def _leader_files(self):
         return [
@@ -440,7 +457,7 @@ def _safetensors_slot_offset(table, slot, header, seen, path, full):
     meta = global_tensor_meta_of(nd)
     if tid in header:
         entry = header[tid]
-        expected_shape, expected_size = list(meta.global_shape), nbytes_of(meta)
+        expected_shape, expected_size = list(tensor_shape(meta)), nbytes_of(meta)
         first = seen.setdefault(slot.tensor_order, slot.contiguous_payload_offset)
         begin = entry["data_offsets"][0] + slot.contiguous_payload_offset - first
     elif f"{tid}/slot{slot.pos.rank}" in header:

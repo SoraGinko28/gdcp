@@ -1068,10 +1068,10 @@ def _storage_fault(root, path, fmt, groups, *, loading):
     hits = 0
     fired = False
 
-    def faulty(self, rng):
+    def faulty(self, file_path, start, end):
         nonlocal hits, fired
-        file = self.index.files[rng.file_path]
-        index = bisect_right(file.starts, rng.contiguous_payload_offset) - 1
+        file = self.index.files[file_path]
+        index = bisect_right(file.starts, start) - 1
         key = file.slots[index].pos.tensor_id
         selected = (
             get_rank() == 0 and key.removeprefix("optimizer.") == "state.row.main_param"
@@ -1080,7 +1080,7 @@ def _storage_fault(root, path, fmt, groups, *, loading):
         if selected and hits == 2:
             fired = True
             raise OSError("injected optimizer storage fault")
-        return original(self, rng)
+        return original(self, file_path, start, end)
 
     message = "injected optimizer storage fault" if get_rank() == 0 else "another rank"
     with (

@@ -1,5 +1,7 @@
 """Interpret public mesh metadata for simulated memory and file headers."""
 
+from dataclasses import dataclass
+from functools import cached_property
 from itertools import product
 from math import prod
 
@@ -32,12 +34,27 @@ def named_of(table, tensor_id):
     return next(nd for nd in table.named_d_tensors if nd.global_tensor_id == tensor_id)
 
 
+def _normalized_shape(values):
+    shape = tuple(map(int, values))
+    if any(dim < 0 for dim in shape):
+        raise invalid("global_shape", f"negative dimension in shape {shape}")
+    return shape
+
+
+def tensor_shape(meta):
+    return _normalized_shape(meta.global_shape)
+
+
 def numel_of(meta):
-    return prod(meta.global_shape)
+    return prod(tensor_shape(meta))
+
+
+def itemsize_of(meta) -> int:
+    return int(meta.itemsize)
 
 
 def nbytes_of(meta):
-    return numel_of(meta) * meta.itemsize
+    return numel_of(meta) * itemsize_of(meta)
 
 
 def _mesh(mesh):
@@ -74,33 +91,42 @@ def participants_of(nd, side):
 
 def owned_box(nd, side, participant):
     naive = naive_of(nd)
+    shape = tensor_shape(naive.global_tensor_meta)
     cells = _mesh(naive.mesh)
     hit = np.argwhere(cells == participant)
     if not len(hit):
         return None
-    if len(hit) != 1 or len(naive.placements) != cells.ndim:
+    if len(hit) != 1:
+        raise invalid(
+            "mesh", "ambiguous rank or placements do not match mesh dimensions"
+        )
+    return _box_at(naive, shape, cells.shape, hit[0])
+
+
+def _box_at(naive, shape, mesh_shape, coords):
+    if len(naive.placements) != len(mesh_shape):
         raise invalid(
             "mesh", "ambiguous rank or placements do not match mesh dimensions"
         )
     if any(type(p) is StridedShard for p in naive.placements):
-        axes = axis_runs_of(naive, cells.shape, hit[0])
+        axes = axis_runs_of(naive, mesh_shape, coords)
         if any(len(runs) > 1 for runs in axes):
             raise invalid(
                 "placements",
                 "ownership is not one rectangular box; use owned_intervals",
             )
         return (
-            [runs[0][0] if runs else 0 for runs in axes],
-            [runs[0][1] if runs else 0 for runs in axes],
+            [int(runs[0][0]) if runs else 0 for runs in axes],
+            [int(runs[0][1]) if runs else 0 for runs in axes],
         )
-    lo = [0] * len(naive.global_tensor_meta.global_shape)
-    hi = list(naive.global_tensor_meta.global_shape)
-    for placement, size, coordinate in zip(naive.placements, cells.shape, hit[0]):
+    lo = [0] * len(shape)
+    hi = list(shape)
+    for placement, size, coordinate in zip(naive.placements, mesh_shape, coords):
         if type(placement) is Partial:
             raise invalid("placements", "Partial cannot be saved")
         if type(placement) is Shard:
             axis = placement.axis
-            chunk = -(-(hi[axis] - lo[axis]) // size)
+            chunk = -(-(hi[axis] - lo[axis]) // int(size))
             start = min(hi[axis], lo[axis] + int(coordinate) * chunk)
             lo[axis], hi[axis] = start, min(hi[axis], start + chunk)
     return lo, hi
@@ -120,13 +146,15 @@ def owned_intervals(nd, side, participant):
             axis_runs_of(naive, cells.shape, hit[0]),
         )
     box = owned_box(nd, side, participant)
-    empty = np.empty((0, 2), dtype=np.int64)
     if box is None:
-        return empty
+        return np.empty((0, 2), dtype=np.int64)
+    return _box_intervals(tensor_shape(naive_of(nd).global_tensor_meta), box)
+
+
+def _box_intervals(shape, box):
     lo, hi = box
-    shape = naive_of(nd).global_tensor_meta.global_shape
     if any(left == right for left, right in zip(lo, hi)):
-        return empty
+        return np.empty((0, 2), dtype=np.int64)
     if not shape:
         return np.array([[0, 1]], dtype=np.int64)
     axis = len(shape) - 1
@@ -152,10 +180,78 @@ def iv_prefix(intervals, points):
     return prefix[index] + points - intervals[index, 0]
 
 
+@dataclass(frozen=True)
+class Ownership:
+    box: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None
+    runs: np.ndarray | None = None
+
+    def __post_init__(self):
+        if self.box is None:
+            return
+        shape, lo, hi = self.box
+        object.__setattr__(
+            self,
+            "box",
+            (_normalized_shape(shape), tuple(map(int, lo)), tuple(map(int, hi))),
+        )
+
+    @property
+    def numel(self):
+        if self.box is not None:
+            _, lo, hi = self.box
+            return prod(b - a for a, b in zip(lo, hi))
+        return iv_total(self.runs) if self.runs is not None else 0
+
+    @cached_property
+    def intervals(self):
+        if self.box is not None:
+            shape, lo, hi = self.box
+            return _box_intervals(shape, (lo, hi))
+        return self.runs if self.runs is not None else np.empty((0, 2), dtype=np.int64)
+
+
+def _geometry_at(naive, shape, mesh_shape, coords, strided):
+    if not strided:
+        lo, hi = _box_at(naive, shape, mesh_shape, coords)
+        return Ownership((shape, tuple(lo), tuple(hi)))
+    axes = axis_runs_of(naive, mesh_shape, coords)
+    if any(len(runs) > 1 for runs in axes):
+        return Ownership(None, axis_runs_to_intervals(shape, axes))
+    lo = tuple(int(runs[0][0]) if runs else 0 for runs in axes)
+    hi = tuple(int(runs[0][1]) if runs else 0 for runs in axes)
+    return Ownership((shape, lo, hi))
+
+
+def box_linear_bounds(box):
+    shape, lo, hi = box
+    shape = _normalized_shape(shape)
+    lo, hi = tuple(map(int, lo)), tuple(map(int, hi))
+    first, last = 0, 0
+    for dim, start, stop in zip(shape, lo, hi):
+        first = first * dim + start
+        last = last * dim + stop - 1
+    return first, last + 1
+
+
 def nonempty_columns(nd):
+    naive = naive_of(nd)
+    shape = tensor_shape(naive.global_tensor_meta)
+    cells = _mesh(naive.mesh)
+    strided = any(type(p) is StridedShard for p in naive.placements)
+    positions = {}
+    for index, value in enumerate(cells.flat):
+        rank = int(value)
+        if rank >= 0:
+            positions.setdefault(rank, []).append(index)
     columns = {}
-    for rank in participants_of(nd, "storage"):
-        intervals = owned_intervals(nd, "storage", rank)
-        if iv_total(intervals):
-            columns[rank] = intervals
+    for rank, indices in sorted(positions.items()):
+        if len(indices) != 1:
+            raise invalid(
+                "mesh", "ambiguous rank or placements do not match mesh dimensions"
+            )
+        index = indices[0]
+        coords = (index,) if cells.ndim == 1 else np.unravel_index(index, cells.shape)
+        owned = _geometry_at(naive, shape, cells.shape, coords, strided)
+        if owned.numel:
+            columns[rank] = owned
     return columns

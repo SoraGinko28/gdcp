@@ -15,25 +15,33 @@ load into a compute view, then save from it (design 9).
 from __future__ import annotations
 
 import os
-import pickle
 import threading
 import weakref
+from dataclasses import dataclass, field
+from itertools import chain
 from typing import Dict, Iterable, List, Tuple
 
 import numpy as np
 
+from ._metadata import MetadataSnapshot
+from ._strided import COPY_BATCH_BYTES, Box, Tile, normalized_shape
 from .dtensor import (
     EMPTY,
     DTensorTable,
     _TensorIndex,
     global_tensor_meta_of,
+    has_strided,
+    is_designated_writer,
+    itemsize_of,
     iv_intersect,
     iv_normalize,
     iv_prefix,
     iv_subtract,
     iv_total,
+    naive_of,
+    named_of,
     nbytes_of,
-    is_designated_writer,
+    owned_geometry,
     owned_intervals,
     participants_of,
 )
@@ -45,10 +53,10 @@ from .layout import (
 )
 from .mesh import storage_mesh_cells
 from .ranges import CopyPlan, DTensorRange, RangeFromComputeView, RangeFromStorageView
-from .result import catch, check_failed, invalid
+from .result import catch, check_failed, invalid, must_ok
 from .views import ComputeDTensorsView, StorageDTensorsView
 from .. import Result
-from .products import Err, Ok
+from .products import Ok
 
 
 def is_compute(r) -> bool:
@@ -67,22 +75,20 @@ _INDEX_LOCK = threading.RLock()
 
 
 def payload_index_of(view) -> PayloadIndex:
-    """Reuse the index only while the complete table and layout are unchanged.
-
-    Public builders permit in-place changes. Object identity alone cannot
-    detect them. Serialize metadata, not payload, and build once under a lock.
-    """
+    """Reuse the index while the table and layout metadata are unchanged."""
     key = id(view)
     with _INDEX_LOCK:
-        signature = pickle.dumps(
-            (view.d_tensor_table, view.physical_layout), protocol=5
-        )
+        table, layout = view.d_tensor_table, view.physical_layout
         hit = _INDEX_CACHE.get(key)
-        if hit is not None and hit[0]() is view and hit[1] == signature:
+        if hit is not None and hit[0]() is view and hit[1].matches(table, layout):
             return hit[2]
-        index = build_payload_index(view.d_tensor_table, view.physical_layout)
-        ref = weakref.ref(view, lambda _ref: _drop_payload_index(key, _ref))
-        _INDEX_CACHE[key] = (ref, signature, index)
+        snapshot = MetadataSnapshot.capture(table, layout)
+        index = build_payload_index(table, layout)
+        if snapshot is None:
+            _INDEX_CACHE.pop(key, None)
+        else:
+            ref = weakref.ref(view, lambda _ref: _drop_payload_index(key, _ref))
+            _INDEX_CACHE[key] = (ref, snapshot, index)
         return index
 
 
@@ -132,7 +138,7 @@ class _Side:
         if not self.is_storage:
             iv = owned_intervals(nd, "compute", rank)
             return (
-                [(iv, ("compute", tid, global_tensor_meta_of(nd).itemsize))]
+                [(iv, ("compute", tid, itemsize_of(global_tensor_meta_of(nd))))]
                 if iv.size
                 else []
             )
@@ -155,7 +161,7 @@ class _Side:
                 (iv, ("storage", p, cpo, isz))
                 for iv, p, cpo, isz in self.storage_pieces(tid)
             ]
-        isz = global_tensor_meta_of(nd).itemsize
+        isz = itemsize_of(global_tensor_meta_of(nd))
         ranks = participants_of(nd, "compute")
         ranks = ([rank] if rank in ranks else []) + [r for r in ranks if r != rank]
         return [
@@ -210,56 +216,137 @@ def _pair(dst_list, src_list) -> CopyPlan:
     return plan
 
 
-def _save_pieces(tid, intervals, itemsize, storage):
-    plan = []
-    remaining = intervals.copy()
-    for slot_intervals, path, offset, slot_itemsize in storage.storage_pieces(tid):
-        piece = iv_intersect(intervals, slot_intervals)
-        if not piece.size:
-            continue
-        srcs = _make_range(("compute", tid, itemsize), intervals, piece)
-        dsts = _make_range(
-            ("storage", path, offset, slot_itemsize), slot_intervals, piece
+def _save_pairs(tid, itemsize, piece, slot):
+    slot_iv, path, offset, slot_itemsize = slot
+    if len(slot_iv) == 1:
+        begin = int(slot_iv[0, 0])
+        return [
+            (
+                RangeFromComputeView(tid, lo * itemsize, (hi - lo) * itemsize),
+                RangeFromStorageView(
+                    path,
+                    offset + (lo - begin) * slot_itemsize,
+                    (hi - lo) * slot_itemsize,
+                ),
+            )
+            for lo, hi in piece.tolist()
+        ]
+    srcs = _make_range(("compute", tid, itemsize), piece, piece)
+    dsts = _make_range(("storage", path, offset, slot_itemsize), slot_iv, piece)
+    return zip(srcs, dsts)
+
+
+def _intersect_window(intervals, starts, ends, other):
+    left, right = other[0, 0], other[-1, 1]
+    first = ends.searchsorted(left, side="right")
+    last = starts.searchsorted(right, side="left")
+    window = intervals[first:last]
+    if not window.size:
+        return EMPTY
+    if len(other) != 1:
+        # Search from the shorter side; both inputs are internally disjoint,
+        # so either direction emits the same sorted intersections.
+        return (
+            iv_intersect(other, window)
+            if len(other) < len(window)
+            else iv_intersect(window, other)
         )
-        plan.extend(zip(srcs, dsts))
-        remaining = iv_subtract(remaining, piece)
-    if remaining.size:
+    if window[0, 0] >= left and window[-1, 1] <= right:
+        return window
+    clipped = window.copy()
+    clipped[0, 0] = max(left, window[0, 0])
+    clipped[-1, 1] = min(right, window[-1, 1])
+    return clipped
+
+
+def _covered_union(intervals, starts, ends, slots):
+    # Replicated storage can emit multiple copies of the same compute range.
+    # Count their union for coverage, preserving every emitted copy and its order.
+    union = iv_normalize(np.concatenate([slot[0] for slot in slots]))
+    if len(union) == 1 and union[0, 0] <= starts[0] and union[0, 1] >= ends[-1]:
+        return iv_total(intervals)
+    return (
+        iv_total(_intersect_window(intervals, starts, ends, union)) if union.size else 0
+    )
+
+
+def _save_pieces(tid, intervals, itemsize, storage, *, rank=None):
+    if not intervals.size:
+        return []
+    disjoint = tid in storage.index.disjoint_tensors
+    if disjoint and rank is not None and len(intervals) == 1:
+        hit = storage.index.slots.get(TensorComponentPos(tid, rank))
+        if hit is not None and np.array_equal(intervals, hit[1].intervals):
+            return _save_pairs(tid, itemsize, intervals, _storage_piece(hit))
+
+    plan, covered = [], 0
+    starts = np.ascontiguousarray(intervals[:, 0])
+    ends = np.ascontiguousarray(intervals[:, 1])
+    slots = storage.storage_pieces(tid)
+    for slot in slots:
+        piece = _intersect_window(intervals, starts, ends, slot[0])
+        if piece.size:
+            plan.extend(_save_pairs(tid, itemsize, piece, slot))
+            covered += iv_total(piece)
+    if not disjoint and slots:
+        covered = _covered_union(intervals, starts, ends, slots)
+    missing = iv_total(intervals) - covered
+    if missing:
         raise invalid(
             "physical_layout",
-            f"{tid}: {iv_total(remaining)} compute elements have no physical storage",
+            f"{tid}: {missing} compute elements have no physical storage",
         )
     return plan
 
 
-def _check_same_tensors(a, b, a_tensors=None, b_tensors=None) -> None:
+def _check_tensor_ids(a, b):
     if list(a.tensor_ids) != list(b.tensor_ids):
         raise invalid(
             "tensor_ids", f"tensor_ids differ: {a.tensor_ids} vs {b.tensor_ids}"
         )
-    a_tensors = a_tensors if a_tensors is not None else _TensorIndex(a.d_tensor_table)
-    b_tensors = b_tensors if b_tensors is not None else _TensorIndex(b.d_tensor_table)
+    if any(not isinstance(tid, str) for tid in a.tensor_ids):
+        raise invalid("tensor_ids", "tensor IDs must be strings")
+
+
+def _check_same_tensors(a, b, a_rows=None, b_rows=None) -> None:
+    _check_tensor_ids(a, b)
     for tid in a.tensor_ids:
-        ma = global_tensor_meta_of(a_tensors.named(tid))
-        mb = global_tensor_meta_of(b_tensors.named(tid))
+        a_named = (
+            a_rows[tid][1]
+            if a_rows is not None and tid in a_rows
+            else named_of(a.d_tensor_table, tid)
+        )
+        b_named = (
+            b_rows[tid][1]
+            if b_rows is not None and tid in b_rows
+            else named_of(b.d_tensor_table, tid)
+        )
+        ma = global_tensor_meta_of(a_named)
+        mb = global_tensor_meta_of(b_named)
         if ma != mb:
             raise invalid(
                 "global_tensor_meta",
                 f"global_tensor_meta differs for {tid}: {ma} vs {mb}",
             )
+    for nd in chain(a.d_tensor_table.named_d_tensors, b.d_tensor_table.named_d_tensors):
+        naive = naive_of(nd)
+        normalized_shape(naive.global_tensor_meta.global_shape)
+        if nd.d_tensor is not naive:
+            normalized_shape(global_tensor_meta_of(nd).global_shape)
 
 
 # ------------------------------------------------------------------ B.1.2
 
 
 @catch
-def d_tensors_view_rank_plan_save(
+def d_tensors_view_rank_save_plan(
     rank: int,
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
 ) -> Result[CopyPlan]:
     c_tensors = _TensorIndex(compute_view.d_tensor_table)
     s_tensors = _TensorIndex(storage_view.d_tensor_table)
-    _check_same_tensors(compute_view, storage_view, c_tensors, s_tensors)
+    _check_same_tensors(compute_view, storage_view, c_tensors.rows, s_tensors.rows)
     c = _Side(compute_view, tensors=c_tensors)
     s = _Side(storage_view, payload_index_of(storage_view), s_tensors)
     plan: CopyPlan = []
@@ -270,26 +357,32 @@ def d_tensors_view_rank_plan_save(
         iv = owned_intervals(nd, "compute", rank)
         if iv.size == 0:
             continue
-        isz = global_tensor_meta_of(nd).itemsize
-        plan.extend(_save_pieces(tid, iv, isz, s))
+        isz = itemsize_of(global_tensor_meta_of(nd))
+        plan.extend(_save_pieces(tid, iv, isz, s, rank=rank))
     return Ok(plan)
 
 
 @catch
-def d_tensors_view_rank_plan_load(
+def d_tensors_view_rank_load_plan(
     rank: int,
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
 ) -> Result[CopyPlan]:
     c_tensors = _TensorIndex(compute_view.d_tensor_table)
     s_tensors = _TensorIndex(storage_view.d_tensor_table)
-    _check_same_tensors(compute_view, storage_view, c_tensors, s_tensors)
+    _check_same_tensors(compute_view, storage_view, c_tensors.rows, s_tensors.rows)
     c = _Side(compute_view, tensors=c_tensors)
     s = _Side(storage_view, payload_index_of(storage_view), s_tensors)
     plan: CopyPlan = []
     for tid in compute_view.tensor_ids:
         plan.extend(_pair(c.dst_intervals(tid, rank), s.src_candidates(tid, rank)))
     return Ok(plan)
+
+
+def _check_writer_owner(index, path: str, size: int, rank: int) -> None:
+    owner = index.files[path].leader.rank
+    if size and owner != rank:
+        raise invalid("file writers", f"{path}: writers are ranks {owner} and {rank}")
 
 
 @catch
@@ -303,38 +396,236 @@ def validate_single_writer_save(rank, compute_view, storage_view) -> Result[None
                 "file writers", f"{path}: writers are ranks {owner} and {pos.rank}"
             )
     # A replicated source may select a different writer from its stored slot.
-    result = d_tensors_view_rank_plan_save(rank, compute_view, storage_view)
-    if type(result) is Err:
-        return result
-    assert isinstance(result.value, list)
-    for _, dst in result.value:
-        assert isinstance(dst, RangeFromStorageView)
-        owner = index.files[dst.file_path].leader.rank
-        if dst.size and owner != rank:
-            raise invalid(
-                "file writers", f"{dst.file_path}: writers are ranks {owner} and {rank}"
-            )
+    plan = _plan_save_compact(rank, compute_view, storage_view)
+    if plan.legacy is not None:
+        for _, dst in plan.legacy:
+            assert isinstance(dst, RangeFromStorageView)
+            _check_writer_owner(index, dst.file_path, dst.size, rank)
+    else:
+        for copy in plan.transfers:
+            _check_writer_owner(index, copy.file_path, copy.storage.size, rank)
     return Ok(None)
 
 
 @catch
 def rank_load_files(rank, compute_view, storage_view) -> Result[list[str]]:
     """Physical files supplying nonempty reads in this rank's validated plan."""
-    result = d_tensors_view_rank_plan_load(rank, compute_view, storage_view)
-    if type(result) is Err:
-        return result
-    plan = result.value
-    assert isinstance(plan, list)
-    validate_rank_load(rank, compute_view, storage_view, plan)
-    return Ok(
-        sorted(
-            {
-                src.file_path
-                for src, _ in plan
-                if isinstance(src, RangeFromStorageView) and src.size
-            }
+    plan = _plan_load_compact(rank, compute_view, storage_view)
+    _validate_compact_load(rank, compute_view, storage_view, plan)
+    if plan.legacy is not None:
+        return Ok(
+            sorted(
+                {
+                    src.file_path
+                    for src, _ in plan.legacy
+                    if isinstance(src, RangeFromStorageView) and src.size
+                }
+            )
         )
+    return Ok(sorted({copy.file_path for copy in plan.transfers if copy.storage.size}))
+
+
+@dataclass(frozen=True, slots=True)
+class TileCopy:
+    pos: TensorComponentPos
+    file_path: str
+    compute: Tile
+    storage: Tile
+
+
+@dataclass
+class _CopyPlan:
+    index: PayloadIndex
+    transfers: list[TileCopy] = field(default_factory=list)
+    legacy: CopyPlan | None = None
+
+
+def _slot_positions(index, rank, tid, box):
+    pos = TensorComponentPos(tid, rank)
+    hit = index.slots.get(pos)
+    if tid in index.disjoint_tensors and hit is not None and hit[1].box == box:
+        return [pos]
+    return index.slots_by_tensor.get(tid, [])
+
+
+def _intersections(index, box, positions):
+    for pos in positions:
+        path, slot = index.slots[pos]
+        piece = box.intersect(slot.box)
+        if piece is not None:
+            yield pos, path, slot, piece
+
+
+def _tile_copy(pos, path, slot, piece):
+    c_tile, s_tile = piece.byte_tiles(
+        slot.box, slot.itemsize, slot.contiguous_payload_offset
     )
+    return TileCopy(pos, path, c_tile, s_tile)
+
+
+def _missing(tid, count, saving):
+    if saving:
+        raise invalid(
+            "physical_layout",
+            f"{tid}: {count} compute elements have no physical storage",
+        )
+    raise invalid("src_view", f"no source covers {count} destination elements")
+
+
+def _plan_rectangular(plan, tid, box, positions, saving):
+    covered, seen = 0, set()
+    for pos, path, slot, piece in _intersections(plan.index, box, positions):
+        first = piece not in seen
+        if first:
+            seen.add(piece)
+            covered += piece.numel
+        if first or saving:
+            plan.transfers.append(_tile_copy(pos, path, slot, piece))
+    if covered != box.numel:
+        _missing(tid, box.numel - covered, saving)
+
+
+def _tensor_rows(table):
+    rows = {}
+    for order, nd in enumerate(table.named_d_tensors):
+        if not isinstance(nd.global_tensor_id, str):
+            raise invalid("tensor_ids", "tensor IDs must be strings")
+        rows.setdefault(nd.global_tensor_id, (order, nd))
+    return rows
+
+
+def _compatible_rows(view, rows):
+    ids = view.tensor_ids
+    return len(ids) == len(view.d_tensor_table.named_d_tensors) == len(rows) and (
+        len(ids) == len(set(ids)) and set(ids) == rows.keys()
+    )
+
+
+def _compute_box(rank, order, nd, saving):
+    designated = not saving or is_designated_writer(nd, rank, order)
+    # Interpret ownership even for a non-writer, as the interval validator does.
+    box = owned_geometry(nd, "compute", rank)
+    if designated and box is not None and box.numel:
+        return box
+    return None
+
+
+def _needs_intervals(compute, storage, c_rows, s_rows):
+    if not (_compatible_rows(compute, c_rows) and _compatible_rows(storage, s_rows)):
+        return True
+    # Interval callbacks retain their existing behavior when logical shapes
+    # have different physical axes, use StridedShard, or exceed the byte budget.
+    return any(
+        not 0 < itemsize_of(global_tensor_meta_of(nd)) <= COPY_BATCH_BYTES
+        or has_strided(nd)
+        or has_strided(s_rows[tid][1])
+        or naive_of(nd).global_tensor_meta.global_shape
+        != naive_of(s_rows[tid][1]).global_tensor_meta.global_shape
+        for tid, (_, nd) in c_rows.items()
+    )
+
+
+def _plan_compact(rank, compute_view, storage_view, saving):
+    _check_tensor_ids(compute_view, storage_view)
+    c_rows = _tensor_rows(compute_view.d_tensor_table)
+    s_rows = _tensor_rows(storage_view.d_tensor_table)
+    if _needs_intervals(compute_view, storage_view, c_rows, s_rows):
+        planner = (
+            d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
+        )
+        legacy = must_ok(planner(rank, compute_view, storage_view))
+        return _CopyPlan(payload_index_of(storage_view), legacy=legacy)
+    _check_same_tensors(compute_view, storage_view, c_rows, s_rows)
+    plan = _CopyPlan(payload_index_of(storage_view))
+    for tid in compute_view.tensor_ids:
+        order, nd = c_rows[tid]
+        box = _compute_box(rank, order, nd, saving)
+        if box is not None:
+            positions = _slot_positions(plan.index, rank, tid, box)
+            _plan_rectangular(plan, tid, box, positions, saving)
+    return plan
+
+
+def _plan_save_compact(rank, compute_view, storage_view):
+    return _plan_compact(rank, compute_view, storage_view, saving=True)
+
+
+def _plan_load_compact(rank, compute_view, storage_view):
+    return _plan_compact(rank, compute_view, storage_view, saving=False)
+
+
+def _validate_tiles(rank, compute_view, plan, saving):
+    copies = {}
+    for copy in plan.transfers:
+        copies.setdefault(copy.pos.tensor_id, []).append(copy)
+    for tid, (order, nd) in _tensor_rows(compute_view.d_tensor_table).items():
+        box = _compute_box(rank, order, nd, saving)
+        if box is None:
+            continue
+        positions = _slot_positions(plan.index, rank, tid, box)
+        _validate_tensor_tiles(
+            plan.index, box, positions, copies.pop(tid, ()), tid, saving
+        )
+    if copies:
+        raise check_failed(CHECK, f"compute tile on unowned tensor {sorted(copies)}")
+
+
+def _validate_tensor_tiles(index, box: Box, positions, copies, tid, saving):
+    # Shard placements recursively partition axis runs. Rectangular slots
+    # therefore have disjoint boxes, except identical boxes from replication.
+    # Each canonical intersection fits its own packed slot, and index slots
+    # partition each file payload by construction.
+    allowed = {
+        pos: (path, slot, piece)
+        for pos, path, slot, piece in _intersections(index, box, positions)
+    }
+    seen, covered = set(), 0
+    for copy in copies:
+        hit = allowed.get(copy.pos)
+        if hit is None:
+            raise check_failed(CHECK, f"compute {tid}: unexpected or overlapping tile")
+        path, slot, piece = hit
+        limit = min(
+            slot.contiguous_payload_offset + slot.nbytes,
+            index.files[path].payload_size,
+        )
+        if (
+            copy.storage.base < slot.contiguous_payload_offset
+            or copy.storage.end > limit
+        ):
+            raise check_failed(CHECK, f"storage {path}: tile outside its payload slot")
+        if copy != _tile_copy(copy.pos, path, slot, piece):
+            raise check_failed(
+                CHECK, f"compute {tid}: tile differs from owned intersection"
+            )
+        if piece in seen:
+            first_row = [copy.compute.base, copy.compute.base + copy.compute.width]
+            raise check_failed(
+                CHECK,
+                f"compute {tid}: overlap {first_row} / {first_row} from replicated storage",
+            )
+        if saving:
+            del allowed[copy.pos]
+        seen.add(piece)
+        covered += piece.numel
+    if (saving and allowed) or covered != box.numel:
+        raise check_failed(
+            CHECK, f"compute {tid}: plan covers {covered} of {box.numel} elements"
+        )
+
+
+def _validate_compact_save(rank, compute_view, storage_view, plan):
+    if plan.legacy is not None:
+        validate_rank_save(rank, compute_view, storage_view, plan.legacy)
+    else:
+        _validate_tiles(rank, compute_view, plan, saving=True)
+
+
+def _validate_compact_load(rank, compute_view, storage_view, plan):
+    if plan.legacy is not None:
+        validate_rank_load(rank, compute_view, storage_view, plan.legacy)
+    else:
+        _validate_tiles(rank, compute_view, plan, saving=False)
 
 
 # ------------------------------------------------------------------ B.1.3
@@ -419,7 +710,7 @@ def validate_rank_save(rank: int, compute_view, storage_view, plan: CopyPlan) ->
 
 
 def _aligned_byte_iv(nd, pairs, check: str) -> np.ndarray:
-    itemsize = global_tensor_meta_of(nd).itemsize
+    itemsize = itemsize_of(global_tensor_meta_of(nd))
     for offset, size in pairs:
         if offset < 0 or size < 0:
             raise check_failed(check, f"{nd.global_tensor_id}: negative range")
@@ -432,16 +723,18 @@ def _aligned_byte_iv(nd, pairs, check: str) -> np.ndarray:
     return _byte_iv(pairs)
 
 
-def _covers_owned(nd, rank: int, pairs, check: str) -> None:
+def _covers_owned(nd, rank: int, pairs, check: str, owned=None) -> None:
     """Plan byte ranges on a compute tensor must equal the rank's owned
     elements exactly: no overlap, no gap, no extra byte. Owned elements are
     compared in element space because a shard on a non-leading axis yields
     several disjoint byte blocks, not one [0, nbytes) interval."""
-    itemsize = global_tensor_meta_of(nd).itemsize
+    itemsize = itemsize_of(global_tensor_meta_of(nd))
     byte_iv = _aligned_byte_iv(nd, pairs, check) if pairs else EMPTY
     _assert_disjoint(byte_iv, f"compute {nd.global_tensor_id}", check)
     got = iv_normalize((byte_iv // itemsize).astype(np.int64)) if pairs else EMPTY
-    want = iv_normalize(owned_intervals(nd, "compute", rank))
+    want = iv_normalize(
+        owned_intervals(nd, "compute", rank) if owned is None else owned
+    )
     if not (got.shape == want.shape and np.array_equal(got, want)):
         raise check_failed(
             check,
@@ -475,10 +768,11 @@ def validate_rank_load(rank: int, compute_view, storage_view, plan: CopyPlan) ->
         raise check_failed(CHECK, f"compute range on unknown tensor {sorted(extra)}")
     for tid, nd in nd_by_id.items():
         pairs = by_tensor.get(tid, [])
-        owns = iv_total(owned_intervals(nd, "compute", rank)) > 0
+        owned = owned_intervals(nd, "compute", rank)
+        owns = iv_total(owned) > 0
         _check_rank_writes_only_owned(rank, tid, pairs, owns)
         if owns:
-            _covers_owned(nd, rank, pairs, CHECK)
+            _covers_owned(nd, rank, pairs, CHECK, owned)
     index, by_f = _storage_side_within(storage_view, plan, "src")
     for path, iv in by_f.items():
         total = index.files[path].payload_size

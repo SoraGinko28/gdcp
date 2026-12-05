@@ -11,6 +11,7 @@ Sessions and accessors are abstract interfaces and have no check_constraints.
 from __future__ import annotations
 
 import dataclasses
+import numbers
 from typing import Any
 
 from .result import ConstraintViolationError, ERROR_TYPES, Fail
@@ -157,28 +158,15 @@ def _named(o):
 
 
 def _naive(o):
-    from .mesh import (
-        StCacheOuterProductMesh,
-        cache_concurrency_width,
-        cache_num_nodes,
-        cache_num_steps,
-        mesh_shape,
-    )
+    from .mesh import cache_mesh_shape, is_cache_mesh, mesh_shape
     from .products import Shard, StridedShard
 
-    if type(o.mesh) is StCacheOuterProductMesh:
-        # Cache mesh participants are (num_steps x num_nodes x concurrency_width);
-        # only the spatial node dimension expands to ranks.
+    try:
         shape = (
-            cache_num_steps(o.mesh),
-            cache_num_nodes(o.mesh),
-            cache_concurrency_width(o.mesh),
+            cache_mesh_shape(o.mesh) if is_cache_mesh(o.mesh) else mesh_shape(o.mesh)
         )
-    else:
-        try:
-            shape = mesh_shape(o.mesh)
-        except Exception as exc:  # noqa: BLE001
-            return _err(o, "mesh_valid", str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _err(o, "mesh_valid", str(exc))
     if len(o.placements) != len(shape):
         return _err(
             o,
@@ -207,7 +195,7 @@ def _meta(o):
 
 
 def _layout(o):
-    from .layout import grouped_lists, list_cells
+    from .layout import disjoint_cells, grouped_lists
 
     if o.container_format not in ("safetensors", "distcp"):
         return _err(
@@ -215,56 +203,43 @@ def _layout(o):
             "container_format_unique",
             f"unknown container_format {o.container_format!r}",
         )
-    # Group physical lists by equality: entries pointing at value-equal lists
-    # (deepcopy) are the same physical file (approved delta), never by object id.
-    # Each distinct list object is hashed once per call (see grouped_lists).
-    lists = [lst for lst, _positions in grouped_lists(o)]
-    # Pass 1: labels + geometric cells + file disjointness (first-error wins).
-    seen_cells = set()
-    for lst in lists:
-        labels_error = _list_row_labels(lst)
+    # Pass 1: labels and disjointness precede any file-key checks.
+    seen_cells, leaders = set(), []
+    for lst, positions in grouped_lists(o):
+        labels_error, by_mesh = _list_row_labels(lst)
         if labels_error is not None:
             return labels_error
         try:
-            cells = set(list_cells(lst))
+            cells = disjoint_cells(by_mesh)
         except Exception as exc:  # noqa: BLE001
             return _err(o, "meshes_disjoint", str(exc))
         if seen_cells & cells:
             return _err(o, "meshes_disjoint", "a slot is covered by two files")
-        seen_cells |= cells
-    # Pass 2: file_paths keys vs the true geometric leader of each list.
-    return _check_file_path_keys(o, lists)
+        seen_cells.update(cells)
+        leaders.append((lst, positions, min(cells, default=None)))
+    return _check_file_path_keys(o, leaders)
 
 
-def _geometric_leader(o, lst):
-    """True leader = smallest actual (row, column) cell of the list's meshes.
-
-    Reuses leader_tensor_component_pos_of(lst) (single-argument, real geometry);
-    it raises Fail only on label/geometry problems, never recurses into any
-    check_constraints. Fail is mapped to a ConstraintViolationError here.
-    """
-    from .layout import leader_tensor_component_pos_of
+def _geometric_leader(o, lst, cell):
+    from .layout import leader_from_cell
 
     try:
-        return leader_tensor_component_pos_of(lst), None
+        return leader_from_cell(lst, cell), None
     except Fail as exc:
         return None, _err(o, "list_labels_match_geometry", str(exc.error.msg))
 
 
-def _check_file_path_keys(o, lists):
+def _check_file_path_keys(o, leaders):
     for pos in o.file_paths:
         if pos not in o.tensor_entries:
             msg = f"file_paths key {pos.tensor_id},{pos.rank} is not a tensor entry"
             return _err(o, "file_paths_keys_are_leaders", msg)
-    for lst in lists:
-        labels_error = _list_row_labels(lst)
-        if labels_error is not None:
-            return labels_error
-        leader, err = _geometric_leader(o, lst)
+    for lst, positions, cell in leaders:
+        leader, err = _geometric_leader(o, lst, cell)
         if err is not None:
             return err
         assert leader is not None
-        keys = [pos for pos in o.file_paths if o.tensor_entries.get(pos) == lst]
+        keys = [pos for pos in positions if pos in o.file_paths]
         if not keys:
             return _err(o, "list_has_file_path", "a physical list has no file path")
         if len(keys) > 1:
@@ -273,10 +248,6 @@ def _check_file_path_keys(o, lists):
                 "file_paths_keys_are_leaders",
                 "a physical list has more than one file path key",
             )
-        # The true geometric leader cell must itself carry an entry pointing at
-        # this list; a layout whose leader cell is missing an entry (only a
-        # non-leader row is registered) is rejected, never papered over by
-        # taking the minimum registered member.
         if o.tensor_entries.get(leader) != lst:
             return _err(
                 o,
@@ -284,11 +255,12 @@ def _check_file_path_keys(o, lists):
                 f"true leader cell {leader.tensor_id},{leader.rank} "
                 f"has no tensor entry for this physical list",
             )
-        if keys[0] != leader:
+        key = keys[0]
+        if key != leader:
             return _err(
                 o,
                 "file_paths_keys_are_leaders",
-                f"file_paths key {keys[0].tensor_id},{keys[0].rank} "
+                f"file_paths key {key.tensor_id},{key.rank} "
                 f"is not the geometric leader {leader.tensor_id},{leader.rank}",
             )
     return None
@@ -300,9 +272,11 @@ def _list(o):
     if not o.disjoint_storage_mesh_list:
         return _err(o, "list_non_empty", "disjoint_storage_mesh_list is empty")
     try:
-        labels_error = _list_row_labels(o)
-        cells = [storage_mesh_cells(m) for m in o.disjoint_storage_mesh_list]
-    except Exception as exc:
+        labels_error, cells = _list_row_labels(o)
+        if labels_error is not None:
+            # Geometry failures have priority over label errors for this type.
+            list(map(storage_mesh_cells, o.disjoint_storage_mesh_list[len(cells) :]))
+    except Exception as exc:  # noqa: BLE001
         return _err(o, "meshes_disjoint", str(exc))
     if labels_error is not None:
         return labels_error
@@ -310,7 +284,7 @@ def _list(o):
     for c in cells:
         if seen & c:
             return _err(o, "meshes_disjoint", "meshes overlap inside one list")
-        seen |= c
+        seen.update(c)
     return None
 
 
@@ -322,10 +296,10 @@ def _list_row_labels(value):
     if any(not isinstance(x, str) or not x for x in labels):
         return _err(
             value, "labels_non_empty_strings", "labels must be non-empty strings"
-        )
+        ), []
     if len(set(labels)) != len(labels):
-        return _err(value, "labels_unique", "labels must be unique")
-    covered = set()
+        return _err(value, "labels_unique", "labels must be unique"), []
+    covered, by_mesh = set(), []
     for mesh in value.disjoint_storage_mesh_list:
         tensor_count = storage_mesh_base(mesh).tensor_slots.size
         if type(tensor_count) is not TensorCount:
@@ -333,13 +307,14 @@ def _list_row_labels(value):
                 value,
                 "tensor_slots_tagged",
                 "mesh tensor slots must be tagged TensorCount",
-            )
-        for t, _ in storage_mesh_cells(mesh):
-            covered.add(t)
-    missing = [t for t in sorted(covered) if t >= len(labels)]
-    if missing:
-        return _err(value, "labels_cover_rows", f"row {missing[0]} has no label")
-    return None
+            ), by_mesh
+        cells = storage_mesh_cells(mesh)
+        by_mesh.append(cells)
+        covered.update(t for t, _ in cells)
+    missing = min((t for t in covered if t >= len(labels)), default=None)
+    if missing is not None:
+        return _err(value, "labels_cover_rows", f"row {missing} has no label"), by_mesh
+    return None, by_mesh
 
 
 def _arranged(o):
@@ -414,6 +389,62 @@ _DATA_TYPES = set(_EXTRA) | {
 # ---------------------------------------------------------------- B.2.3 / B.3.2
 
 
+def _check_roles_placements(o, roles, placements):
+    from .products import Replicate, Shard
+
+    if len(placements) != 3:
+        return _err(o, "cache_placements", "cache placements must have 3 dimensions")
+    for role, pl in zip(roles, placements):
+        err = _check_role_placement(o, role, pl, Replicate, Shard)
+        if err is not None:
+            return err
+    return None
+
+
+def _check_role_placement(o, role: str, pl, rep_cls, shard_cls):
+    if role == "spatial":
+        if type(pl) not in (rep_cls, shard_cls):
+            msg = f"cache spatial dim requires Replicate or Shard, got {type(pl).__name__}"
+            return _err(o, "cache_placements", msg)
+        return None
+    if type(pl) is not shard_cls:
+        msg = f"cache {role} dim requires Shard, got {type(pl).__name__}"
+        return _err(o, "cache_placements", msg)
+    return None
+
+
+def _check_cache_spatial_kind(o, cache_view, expected_cls):
+    from .dtensor import naive_of
+    from .mesh import cache_mesh_dim_roles
+
+    for nd in cache_view.d_tensor_table.named_d_tensors:
+        naive = naive_of(nd)
+        idx = cache_mesh_dim_roles(naive.mesh).index("spatial")
+        got = type(naive.placements[idx])
+        if got is not expected_cls:
+            msg = f"cache spatial dim requires {expected_cls.__name__}, got {got.__name__}"
+            return _err(o, "cache_placements", msg)
+    return None
+
+
+def _check_cache_placements(o):
+    from .dtensor import naive_of
+    from .mesh import cache_mesh_dim_roles, is_cache_mesh
+
+    for nd in o.d_tensor_table.named_d_tensors:
+        naive = naive_of(nd)
+        if not is_cache_mesh(naive.mesh):
+            return _err(o, "cache_mesh_type", "cache tensor mesh must be a CacheMesh")
+        try:
+            roles = cache_mesh_dim_roles(naive.mesh)
+        except Exception as exc:  # noqa: BLE001
+            return _err(o, "cache_mesh_valid", str(exc))
+        err = _check_roles_placements(o, roles, naive.placements)
+        if err is not None:
+            return err
+    return None
+
+
 def _cache_view(o):
     from .dtensor import naive_of, tensor_ids_of
     from .mesh import cache_concurrency_width, cache_node_set
@@ -422,6 +453,9 @@ def _cache_view(o):
         return _err(
             o, "tensor_ids_match_table", "tensor_ids order differs from d_tensor_table"
         )
+    err = _check_cache_placements(o)
+    if err is not None:
+        return err
     # The plan executor (propagation._view_nodes / _view_width) needs one node
     # set and one width per view; reject a mixed view before any plan builds.
     sets = {
@@ -491,54 +525,174 @@ def _st_cache_mesh(o):
     return None
 
 
-def _direct_chain(o):
-    if list(o.src.tensor_ids) != list(o.dst.tensor_ids):
-        return _err(o, "tensor_ids_match", "src and dst tensor_ids differ")
+def _check_endpoints(o):
+    from .views import ComputeDTensorsView, StorageDTensorsView
+
+    st, dt = type(o.src), type(o.dst)
+    if st is StorageDTensorsView and dt is ComputeDTensorsView:
+        return "read", None
+    if st is ComputeDTensorsView and dt is StorageDTensorsView:
+        return "write", None
+    msg = (
+        f"src/dst must pair StorageDTensorsView and ComputeDTensorsView, "
+        f"got {st.__name__} and {dt.__name__}"
+    )
+    return None, _err(o, "view_types", msg)
+
+
+def _check_cache_types(o, pairs):
+    for name, val, expected in pairs:
+        if type(val) is not expected:
+            msg = f"{name} must be {expected.__name__}, got {type(val).__name__}"
+            return _err(o, "view_types", msg)
     return None
 
 
-def _one_layer_chain(o):
-    ids = [list(v.tensor_ids) for v in (o.src, o.cache, o.dst)]
+def _check_tensor_ids_match(o, views):
+    ids = [list(v.tensor_ids) for v in views]
     if any(ids[0] != x for x in ids[1:]):
-        return _err(o, "tensor_ids_match", "src/cache/dst tensor_ids differ")
-    return _cache_subset(o, o.cache, o.dst, o.num_ranks_per_node)
+        return _err(o, "tensor_ids_match", "chain view tensor_ids differ")
+    return None
 
 
-def _two_layer_chain(o):
-    ids = [list(v.tensor_ids) for v in (o.src, o.small_cache, o.big_cache, o.dst)]
-    if any(ids[0] != x for x in ids[1:]):
-        return _err(o, "tensor_ids_match", "all legs tensor_ids differ")
-    r1 = _cache_subset(o, o.small_cache, o.big_cache, o.num_ranks_per_node)
+def _direct_rw_chain(o):
+    _direction, err = _check_endpoints(o)
+    if err is not None:
+        return err
+    return _check_tensor_ids_match(o, (o.src, o.dst))
+
+
+def _one_layer_rw_chain(o):
+    from .products import Replicate, Shard
+    from .views import CacheDTensorsView
+
+    direction, err = _check_endpoints(o)
+    if err is not None:
+        return err
+    err = _check_cache_types(o, (("cache", o.cache, CacheDTensorsView),))
+    if err is not None:
+        return err
+    err = _check_tensor_ids_match(o, (o.src, o.cache, o.dst))
+    if err is not None:
+        return err
+    expected = Replicate if direction == "read" else Shard
+    err = _check_cache_spatial_kind(o, o.cache, expected)
+    if err is not None:
+        return err
+    compute_view = o.dst if direction == "read" else o.src
+    return _cache_subset(o, o.cache, compute_view, o.num_ranks_per_node)
+
+
+def _two_layer_rw_chain(o):
+    from .products import Replicate, Shard
+    from .views import CacheDTensorsView
+
+    direction, err = _check_endpoints(o)
+    if err is not None:
+        return err
+    err = _check_cache_types(
+        o,
+        (
+            ("first_cache", o.first_cache, CacheDTensorsView),
+            ("second_cache", o.second_cache, CacheDTensorsView),
+        ),
+    )
+    if err is not None:
+        return err
+    err = _check_tensor_ids_match(o, (o.src, o.first_cache, o.second_cache, o.dst))
+    if err is not None:
+        return err
+    expected = Replicate if direction == "read" else Shard
+    for view in (o.first_cache, o.second_cache):
+        err = _check_cache_spatial_kind(o, view, expected)
+        if err is not None:
+            return err
+    if direction == "read":
+        r1 = _cache_subset(o, o.first_cache, o.second_cache, o.num_ranks_per_node)
+        if r1 is not None:
+            return r1
+        return _cache_subset(o, o.second_cache, o.dst, o.num_ranks_per_node)
+    r1 = _cache_subset(o, o.second_cache, o.first_cache, o.num_ranks_per_node)
     if r1 is not None:
         return r1
-    return _cache_subset(o, o.big_cache, o.dst, o.num_ranks_per_node)
+    return _cache_subset(o, o.first_cache, o.src, o.num_ranks_per_node)
+
+
+def _view_ranks(view, num_ranks_per_node: int) -> set:
+    from .dtensor import naive_of, participants_of
+    from .mesh import cache_node_ranks, is_cache_mesh
+
+    nds = view.d_tensor_table.named_d_tensors
+    if not nds:
+        return set()
+    is_cache = is_cache_mesh(naive_of(nds[0]).mesh)
+    ranks: set = set()
+    for nd in nds:
+        if is_cache:
+            ranks.update(cache_node_ranks(naive_of(nd).mesh, num_ranks_per_node))
+        else:
+            ranks.update(participants_of(nd, "compute"))
+    return ranks
 
 
 def _cache_subset(o, cache, dst, num_ranks_per_node: int):
-    from .mesh import is_cache_mesh_subset_of_mesh
-
-    if num_ranks_per_node <= 0:
+    if (
+        isinstance(num_ranks_per_node, bool)
+        or not isinstance(num_ranks_per_node, numbers.Integral)
+        or int(num_ranks_per_node) <= 0
+    ):
         return _err(o, "num_ranks_per_node_positive", "must be positive")
-    cache_mesh = cache.d_tensor_table.named_d_tensors[0].d_tensor.mesh
-    dst_mesh = dst.d_tensor_table.named_d_tensors[0].d_tensor.mesh
-    if not is_cache_mesh_subset_of_mesh(cache_mesh, dst_mesh, num_ranks_per_node):
+    k = int(num_ranks_per_node)
+    lhs = _view_ranks(cache, k)
+    rhs = _view_ranks(dst, k)
+    if not (lhs <= rhs):
         return _err(o, "cache_subset", "cache ranks are not a subset of dst ranks")
     return None
 
 
-def _mixed_chain(o):
+def _mixed_copy_chain(o):
+    from .chain import DisjointTensorIdsAndCopyChain, concrete_direction
+
+    dirs = set()
+    for seg in o.disjoint_tensor_ids_and_copy_chain_list:
+        if type(seg) is not DisjointTensorIdsAndCopyChain:
+            msg = "MixedDTensorsCopyChain entries must be DisjointTensorIdsAndCopyChain"
+            return _err(o, "segment_type", msg)
+        d = concrete_direction(seg.copy_chain)
+        if d is not None:
+            dirs.add(d)
     ids = [
-        x for seg in o.disjoint_tensor_ids_and_read_chain_list for x in seg.tensor_ids
+        x for seg in o.disjoint_tensor_ids_and_copy_chain_list for x in seg.tensor_ids
     ]
     if len(ids) != len(set(ids)):
         return _err(o, "tensor_ids_disjoint", "segment tensor_ids overlap")
+    if len(dirs) > 1:
+        return _err(
+            o, "direction_consistent", "mixed segments must have identical direction"
+        )
     return None
 
 
-def _disjoint_chain(o):
-    from .chain import get_tensor_ids_of_read_chain
+def _disjoint_copy_chain(o):
+    from .chain import (
+        DirectDTensorsCopyChain,
+        OneLayerCachedDTensorsCopyChain,
+        TwoLayerCachedDTensorsCopyChain,
+        get_tensor_ids_of_rw_chain,
+    )
 
-    if list(o.tensor_ids) != list(get_tensor_ids_of_read_chain(o.read_chain)):
+    concrete = (
+        DirectDTensorsCopyChain,
+        OneLayerCachedDTensorsCopyChain,
+        TwoLayerCachedDTensorsCopyChain,
+    )
+    if type(o.copy_chain) not in concrete:
+        return _err(
+            o,
+            "concrete_copy_chain",
+            "copy_chain must be a ConcreteDTensorsCopyChain",
+        )
+    if list(o.tensor_ids) != list(get_tensor_ids_of_rw_chain(o.copy_chain)):
         return _err(
             o, "tensor_ids_match_chain", "tensor_ids must equal chain tensor ids"
         )
@@ -547,11 +701,11 @@ def _disjoint_chain(o):
 
 _EXTRA["CacheDTensorsView"] = _cache_view
 _EXTRA["StCacheOuterProductMesh"] = _st_cache_mesh
-_EXTRA["DirectDTensorsReadChain"] = _direct_chain
-_EXTRA["OneLayerCachedDTensorsReadChain"] = _one_layer_chain
-_EXTRA["TwoLayerCachedDTensorsReadChain"] = _two_layer_chain
-_EXTRA["MixedDTensorsReadChain"] = _mixed_chain
-_EXTRA["DisjointTensorIdsAndReadChain"] = _disjoint_chain
+_EXTRA["DirectDTensorsCopyChain"] = _direct_rw_chain
+_EXTRA["OneLayerCachedDTensorsCopyChain"] = _one_layer_rw_chain
+_EXTRA["TwoLayerCachedDTensorsCopyChain"] = _two_layer_rw_chain
+_EXTRA["MixedDTensorsCopyChain"] = _mixed_copy_chain
+_EXTRA["DisjointTensorIdsAndCopyChain"] = _disjoint_copy_chain
 _DATA_TYPES.update(
     {
         "CacheDTensorsView",
@@ -559,10 +713,10 @@ _DATA_TYPES.update(
         "TemporalCacheMesh",
         "SpatioCacheMesh",
         "StCacheOuterProductMesh",
-        "DirectDTensorsReadChain",
-        "OneLayerCachedDTensorsReadChain",
-        "TwoLayerCachedDTensorsReadChain",
-        "MixedDTensorsReadChain",
-        "DisjointTensorIdsAndReadChain",
+        "DirectDTensorsCopyChain",
+        "OneLayerCachedDTensorsCopyChain",
+        "TwoLayerCachedDTensorsCopyChain",
+        "MixedDTensorsCopyChain",
+        "DisjointTensorIdsAndCopyChain",
     }
 )

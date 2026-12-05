@@ -246,9 +246,12 @@ def test_ordinary_rank_rejects_its_malformed_nonlocal_slot(tmp_path, monkeypatch
     index = fixture[-1]
     corrupted = deepcopy(index)
     pos = next(pos for pos in corrupted.slots if pos.rank == 3)
+    from gdtensor_conn._geometry import Ownership
+
     slot = corrupted.slots[pos][1]
-    slot.intervals = slot.intervals.copy()
-    slot.intervals[-1, 1] += 1
+    bad = slot.intervals.copy()
+    bad[-1, 1] += 1
+    slot.ownership = Ownership(None, bad)
     io = _RecordIO()
     errors = _sessions(
         tmp_path, fixture, 4, io, indices=[index, corrupted, index, index]

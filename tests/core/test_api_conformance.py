@@ -7,6 +7,7 @@ import inspect
 import re
 import types
 from pathlib import Path
+from typing import TypeAliasType
 
 import pytest
 
@@ -112,12 +113,7 @@ def test_exports_are_exactly_the_design(namespace):
 @pytest.mark.parametrize("name,fields", list(PRODUCT_FIELDS.items()))
 def test_products_mixins_and_factories(name, fields):
     design = (ROOT / "docs" / "DTensorsView-design.md").read_text()
-    if name == "TensorComponentPos":
-        match = re.search(r"^TensorComponentPos = (.*)$", design, re.MULTILINE)
-        assert match is not None
-        declaration = match.group(1)
-        declared_fields = tuple(re.findall(r"\$(\w+)", declaration))
-    elif name in ("Replicate", "Partial"):
+    if name in ("Replicate", "Partial"):
         # Field-less products: `Name = Object` on one line, no `* $field`.
         assert re.search(rf"^{name} = Object\s*$", design, re.MULTILINE)
         declared_fields = ()
@@ -169,19 +165,20 @@ def test_products_mixins_and_factories(name, fields):
         ("gdtensor.io.rank_save", ["rank", "compute_view", "storage_view"]),
         ("gdtensor.io.rank_load", ["rank", "compute_view", "storage_view"]),
         ("gdtensor.io.chain_load", ["rank", "read_chain"]),
+        ("gdtensor.io.chain_save", ["rank", "write_chain"]),
         (
             "gdtensor.io.chain_stat_mem_overhead",
-            ["read_chain"],
+            ["rw_chain"],
         ),
         (
             "gdtensor.io.chain_stat_outbound_traffic",
-            ["read_chain"],
+            ["rw_chain"],
         ),
         (
             "gdtensor.io.chain_stat_inbound_traffic",
-            ["read_chain"],
+            ["rw_chain"],
         ),
-        ("gdtensor.get_chain_tensor_ids", ["read_chain"]),
+        ("gdtensor.get_chain_tensor_ids", ["rw_chain"]),
         ("gdtensor.builder.d_tensors_view_map", ["origin", "map_core"]),
         ("gdtensor.builder.global_tensor_meta_of", ["named_d_tensor"]),
         ("gdtensor.builder.tensor_order_value_of", ["d_tensor_table", "tensor_id"]),
@@ -205,7 +202,7 @@ def test_internal_plan_and_check_declarations_match_design_without_importing_the
     design = (ROOT / "docs" / "DTensorsView-design.md").read_text()
     section = design[design.index("#### B.1.2 Plan APIs") : design.index("#### B.1.4")]
     declarations = re.findall(
-        r"^(\w+)(?:\[[^\n]*\])? =\n    (Result\[\w+\])\n(.*?)(?=^\w|^```)",
+        r"^(\w+)(?:\[[^\n]*\])? =\n     (Result\[\w+\])\n(.*?)(?=^\w|^```)",
         section,
         re.MULTILINE | re.DOTALL,
     )
@@ -221,10 +218,16 @@ def test_internal_plan_and_check_declarations_match_design_without_importing_the
                 node.name: node
                 for node in tree.body
                 if isinstance(node, ast.FunctionDef)
-                and node.name.startswith(("d_tensors_view_rank_plan_", "check_"))
+                and (
+                    (
+                        node.name.startswith("d_tensors_view_rank_")
+                        and node.name.endswith("_plan")
+                    )
+                    or node.name.startswith("check_")
+                )
             }
         )
-    assert len(expected) == 10 and functions.keys() == expected.keys()
+    assert len(expected) == 11 and functions.keys() == expected.keys()
     for name, node in functions.items():
         parameters, result = expected[name]
         assert [arg.arg for arg in node.args.args] == parameters
@@ -258,9 +261,17 @@ def test_type_aliases_and_namespace_separation():
         "StorageMesh",
         "ContentSlotsMesh",
         "CacheMesh",
-        "ConcreteDTensorsReadChain",
     ):
         assert isinstance(getattr(builder, name), types.UnionType)
+        assert not hasattr(builder, name + "BuilderMixin")
+    for name in (
+        "DTensorsCopyChain",
+        "ConcreteDTensorsCopyChain",
+        "DTensorsReadChain",
+        "DTensorsWriteChain",
+        "DTensorsRWChain",
+    ):
+        assert isinstance(getattr(builder, name), TypeAliasType)
         assert not hasattr(builder, name + "BuilderMixin")
     assert isinstance(gdtensor.Error, types.UnionType)
     assert not hasattr(builder, "Error")

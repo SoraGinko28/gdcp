@@ -15,6 +15,7 @@ Resolution (internal): a mesh resolves to an integer ndarray.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import prod
 from types import GenericAlias
 from typing import Any, List, Optional, Tuple
 
@@ -61,6 +62,8 @@ SlotOuterProductMeshBuilderMixin = make_builder_mixin(
 
 
 _hash = field_hash
+_MAX_DIM_SIZE = np.iinfo(np.intp).max
+_MAX_SLOT_COUNT = np.iinfo(np.int64).max
 
 
 @dataclass(eq=True)
@@ -228,35 +231,143 @@ def storage_mesh_base(mesh) -> SlotOuterProductMesh:
     return mesh
 
 
-def _content_slots(cs) -> Tuple[int, List[int]]:
-    if type(cs) is LiteralMesh:
-        return tag_int(cs.max, WorldSize), list(cs.ranks)
-    if type(cs) is ArrangedMesh:
-        w = tag_int(cs.size, WorldSize)
-        return w, list(range(w))
-    raise invalid("mesh", f"{type(cs).__name__} is not a ContentSlotsMesh branch")
+def _storage_base_shape(mesh):
+    if type(mesh.tensor_slots) is not ArrangedMesh:
+        raise invalid("mesh", "tensor_slots must be an ArrangedMesh")
+    rows = tag_int(mesh.tensor_slots.size, ConstantOne, TensorCount)
+    content = mesh.content_slots
+    if type(content) is ArrangedMesh:
+        width = tag_int(content.size, WorldSize)
+    elif type(content) is LiteralMesh:
+        width = tag_int(content.max, WorldSize)
+    else:
+        raise invalid(
+            "mesh", f"{type(content).__name__} is not a ContentSlotsMesh branch"
+        )
+    if rows < 0 or width < 0:
+        raise ValueError("negative dimensions are not allowed")
+    # Every nonempty reshape and slice uses strides and indices in this range.
+    if max(rows, width) > _MAX_DIM_SIZE or rows * width > _MAX_SLOT_COUNT:
+        raise ValueError("storage mesh dimensions exceed the int64 slot index range")
+    return rows, width
+
+
+def _literal_columns(content, rows, width):
+    if not rows or type(content) is ArrangedMesh:
+        return None
+    # Validate every rank, including columns outside the output slices.
+    ranks = np.asarray(list(content.ranks), dtype=np.int64)
+    columns = {}
+    for value in ranks:
+        rank = int(value)
+        if not -width <= rank < width:
+            raise IndexError(
+                f"index {rank} is out of bounds for axis 1 with size {width}"
+            )
+        columns[rank % width] = rank
+    return columns
+
+
+def _storage_reshape_shape(mesh, inner):
+    shape = tuple(mesh.shape)
+    if all(type(dim) is int and 0 <= dim <= _MAX_DIM_SIZE for dim in shape):
+        if prod(shape) == prod(inner) and len(shape) <= 32:
+            return shape
+    if int(np.prod(shape, dtype=np.int64)) != prod(inner):
+        raise invalid("mesh", f"reshape {inner} -> {shape} changes mesh size")
+    # NumPy supplies the exact dimension-coercion and reshape errors for
+    # unusual inputs. Zero strides make this a shape-only operation.
+    dummy = np.lib.stride_tricks.as_strided(np.zeros(1), inner, (0,) * len(inner))
+    return dummy.reshape(shape).shape
+
+
+def _storage_slice_ranges(mesh, shape):
+    if len(mesh.slices) != len(shape):
+        raise invalid("mesh", f"slices {len(mesh.slices)} != mesh ndim {len(shape)}")
+    ranges = tuple(
+        range(size) if s is None else range(size)[slice(s.start, s.stop, s.step)]
+        for size, s in zip(shape, mesh.slices)
+    )
+    if any(not axis for axis in ranges):
+        raise invalid("mesh", "sliced mesh is empty")
+    return ranges
+
+
+def _storage_geometry(mesh, slices):
+    if type(mesh) is SlotOuterProductMesh:
+        rows, width = _storage_base_shape(mesh)
+        return (rows, width), width, _literal_columns(mesh.content_slots, rows, width)
+    if type(mesh) not in (ReshapedMesh, SlicedMesh):
+        raise invalid("mesh", f"{type(mesh).__name__} is not a StorageMesh branch")
+    inner, width, columns = _storage_geometry(mesh.underlying_mesh, slices)
+    if type(mesh) is ReshapedMesh:
+        return _storage_reshape_shape(mesh, inner), width, columns
+    ranges = _storage_slice_ranges(mesh, inner)
+    if any(axis != range(size) for size, axis in zip(inner, ranges)):
+        slices.append((inner, ranges))
+    return tuple(map(len, ranges)), width, columns
+
+
+def _unslice(flat, shape, ranges):
+    """Map C-order output indices to the input of a basic slice."""
+    mapped = np.zeros_like(flat)
+    stride = 1
+    for size, axis in zip(reversed(shape), reversed(ranges)):
+        if len(axis) == 1:
+            coord = axis.start
+        else:
+            flat, coord = np.divmod(flat, len(axis))
+            coord = axis.start + coord * axis.step
+        mapped += coord * stride
+        stride *= size
+    return mapped
 
 
 def resolve_storage_mesh(mesh) -> Tuple[np.ndarray, int]:
     """(ndarray of slot ids ``t*W+w`` or -1, W)."""
-    if type(mesh) is not SlotOuterProductMesh:
-        if type(mesh) not in (ReshapedMesh, SlicedMesh):
-            raise invalid("mesh", f"{type(mesh).__name__} is not a StorageMesh branch")
-        inner, w_size = resolve_storage_mesh(mesh.underlying_mesh)
-        return _apply_transform(mesh, inner), w_size
-    if type(mesh.tensor_slots) is not ArrangedMesh:
-        raise invalid("mesh", "tensor_slots must be an ArrangedMesh")
-    t_size = tag_int(mesh.tensor_slots.size, ConstantOne, TensorCount)
-    w_size, w_ranks = _content_slots(mesh.content_slots)
-    # Slot id of cell (t, w) is t * W + w; columns outside w_ranks stay -1.
-    # One NumPy assignment fills every row: this grid is rebuilt for each
-    # mesh of each file list, so a Python loop over t and w dominated setup.
-    cells = np.full((t_size, w_size), -1, dtype=np.int64)
-    if t_size:
-        columns = np.asarray(w_ranks, dtype=np.int64)
-        rows = np.arange(t_size, dtype=np.int64)[:, None]
-        cells[:, columns] = rows * w_size + columns
-    return cells, w_size
+    slices: list = []
+    shape, width, columns = _storage_geometry(mesh, slices)
+    size = prod(shape)
+    if columns is not None and not slices and width:
+        # The full grid is the result; fill selected columns in one assignment.
+        cells = _literal_storage_grid(size // width, width, columns)
+        return cells.reshape(shape), width
+    flat = np.arange(size, dtype=np.int64)
+    # Reshapes preserve logical flat order. Walk slices backwards so every
+    # array allocated here has at most the final slice's number of cells.
+    for inner, ranges in reversed(slices):
+        flat = _unslice(flat, inner, ranges)
+    if columns is not None and flat.size:
+        flat = _literal_storage_ids(flat, width, columns)
+    return flat.reshape(shape), width
+
+
+def _literal_storage_grid(rows, width, columns):
+    cells = np.full((rows, width), -1, dtype=np.int64)
+    if columns:
+        ranks = np.fromiter(columns.values(), dtype=np.int64, count=len(columns))
+        cells[:, ranks] = np.arange(rows, dtype=np.int64)[:, None] * width + ranks
+    return cells
+
+
+def _literal_storage_ids(flat, width, columns):
+    if not columns:
+        return np.full_like(flat, -1)
+    indices = np.fromiter(columns, dtype=np.int64, count=len(columns))
+    ranks = np.fromiter(columns.values(), dtype=np.int64, count=len(columns))
+    rows, cols = np.divmod(flat, width)
+    if width > 8 * max(flat.size, len(columns)):
+        # A small slice of a wide mesh must not allocate the parent width.
+        order = np.argsort(indices)
+        indices, ranks = indices[order], ranks[order]
+        hits = np.minimum(np.searchsorted(indices, cols), len(indices) - 1)
+        return np.where(indices[hits] == cols, rows * width + ranks[hits], -1)
+    # A literal rank of -1 still contributes to the slot ID on later rows.
+    present = np.zeros(width, dtype=np.bool_)
+    rank_table = np.zeros(width, dtype=np.int64)
+    present[indices] = True
+    rank_table[indices] = ranks
+    return np.where(present[cols], rows * width + rank_table[cols], -1)
 
 
 def is_single_tensor_storage_mesh(mesh) -> bool:
@@ -276,7 +387,7 @@ def storage_mesh_cells(mesh) -> set:
 def mesh_shape(mesh) -> Tuple[int, ...]:
     """Shape of a compute or storage mesh."""
     if type(storage_root(mesh)) is SlotOuterProductMesh:
-        return tuple(resolve_storage_mesh(mesh)[0].shape)
+        return _storage_geometry(mesh, [])[0]
     return tuple(resolve_compute_mesh(mesh).shape)
 
 
@@ -338,6 +449,52 @@ def _cache_base(mesh):
     while type(mesh) is PermutedMesh:
         mesh = mesh.underlying_mesh
     return mesh
+
+
+def is_cache_mesh(mesh) -> bool:
+    return type(_cache_base(mesh)) is StCacheOuterProductMesh
+
+
+def _valid_cache_perm(raw) -> Tuple[int, int, int]:
+    if not isinstance(raw, (list, tuple)) or any(
+        isinstance(x, bool) or not isinstance(x, int) for x in raw
+    ):
+        raise invalid("mesh", f"bad cache mesh permutation {raw!r}")
+    perm = tuple(raw)
+    if sorted(perm) != [0, 1, 2]:
+        raise invalid("mesh", f"bad cache mesh permutation {perm}")
+    return perm
+
+
+def cache_mesh_permutation(mesh) -> Tuple[int, int, int]:
+    """Axis order of a CacheMesh over (temporal, spatial, concurrency)."""
+    perms: List[Tuple[int, int, int]] = []
+    cur = mesh
+    while type(cur) is PermutedMesh:
+        perms.append(_valid_cache_perm(cur.permutation))
+        cur = cur.underlying_mesh
+    if type(cur) is not StCacheOuterProductMesh:
+        raise invalid("mesh", f"{type(mesh).__name__} is not a CacheMesh branch")
+    order = (0, 1, 2)
+    for perm in reversed(perms):
+        order = (order[perm[0]], order[perm[1]], order[perm[2]])
+    return order
+
+
+def cache_mesh_dim_roles(mesh) -> Tuple[str, str, str]:
+    roles = ("temporal", "spatial", "concurrency")
+    perm = cache_mesh_permutation(mesh)
+    return (roles[perm[0]], roles[perm[1]], roles[perm[2]])
+
+
+def cache_mesh_shape(mesh) -> Tuple[int, int, int]:
+    base = (
+        cache_num_steps(mesh),
+        cache_num_nodes(mesh),
+        cache_concurrency_width(mesh),
+    )
+    perm = cache_mesh_permutation(mesh)
+    return (base[perm[0]], base[perm[1]], base[perm[2]])
 
 
 def cache_num_steps(mesh) -> int:
@@ -429,8 +586,10 @@ def is_cache_mesh_subset_of_mesh(lhs, rhs, num_ranks_per_node: int) -> bool:
     ranks. rhs is expanded the same way when it is a cache mesh, and is already
     in ranks when it is a compute mesh.
     """
+    if not is_cache_mesh(lhs):
+        raise invalid("lhs", f"{type(lhs).__name__} is not a CacheMesh")
     lhs_ranks = cache_node_ranks(lhs, num_ranks_per_node)
-    if type(_cache_base(rhs)) is StCacheOuterProductMesh or type(rhs) is PermutedMesh:
+    if is_cache_mesh(rhs):
         rhs_ranks = cache_node_ranks(rhs, num_ranks_per_node)
     else:
         rhs_ranks = set(resolve_compute_mesh(rhs).ravel().tolist())
