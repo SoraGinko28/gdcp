@@ -113,7 +113,10 @@ def test_independent_jobs_can_overlap(tmp_path, fmt, mode):
             entered.set()
             assert release.wait(10)
 
-    def run_peers():
+    def run_peers(pending):
+        if pending.done():
+            pending.result()
+            pytest.fail("first job finished before reaching the overlap barrier")
         jobs = 3 if loading else 1
         with ThreadPoolExecutor(max_workers=jobs) as concurrent:
             peers = [
@@ -126,9 +129,11 @@ def test_independent_jobs_can_overlap(tmp_path, fmt, mode):
         pending = pool.submit(
             _counted_operation, fmt, first, _fixture(), loading=loading, observe=pause
         )
+        # Propagate setup failures and optional-backend skips from the worker.
+        pending.add_done_callback(lambda _: entered.set())
         try:
             assert entered.wait(10)
-            run_peers()
+            run_peers(pending)
         finally:
             release.set()
         pending.result(timeout=8)
@@ -325,7 +330,7 @@ def test_full_state_votes_are_independent_of_names_and_world(
     assert standard == longer == more == larger
     # DCP adds two record-admission votes for each of the two components.
     assert (
-        standard == {"safetensors": (115, 73), "dcp": (120, 73), "hf": (100, 73)}[fmt]
+        standard == {"safetensors": (109, 73), "dcp": (114, 73), "hf": (100, 73)}[fmt]
     )
 
 
@@ -715,7 +720,7 @@ def test_rank_state_inventory_and_larger_world_fallback(tmp_path, caplog, fmt):
     source.states[0].rank_state = {"second": b"zero", **source.states[0].rank_state}
     source.states[1].rank_state["second"] = b"one"
     assert_ok(_run(fmt, root, source))
-    metadata = ".gdtensor_committed" if fmt == "hf" else desc.MANIFEST_NAME
+    metadata = ".gdtensor_committed" if fmt == "hf" else desc.OBJECTS_NAME
     recorded = json.loads((root / metadata).read_bytes())["rank_state"]
     assert recorded.keys() == source.states[0].rank_state.keys()
     for name, info in recorded.items():

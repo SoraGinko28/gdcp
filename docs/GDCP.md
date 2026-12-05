@@ -565,7 +565,7 @@ leave an unpublished revision. Retire whole checkpoint directories according
 to the training job's retention policy after readers finish. The selected
 revision contains the usual safetensors, DCP or HF directory layout; the HDFS
 URI loader expects this GDCP publication structure. For manifest-based
-formats `gdcp.inspect` reads only the selected revision's JSON manifest.
+formats `gdcp.inspect` fetches the manifest and its referenced root `objects.json`.
 
 Weights-only HF saves apply `fp32` or `bf16` conversion to floating-point tensors.
 Integer and boolean buffers round-trip bit for bit into targets of the same dtype.
@@ -589,8 +589,8 @@ subdirectory of the mount. Rank 0 checks that target and staging parent share a
 device, performs recovery and checks collisions inside the collective initialize
 step; every rank must pass that step before writing payload.
 
-Ownership comes from the old GDCP manifest (component files, objects and exact
-rank-state files), native HF index/recorded shard names, or native DCP metadata,
+Ownership comes from the GDCP manifest and its checkpoint objects (component
+files and exact rank-state files), native HF index/recorded shard names, or native DCP metadata,
 plus the format's fixed metadata/configuration names. Arbitrary filename patterns
 never establish ownership. With no recognizable checkpoint, every existing entry
 is foreign. Foreign files, directories (including nested checkpoints) and symlinks
@@ -608,7 +608,7 @@ pickle constructors or importing modules named by the file. Unreadable,
 unsupported, or malformed native metadata, including a truncated pickle frame,
 establishes no ownership, so every entry in that candidate checkpoint is foreign.
 Recovery leaves a backup in place when that metadata is needed to verify it.
-`inspect` reads only the JSON manifest. Native DCP loads also decode `.metadata`
+`inspect` reads the manifest and its referenced JSON metadata. Native DCP loads also decode `.metadata`
 as data. They can use pickle
 for non-tensor objects after collective validation of metadata and tensor
 records. Manifest-backed DCP loads use pickle for component metadata. Only load
@@ -709,13 +709,14 @@ existing durability assumptions.
 Each component has one `__{rank}_0.safetensors` file per nonempty storage
 rank. Replicated buffers and optimizer steps are stored once. Zero-size
 tensors are described in the manifest and need no payload slot. Scalars use
-physical shape `[1]` because GDTensor v1 requires nonempty shape metadata;
-the manifest's `logical_shape: []` preserves scalar semantics. File entries
-include explicit ordered slots and layout rectangles so loading does not
-depend on rerunning the current storage policy.
+physical shape `[1]` because GDTensor requires nonempty shape metadata. The
+root `objects.json` records their logical shape as `[]`. The manifest's
+`storage_view` records each component's tensor table, storage meshes, file
+paths and ordered slots. See the [manifest schema](../gdcp/schema/gdcp_manifest.schema.json).
 
-Optimizer non-tensor values live in `optimizer/objects.json`. JSON container
-tags preserve tuple/list distinctions. Extra state is stored with `torch.save`
+Rank zero writes `objects.json` before publishing the manifest. It records
+component objects, framework, world size, global step, rank-state inventory,
+logical shapes and payload file sizes. JSON tags preserve container types. Extra state is stored with `torch.save`
 in `extra_state/extra_state_rank_{rank}.pt` and loaded with pickle enabled;
 only load trusted checkpoints. GDCP writes each rank's snapshot of its rank
 state and checks the rank configuration, component sequence, and key sets
@@ -725,7 +726,7 @@ restores the original value. GDCP also checks that every declared file exists
 before publication. A failed check preserves any previous checkpoint.
 If different names resolve to the same directory on the checkpoint filesystem,
 the save fails on every rank before any tensor or rank-state payload is written.
-The GDCP manifest or HF completion marker lists the files saved for each key.
+The GDCP root `objects.json` or HF completion marker lists the files saved for each key.
 A missing declared file fails the load on every rank. When loading with a
 larger world size, only ranks outside the saved world warn and load rank 0's
 file. Values inside that fallback object are not resharded.

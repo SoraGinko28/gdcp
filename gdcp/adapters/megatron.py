@@ -38,6 +38,7 @@ from gdtensor.builder import (
     Replicate,
     Shard,
     StridedShard,
+    global_tensor_meta_of,
 )
 from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
@@ -2785,14 +2786,16 @@ def save_checkpoint(
     )
 
 
-def _read_component_objects(selected, component_name, entry):
-    if entry is None or entry["objects"] is None:
-        return {}
-    filename = entry["objects"]
-    runtime.desc._safe_relative(filename)
-    return runtime.desc.read_objects(
-        runtime._hdfs.local_file(selected / component_name / filename)
-    )
+def _manifest_optimizer_summary(manifest, opt_table):
+    order = []
+    for row in opt_table.named_d_tensors:
+        meta = global_tensor_meta_of(row)
+        order.append([row.global_tensor_id, list(meta.global_shape), meta.dtype])
+    return {
+        "order": order,
+        "logical_shapes": manifest.logical_shapes.get("optimizer", {}),
+        "objects": manifest.component_objects.get("optimizer"),
+    }
 
 
 def _hf_optimizer_summary(selected, objects, opt_tensors):
@@ -2824,21 +2827,17 @@ def _load_agreement_digest(selected, dispatch, state, adapter):
             else None
         )
     else:
-        manifest = runtime.desc.read_manifest(selected, _validate_components=False)
-        model_objects = _read_component_objects(
-            selected, "model", manifest.components.get("model")
-        )
+        rebuilt: dict[str, Any] | None = {"optimizer": None} if want_optimizer else None
+        manifest = runtime.desc.read_manifest(selected, _rebuilt_components=rebuilt)
+        model_objects = manifest.component_objects.get("model", {})
         if _TE_EXTRA in model_objects:
             state.components[0].objects[_TE_EXTRA] = None
-        opt_entry = manifest.components.get("optimizer") if want_optimizer else None
-        opt_summary = None
-        if opt_entry is not None:
-            opt_summary = {
-                "order": [
-                    [t["id"], t["shape"], t["dtype"]] for t in opt_entry["tensors"]
-                ],
-                "objects": _read_component_objects(selected, "optimizer", opt_entry),
-            }
+        opt_pair = rebuilt["optimizer"] if rebuilt is not None else None
+        opt_summary = (
+            _manifest_optimizer_summary(manifest, opt_pair[0])
+            if opt_pair is not None
+            else None
+        )
     runtime.core._validate_load_call(lambda: adapter.validate_vocab(model_objects))
     if not want_optimizer or opt_summary is None:
         return None

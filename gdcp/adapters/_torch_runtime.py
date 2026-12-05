@@ -505,8 +505,11 @@ def _load_format(root, state, *, allow_native_formats: bool = True):
     if marker == desc.MANIFEST_NAME:
         if not state.components:
             return "safetensors"
-        saved = desc.read_manifest(root, _validate_components=False)
-        formats = {item["format"] for item in saved.components.values()}
+        manifest = desc._manifest_header(root)
+        formats = {
+            view["physical_layout"]["container_format"]
+            for view in manifest["storage_view"].values()
+        }
         return "dcp" if "distcp" in formats else "safetensors"
     if marker == desc.HF_COMMITTED_NAME:
         return "hf"

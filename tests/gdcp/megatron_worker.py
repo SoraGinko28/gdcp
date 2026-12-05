@@ -1502,12 +1502,7 @@ def _phase4_meta(root, groups, full, fmt):
     )
     if fmt != "hf":
         manifest = read_manifest(path)
-        scalar = next(
-            item
-            for item in manifest.components["model"]["tensors"]
-            if item["id"] == "decoder.layers.0.scalar"
-        )
-        assert scalar["logical_shape"] == []
+        assert manifest.logical_shapes["model"]["decoder.layers.0.scalar"] == []
 
 
 def _phase4_hdfs_one(disk, groups, fmt):
@@ -4373,9 +4368,13 @@ def run_real(root):
         if fmt == "hf":
             shape = hf.read_headers(path)[embedding]["shape"]
         else:
-            tensors = read_manifest(path).components["model"]["tensors"]
+            tensors = read_manifest(path).storage_view["model"]["d_tensor_table"][
+                "named_d_tensors"
+            ]
             shape = next(
-                entry["shape"] for entry in tensors if entry["id"] == embedding
+                entry["d_tensor"]["naive"]["global_tensor_meta"]["global_shape"]
+                for entry in tensors
+                if entry["global_tensor_id"] == embedding
             )
         assert shape == [64, 32]
 

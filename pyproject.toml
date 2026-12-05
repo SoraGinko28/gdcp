@@ -18,10 +18,12 @@ torch-cpu = [
 
 [dependency-groups]
 dev = [
+    "jsonschema>=4.18",
     "pyrefly>=1.4.0",
     "pytest>=8.0",
     "ruff>=0.17.1",
     "ty==0.0.14",
+    "types-jsonschema",
 ]
 
 [tool.ruff]

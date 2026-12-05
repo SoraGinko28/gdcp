@@ -51,24 +51,29 @@ def _rank_files(rank_state):
 def _manifest_files(root):
     saved = desc.read_manifest(root)
     files = {Path(desc.MANIFEST_NAME), Path(desc.PENDING_NAME)}
-    directories = {_name(name) for name in saved.components} | {
+    directories = {_name(name) for name in saved.storage_view} | {
         _name(name) for name in saved.rank_state
     }
-    for name, component in saved.components.items():
-        files.update(_component_files(root / name, component, Path(name)))
+    if saved.manifest["objects"] is not None:
+        files.add(Path(desc.OBJECTS_NAME))
+    for name, view in saved.storage_view.items():
+        files.update(_component_files(root / name, view["physical_layout"], Path(name)))
     files.update(_rank_files(saved.rank_state))
     return files, directories
 
 
 def _component_files(root, component, prefix):
-    files = {prefix / _name(name) for name in component["files"]}
-    fixed = {_MARKER, _INDEX} if component["format"] == "safetensors" else {".metadata"}
+    names = {file["path"] for file in component["files"]}
+    files = {prefix / _name(name) for name in names}
+    fixed = (
+        {_MARKER, _INDEX}
+        if component["container_format"] == "safetensors"
+        else {".metadata"}
+    )
     files.update(prefix / name for name in fixed if os.path.lexists(root / name))
-    if component["objects"] is not None:
-        files.add(prefix / _name(component["objects"]))
     if (
-        component["format"] == "distcp"
-        and "__0_0.distcp" not in component["files"]
+        component["container_format"] == "distcp"
+        and "__0_0.distcp" not in names
         and (root / ".metadata").is_file()
     ):
         # Native DCP stores optimizer groups alongside tensors. An empty
@@ -221,28 +226,24 @@ def _dcp_complete(root):
     )
 
 
-def _component_complete(root, saved):
-    files = saved["files"]
-    if not all(
-        (root / name).is_file() and (root / name).stat().st_size == info["bytes"]
-        for name, info in files.items()
-    ):
+def _component_complete(root, physical, sizes):
+    files = {file["path"] for file in physical["files"]}
+    if not root.is_dir() or not all((root / name).is_file() for name in files):
         return False
-    if saved["objects"] is not None and not (root / saved["objects"]).is_file():
+    if not all((root / name).stat().st_size == size for name, size in sizes.items()):
         return False
-    if not files:
-        return True
-    if saved["format"] == "safetensors":
-        marker = _json(root / _MARKER)
-        return set(marker["files"]) == set(files)
+    if physical["container_format"] == "safetensors":
+        return not files or set(_json(root / _MARKER)["files"]) == files
     return _dcp_complete(root)
 
 
 def _manifest_complete(root):
     saved = desc.read_manifest(root)
     if not all(
-        _component_complete(root / name, component)
-        for name, component in saved.components.items()
+        _component_complete(
+            root / name, view["physical_layout"], saved.file_bytes.get(name, {})
+        )
+        for name, view in saved.storage_view.items()
     ):
         return False
     return all((root / name).is_file() for name in _rank_files(saved.rank_state))

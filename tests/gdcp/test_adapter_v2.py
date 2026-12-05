@@ -389,7 +389,12 @@ def test_fsdp2_checkpoint_subsets_round_trip(mesh, tmp_path, monkeypatch, fmt, p
 
     def reject_tensor_open(path, *args, **kwargs):
         if path.is_relative_to(tmp_path):
-            allowed = {desc.MANIFEST_NAME, ".gdtensor_committed", "extra_state"}
+            allowed = {
+                desc.MANIFEST_NAME,
+                desc.OBJECTS_NAME,
+                ".gdtensor_committed",
+                "extra_state",
+            }
             assert path.relative_to(tmp_path).parts[0] in allowed, path
         return original_open(path, *args, **kwargs)
 
@@ -1151,7 +1156,7 @@ def test_alias_validation_preserves_model(mesh, tmp_path, fmt):
     )
     if fmt == "native_dcp":
         (tmp_path / desc.MANIFEST_NAME).unlink()
-        (tmp_path / "model" / "objects.json").unlink()
+        (tmp_path / desc.OBJECTS_NAME).unlink()
     before = _values(target)
     error = RuntimeError if fmt == "native_dcp" else ValueError
     with pytest.raises(error, match="tied.*alias"):

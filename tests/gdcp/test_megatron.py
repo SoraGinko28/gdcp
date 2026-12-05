@@ -316,8 +316,10 @@ def test_megatron_unwraps_only_supported_wrappers(tmp_path):
     assert _unwrap_model(wrapper) == (wrapper, model)
     assert _unwrap_model(model) == (model, model)
     MegatronCheckpointer.save(tmp_path, {"model": [wrapper]})
-    saved = read_manifest(tmp_path).components["model"]["tensors"]
-    assert {item["id"] for item in saved} == {"bias", "module.weight"}
+    saved = read_manifest(tmp_path).storage_view["model"]["d_tensor_table"][
+        "named_d_tensors"
+    ]
+    assert {item["global_tensor_id"] for item in saved} == {"bias", "module.weight"}
     with pytest.raises(NotImplementedError, match="Megatron FSDP"):
         _unwrap_model(DistributedDataParallel(FullyShardedDataParallel(model)))
 
@@ -2222,15 +2224,15 @@ def test_megatron_te_extra_state_exact_allowlist_and_zip_guard(tmp_path):
     src = _BytesIOExtraLinear(5.0)
     path = tmp_path / "te-zip-ckpt"
     MegatronCheckpointer.save(path, {"model": src}, checkpoint_format="safetensors")
-    obj_path = path / "model" / "objects.json"
     import base64
-    from gdcp import desc
 
-    objs = desc.read_objects(obj_path)
-    objs[megatron._TE_EXTRA]["_extra_state"]["b64"] = base64.b64encode(evil_zip).decode(
-        "ascii"
+    _mutate_root_component_objects(
+        path,
+        "model",
+        lambda objs: objs[megatron._TE_EXTRA]["_extra_state"].__setitem__(
+            "b64", base64.b64encode(evil_zip).decode("ascii")
+        ),
     )
-    desc.write_objects(obj_path, objs)
 
     dst = _BytesIOExtraLinear(17.0)
     with pytest.raises(
@@ -2238,6 +2240,32 @@ def test_megatron_te_extra_state_exact_allowlist_and_zip_guard(tmp_path):
     ):
         MegatronCheckpointer.load(path, {"model": dst})
     assert torch.equal(dst.weight, torch.full((2, 2), 17.0))
+
+
+def _mutate_root_component_objects(path: Path, component: str, mutate) -> None:
+    from gdcp import desc
+
+    obj_path = path / desc.OBJECTS_NAME
+    doc = desc.read_checkpoint_objects(obj_path)
+    mutate(doc["components"][component])
+    doc["components"] = {
+        name: desc._encode_object(value) for name, value in doc["components"].items()
+    }
+    desc.atomic_write(obj_path, desc.json_bytes(doc))
+
+
+def _write_root_component_objects(
+    path: Path, clean_doc: dict, component: str, mutate
+) -> None:
+    from copy import deepcopy
+    from gdcp import desc
+
+    doc = deepcopy(clean_doc)
+    mutate(doc["components"][component])
+    doc["components"] = {
+        name: desc._encode_object(value) for name, value in doc["components"].items()
+    }
+    desc.atomic_write(path / desc.OBJECTS_NAME, desc.json_bytes(doc))
 
 
 def test_megatron_te_semantic_hash_framing():
@@ -2332,15 +2360,14 @@ def test_megatron_te_extra_state_preflight_structure_and_grouped(tmp_path):
     MegatronCheckpointer.save(
         path, {"model": _U8ExtraLinear(5.0)}, checkpoint_format="safetensors"
     )
-    obj_path = path / "model" / "objects.json"
-    from gdcp import desc
-
-    objs = desc.read_objects(obj_path)
     bad_raw = pickle.dumps(42, protocol=4)
-    objs[megatron._TE_EXTRA]["_extra_state"]["b64"] = base64.b64encode(bad_raw).decode(
-        "ascii"
+    _mutate_root_component_objects(
+        path,
+        "model",
+        lambda objs: objs[megatron._TE_EXTRA]["_extra_state"].__setitem__(
+            "b64", base64.b64encode(bad_raw).decode("ascii")
+        ),
     )
-    desc.write_objects(obj_path, objs)
 
     dst = _U8ExtraLinear(17.0)
     with pytest.raises(ValueError, match="malformed TransformerEngine _extra_state"):
@@ -2394,7 +2421,6 @@ def _make_simple_opt_state(torch, fill: float, *, with_scaler=False, extra_group
 
 def test_megatron_optimizer_preflight_validation_and_scheduler_keys(tmp_path):
     torch = pytest.importorskip("torch")
-    from copy import deepcopy
     from gdcp import desc
 
     # P1-5: Megatron ParamGroupOverride scheduler keys round-trip cleanly
@@ -2416,8 +2442,7 @@ def test_megatron_optimizer_preflight_validation_and_scheduler_keys(tmp_path):
     assert loaded_group["optimizer"] == "adam"
 
     # P1-4: Corrupting group options or grad_scaler values fails BEFORE mutating live weights/optimizer
-    obj_path = path / "optimizer" / "objects.json"
-    clean_doc = desc.read_objects(obj_path)
+    clean_doc = desc.read_checkpoint_objects(path / desc.OBJECTS_NAME)
     mutations = [
         (
             "lr-str",
@@ -2448,9 +2473,7 @@ def test_megatron_optimizer_preflight_validation_and_scheduler_keys(tmp_path):
         ),
     ]
     for _, mutate, pattern in mutations:
-        doc = deepcopy(clean_doc)
-        mutate(doc)
-        desc.write_objects(obj_path, doc)
+        _write_root_component_objects(path, clean_doc, "optimizer", mutate)
         target = _make_simple_opt_state(torch, 17.0, with_scaler=True)
         target["optimizer"].optimizer.state.clear()
         with pytest.raises(ValueError, match=pattern):
@@ -2474,7 +2497,7 @@ def _corrupt_rank1_opt_schedule(path_b: Path, fmt: str) -> None:
         return
     manifest_path = path_b / desc.MANIFEST_NAME
     doc = json.loads(manifest_path.read_text())
-    doc["components"]["optimizer"]["tensors"].reverse()
+    doc["storage_view"]["optimizer"]["d_tensor_table"]["named_d_tensors"].reverse()
     manifest_path.write_text(json.dumps(doc))
 
 

@@ -3,29 +3,26 @@
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import prod
 from pathlib import Path
+from string import Formatter
 
-from gdtensor.builder import (
-    ArrangedMesh,
-    DTensorTable,
-    DisjointStorageMeshList,
-    GlobalTensorMeta,
-    NaiveDTensor,
-    NamedDTensor,
-    PhysicalLayoutTable,
-    Replicate,
-    Shard,
-    Slice,
-    SlicedMesh,
-    SlotOuterProductMesh,
-    TensorComponentPos,
+from gdtensor.builder import global_tensor_meta_of
+
+from ._storage_spec import (
+    array,
+    describe_component as describe_component,
+    fields,
+    integer,
+    rebuild_component as rebuild_component,
+    safe_relative as _safe_relative,
+    shape,
+    tensor_world,
 )
-from gdtensor.tag import TensorCount, WorldSize
-
-from .policy import storage_mesh
 
 MANIFEST_NAME = "gdcp_manifest.json"
+OBJECTS_NAME = "objects.json"
 HF_COMMITTED_NAME = ".gdtensor_committed"
 PENDING_NAME = ".gdcp_pending"
 
@@ -56,205 +53,20 @@ def checkpoint_path(path):
 @dataclass
 class CheckpointDesc:
     manifest: dict
+    world_size: int | None = None
+    framework: str | None = None
+    global_steps: int | None = None
+    component_objects: dict = field(default_factory=dict)
+    rank_state: dict = field(default_factory=dict)
+    logical_shapes: dict = field(default_factory=dict)
+    file_bytes: dict = field(default_factory=dict)
 
     @property
-    def world_size(self):
-        return self.manifest["world_size"]
-
-    @property
-    def components(self):
-        return self.manifest["components"]
-
-    @property
-    def rank_state(self):
-        return self.manifest["rank_state"]
-
-    @property
-    def framework(self):
-        return self.manifest["framework"]
-
-    @property
-    def global_steps(self):
-        return self.manifest["global_steps"]
+    def storage_view(self):
+        return self.manifest["storage_view"]
 
     def to_dict(self):
         return self.manifest
-
-
-def _tensor_description(named, world_size, logical_shapes):
-    tensor = named.d_tensor
-    mesh = tensor.mesh
-    ranks = list(range(world_size))
-    if type(mesh) is SlicedMesh:
-        part = mesh.slices[0]
-        if part is not None:
-            ranks = ranks[slice(part.start, part.stop)]
-    placement = tensor.placements[0]
-    meta = tensor.global_tensor_meta
-    desc = {
-        "id": named.global_tensor_id,
-        "shape": list(meta.global_shape),
-        "dtype": meta.dtype,
-        "itemsize": meta.itemsize,
-        "placements": [{"shard": placement.axis}]
-        if type(placement) is Shard
-        else [{"replicate": None}],
-        "mesh": {"shape": [len(ranks)], "ranks": ranks},
-    }
-    if named.global_tensor_id in logical_shapes:
-        desc["logical_shape"] = list(logical_shapes[named.global_tensor_id])
-    if named.alias:
-        desc["aliases"] = list(named.alias)
-    return desc
-
-
-def describe_component(
-    table, layout, world_size, *, objects=False, logical_shapes=None, root=None
-):
-    files = {}
-    paths = _layout_paths(layout)
-    orders = {
-        named.global_tensor_id: i for i, named in enumerate(table.named_d_tensors)
-    }
-    positions = sorted(
-        layout.tensor_entries, key=lambda pos: (orders[pos.tensor_id], pos.rank)
-    )
-    for pos in positions:
-        path = paths[id(layout.tensor_entries[pos])]
-        if path not in files:
-            files[path] = {
-                "bytes": 0,
-                "slots": [],
-                "rectangles": _layout_rectangles(layout.tensor_entries[pos]),
-            }
-        files[path]["slots"].append([pos.tensor_id, pos.rank])
-    if root is not None:
-        _record_sizes(files, root)
-    return {
-        "format": layout.container_format,
-        "tensors": [
-            _tensor_description(named, world_size, logical_shapes or {})
-            for named in table.named_d_tensors
-        ],
-        "files": files,
-        "objects": "objects.json" if objects else None,
-    }
-
-
-def _layout_paths(layout):
-    """Resolve each distinct physical list once, preserving first equal leader."""
-    canonical, paths = {}, {}
-    for leader, path in layout.file_paths.items():
-        group = layout.tensor_entries.get(leader)
-        if group is not None:
-            paths[id(group)] = canonical.setdefault(group, path)
-    for pos, group in layout.tensor_entries.items():
-        if id(group) in paths:
-            continue
-        try:
-            paths[id(group)] = canonical[group]
-        except KeyError:
-            key = (pos.tensor_id, pos.rank)
-            raise ValueError(f"{key} list has no file path") from None
-    return paths
-
-
-def _record_sizes(files, root):
-    for name, info in files.items():
-        info["bytes"] = (Path(root) / name).stat().st_size
-
-
-def _layout_rectangles(group):
-    return [
-        [[part.start, part.stop, part.step] for part in mesh.slices]
-        for mesh in group.disjoint_storage_mesh_list
-    ]
-
-
-def _tensor_from_description(info, world_size):
-    ranks = info["mesh"]["ranks"]
-    if info["mesh"]["shape"] != [len(ranks)]:
-        raise ValueError(f"{info['id']}: invalid storage mesh shape")
-    if not ranks or any(
-        type(rank) is not int or not 0 <= rank < world_size for rank in ranks
-    ):
-        raise ValueError(f"{info['id']}: invalid storage ranks")
-    placements = info["placements"]
-    if placements == [{"shard": 0}]:
-        placement = Shard(0)
-    elif placements == [{"replicate": None}]:
-        placement = Replicate()
-    else:
-        raise ValueError(f"{info['id']}: unsupported storage placements")
-    tensor = NaiveDTensor(
-        GlobalTensorMeta(info["shape"], info["dtype"], info["itemsize"]),
-        [placement],
-        storage_mesh(world_size, ranks),
-    )
-    return NamedDTensor(info["id"], tensor, info.get("aliases", []))
-
-
-def _layout_file(base, ids, orders, slots, rectangles=None):
-    if rectangles is not None:
-        return DisjointStorageMeshList(
-            [
-                SlicedMesh(base, [Slice(*part) for part in rectangle])
-                for rectangle in rectangles
-            ],
-            ids,
-        )
-    meshes = [
-        SlicedMesh(
-            base,
-            [Slice(orders[tensor_id], orders[tensor_id] + 1), Slice(rank, rank + 1)],
-        )
-        for tensor_id, rank in slots
-    ]
-    return DisjointStorageMeshList(meshes, ids)
-
-
-def rebuild_component(component_desc, world_size):
-    """Rebuild saved storage, using manifest slots rather than today's policy."""
-    table = DTensorTable(
-        [
-            _tensor_from_description(info, world_size)
-            for info in component_desc["tensors"]
-        ]
-    )
-    ids = [named.global_tensor_id for named in table.named_d_tensors]
-    orders = {tensor_id: order for order, tensor_id in enumerate(ids)}
-    if len(orders) != len(ids):
-        raise ValueError("duplicate tensor id in manifest")
-    base = SlotOuterProductMesh(
-        ArrangedMesh(TensorCount(len(ids))), ArrangedMesh(WorldSize(world_size))
-    )
-    entries, paths = {}, {}
-    for name, info in component_desc["files"].items():
-        _add_layout_file(base, ids, orders, name, info, entries, paths)
-    return table, PhysicalLayoutTable(component_desc["format"], entries, paths)
-
-
-def _add_layout_file(base, ids, orders, name, info, entries, paths):
-    _safe_relative(name)
-    slots = info["slots"]
-    if not slots:
-        raise ValueError(f"{name}: file has no slots")
-    for tensor_id, _rank in slots:
-        if tensor_id not in orders:
-            raise ValueError(f"{name}: file slot references missing tensor {tensor_id}")
-    group = _layout_file(base, ids, orders, slots, info.get("rectangles"))
-    positions = [TensorComponentPos(tensor_id, rank) for tensor_id, rank in slots]
-    for pos in positions:
-        if pos in entries:
-            raise ValueError(f"{pos.tensor_id}: duplicate file slot")
-        entries[pos] = group
-    leader = min(positions, key=lambda pos: (orders[pos.tensor_id], pos.rank))
-    paths[leader] = name
-
-
-def _safe_relative(name):
-    if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
-        raise ValueError(f"invalid checkpoint filename {name!r}")
 
 
 def _completion_marker(root):
@@ -294,21 +106,99 @@ def write_manifest(path, desc):
     atomic_write(Path(path) / MANIFEST_NAME, json_bytes(manifest))
 
 
-def read_manifest(path, *, _validate_components=True, _rebuilt_components=None):
-    manifest = json.loads((Path(path) / MANIFEST_NAME).read_bytes())
-    if manifest["gdcp_version"] != 1:
+def _unique_mapping(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate checkpoint field {key!r}")
+        result[key] = value
+    return result
+
+
+def _invalid_number(number):
+    raise ValueError(f"invalid JSON number {number}")
+
+
+def _read_json(path):
+    return json.loads(
+        path.read_bytes(),
+        object_pairs_hook=_unique_mapping,
+        parse_constant=_invalid_number,
+    )
+
+
+def _manifest_header(root):
+    manifest = _read_json(Path(root) / MANIFEST_NAME)
+    fields(manifest, "gdcp_version", "storage_view", "session_configure", "objects")
+    if integer(manifest["gdcp_version"]) != 1:
         raise ValueError(f"unsupported gdcp_version {manifest['gdcp_version']!r}")
-    if type(manifest["world_size"]) is not int or manifest["world_size"] < 1:
-        raise ValueError("invalid saved world_size")
-    components = manifest["components"].items() if _validate_components else ()
-    for name, component in components:
+    if (
+        manifest["objects"] not in (None, OBJECTS_NAME)
+        or manifest["session_configure"] is not None
+    ):
+        raise ValueError("invalid manifest objects or session_configure")
+    if type(manifest["storage_view"]) is not dict:
+        raise ValueError("invalid storage_view")
+    for name in manifest["storage_view"]:
         _safe_relative(name)
-        rebuilt = rebuild_component(component, manifest["world_size"])
+    return manifest
+
+
+def read_manifest(path, *, _rebuilt_components=None):
+    root = Path(path)
+    manifest = _manifest_header(root)
+    saved = CheckpointDesc(manifest)
+    if manifest["objects"] is not None:
+        from ._hdfs import local_file
+
+        objects = read_checkpoint_objects(local_file(root / OBJECTS_NAME))
+        saved = CheckpointDesc(
+            manifest,
+            world_size=objects["world_size"],
+            framework=objects["framework"],
+            global_steps=objects["global_steps"],
+            component_objects=objects["components"],
+            rank_state=objects["rank_state"],
+            logical_shapes=objects["logical_shapes"],
+            file_bytes=objects["file_bytes"],
+        )
+        if not (
+            saved.component_objects.keys()
+            == saved.storage_view.keys()
+            == saved.file_bytes.keys()
+        ):
+            raise ValueError("objects.json component names differ from storage_view")
+        if saved.logical_shapes.keys() - saved.storage_view.keys():
+            raise ValueError("unknown logical_shapes component")
+    for name, spec in saved.storage_view.items():
+        table, layout = rebuild_component(spec, saved.world_size)
+        if saved.world_size is None and table.named_d_tensors:
+            saved.world_size = tensor_world(table.named_d_tensors[0])
+        if manifest["objects"] is not None:
+            _validate_component_objects(saved, name, table, layout)
         if _rebuilt_components is not None and name in _rebuilt_components:
-            _rebuilt_components[name] = rebuilt
-    for name in manifest["rank_state"]:
-        _safe_relative(name)
-    return CheckpointDesc(manifest)
+            _rebuilt_components[name] = table, layout
+    return saved
+
+
+def _validate_component_objects(saved, name, table, layout):
+    sizes = saved.file_bytes[name]
+    paths = set(layout.file_paths.values())
+    # DCP can have a parameter-group record outside the tensor file list.
+    allowed = paths | (
+        {"__0_0.distcp"} if layout.container_format == "distcp" else set()
+    )
+    if paths - sizes.keys() or sizes.keys() - allowed:
+        raise ValueError(f"{name}: file_bytes disagrees with physical layout")
+    logical = saved.logical_shapes.get(name, {})
+    if not logical:
+        return
+    rows = {row.global_tensor_id: row for row in table.named_d_tensors}
+    for key, dims in logical.items():
+        if key not in rows or prod(shape(dims)) != prod(
+            global_tensor_meta_of(rows[key]).global_shape
+        ):
+            raise ValueError(f"{name}: invalid logical shape for {key}")
 
 
 def _encode_object(value):
@@ -324,14 +214,19 @@ def _encode_object(value):
 
 
 def _decode_object(value):
-    if not isinstance(value, dict):
+    if value is None or type(value) in (str, bool, int, float):
         return value
-    if list(value) == ["dict"]:
-        return {key: _decode_object(item) for key, item in value["dict"]}
-    if list(value) == ["tuple"]:
-        return tuple(_decode_object(item) for item in value["tuple"])
-    if list(value) == ["list"]:
-        return [_decode_object(item) for item in value["list"]]
+    if not isinstance(value, dict) or len(value) != 1:
+        raise ValueError("invalid objects.json container")
+    tag, items = next(iter(value.items()))
+    if tag == "dict":
+        pairs = array(items)
+        if any(type(pair) is not list or len(pair) != 2 for pair in pairs):
+            raise ValueError("invalid objects.json dictionary entry")
+        return _unique_mapping((key, _decode_object(item)) for key, item in pairs)
+    if tag in ("tuple", "list"):
+        values = [_decode_object(item) for item in array(items)]
+        return tuple(values) if tag == "tuple" else values
     raise ValueError("invalid objects.json container")
 
 
@@ -346,3 +241,86 @@ def read_objects(path):
     if document["gdcp_objects_version"] != 1:
         raise ValueError("unsupported objects.json version")
     return _decode_object(document["value"])
+
+
+def write_checkpoint_objects(path, state, world_size, rank_state, file_bytes):
+    logical_shapes = {}
+    for component in state.components:
+        logical = {
+            row.global_tensor_id: component.logical_shapes[row.global_tensor_id]
+            for row in component.table.named_d_tensors
+            if row.global_tensor_id in component.logical_shapes
+        }
+        if logical:
+            logical_shapes[component.name] = logical
+    document = {
+        "gdcp_objects_version": 1,
+        "framework": state.framework,
+        "world_size": world_size,
+        "global_steps": state.global_steps,
+        "components": {c.name: _encode_object(c.objects) for c in state.components},
+        "rank_state": rank_state,
+        "logical_shapes": logical_shapes,
+        "file_bytes": file_bytes,
+    }
+    atomic_write(path, json_bytes(document))
+
+
+def _validate_rank_state(inventory, world):
+    for name, info in inventory.items():
+        _safe_relative(name)
+        fields(info, "ranks", "pattern")
+        ranks = [integer(rank, 0) for rank in array(info["ranks"])]
+        if not ranks or max(ranks) >= world or len(set(ranks)) != len(ranks):
+            raise ValueError(f"{name}: invalid rank_state ranks")
+        pattern = info["pattern"]
+        parts = Formatter().parse(pattern)
+        if any(
+            key not in (None, "rank") or spec or conversion
+            for _, key, spec, conversion in parts
+        ):
+            raise ValueError(f"{name}: invalid rank_state pattern")
+        filenames = {pattern.format(rank=rank) for rank in ranks}
+        if len(filenames) != len(ranks):
+            raise ValueError(f"{name}: duplicate rank_state filenames")
+        for filename in filenames:
+            _safe_relative(filename)
+
+
+def read_checkpoint_objects(path):
+    document = _read_json(Path(path))
+    fields(
+        document,
+        "gdcp_objects_version",
+        "framework",
+        "world_size",
+        "global_steps",
+        "components",
+        "rank_state",
+        "logical_shapes",
+        "file_bytes",
+    )
+    if integer(document["gdcp_objects_version"]) != 1:
+        raise ValueError("unsupported checkpoint objects version")
+    world = integer(document["world_size"], 1)
+    if type(document["framework"]) is not str:
+        raise ValueError("invalid checkpoint framework")
+    if document["global_steps"] is not None:
+        integer(document["global_steps"])
+    for field_name in ("components", "rank_state", "logical_shapes", "file_bytes"):
+        if type(document[field_name]) is not dict:
+            raise ValueError(f"invalid objects.json {field_name}")
+    _validate_rank_state(document["rank_state"], world)
+    for mapping in (document["logical_shapes"], document["file_bytes"]):
+        if any(type(value) is not dict for value in mapping.values()):
+            raise ValueError("invalid objects.json component mapping")
+    for sizes in document["file_bytes"].values():
+        for name, size in sizes.items():
+            _safe_relative(name)
+            integer(size, 0)
+    objects = {}
+    for name, value in document["components"].items():
+        fields(value, "dict")
+        objects[name] = _decode_object(value)
+    document["components"] = objects
+    return document

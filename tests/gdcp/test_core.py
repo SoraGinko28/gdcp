@@ -13,6 +13,7 @@ from gdcp import core, desc
 from gdcp.backend import SafeTensorsBackend
 from gdcp.state import CheckpointState
 from gdtensor_conn.iobackend import FileIO
+from tests.support.gdcp_reader import tensor_metadata
 from tests.support.gdcp import assert_ok, assert_values, collective, numpy_checkpoint
 
 
@@ -57,20 +58,21 @@ def test_numpy_collective_roundtrip_and_reshard(tmp_path, target_world):
         target.states[0].components[0].objects == source.states[0].components[0].objects
     )
     assert (tmp_path / "model" / "__0_0.safetensors").is_file()
-    assert (tmp_path / "optimizer" / "objects.json").is_file()
+    assert (tmp_path / "objects.json").is_file()
+    assert not list(tmp_path.glob("*/objects.json"))
 
 
 def test_replicated_tensors_have_exactly_one_storage_slot(tmp_path):
     fixture = numpy_checkpoint(3, initialized=True)
     assert_ok(collective(core.save, tmp_path, fixture))
-    component = json.loads((tmp_path / desc.MANIFEST_NAME).read_text())["components"][
+    component = json.loads((tmp_path / desc.MANIFEST_NAME).read_text())["storage_view"][
         "model"
     ]
     for key in ("buffer", "step"):
         occurrences = sum(
-            slot[0] == key
-            for file in component["files"].values()
-            for slot in file["slots"]
+            slot["tensor_id"] == key
+            for file in component["physical_layout"]["files"]
+            for slot in file["entries"]
         )
         assert occurrences == 1, (key, component)
 
@@ -144,7 +146,7 @@ def test_model_only_load_from_full_checkpoint(tmp_path):
     assert_values(target, source)
 
 
-def test_inspect_reads_only_manifest(tmp_path, monkeypatch):
+def test_inspect_reads_json_metadata(tmp_path, monkeypatch):
     fixture = numpy_checkpoint(2, initialized=True)
     assert_ok(collective(core.save, tmp_path, fixture))
     original_open, original_io_open = builtins.open, io.open
@@ -163,12 +165,10 @@ def test_inspect_reads_only_manifest(tmp_path, monkeypatch):
     assert type(inspected) is gb.Ok, inspected
     assert inspected.value is not None
     assert inspected.value.world_size == 2
-    tensors = {
-        item["id"]: item for item in inspected.value.components["model"]["tensors"]
-    }
-    assert tensors["weight"]["shape"] == [10, 4]
+    tensors = tensor_metadata(inspected.value.storage_view["model"])
+    assert tensors["weight"]["global_shape"] == [10, 4]
     assert tensors["bf16"]["dtype"] == "BF16"
-    assert tensors["step"]["logical_shape"] == []
+    assert inspected.value.logical_shapes["model"]["step"] == []
     assert set(tensors) == {
         item.global_tensor_id for item in fixture.table.named_d_tensors
     }
@@ -252,11 +252,11 @@ def test_empty_only_component_roundtrip_has_semantics_without_payload_files(tmp_
     inspected = core.inspect(tmp_path)
     assert type(inspected) is gb.Ok, inspected
     assert inspected.value is not None
-    component = inspected.value.components["model"]
-    assert component["files"] == {}
-    assert [(tensor["id"], tensor["shape"]) for tensor in component["tensors"]] == [
-        ("empty", [0, 3])
-    ]
+    component = inspected.value.storage_view["model"]
+    assert component["physical_layout"]["files"] == []
+    assert [
+        (key, meta["global_shape"]) for key, meta in tensor_metadata(component).items()
+    ] == [("empty", [0, 3])]
     target = numpy_checkpoint(3, initialized=False)
     _keep_empty_only(target)
     assert_ok(collective(core.load, tmp_path, target))
@@ -285,6 +285,6 @@ def test_extra_only_core_roundtrip(tmp_path):
     inspected = core.inspect(tmp_path)
     assert type(inspected) is gb.Ok, inspected
     assert inspected.value is not None
-    assert inspected.value.components == {}
+    assert inspected.value.storage_view == {}
     assert inspected.value.rank_state["extra_state"]["ranks"] == [0, 1]
     assert not list(tmp_path.rglob("*.safetensors"))
