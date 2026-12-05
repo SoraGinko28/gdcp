@@ -1509,8 +1509,7 @@ def _prepare_native_component(root, component, ctx, metadata, load_objects):
     table, layout, logical, world, records = read_component(
         root, component, metadata=metadata
     )
-    saved = desc.describe_component(table, layout, world, logical_shapes=logical)
-    core._strict_tensors(component, saved, False)
+    core._strict_tensors(component, table, logical, False)
     compute = ComputeDTensorsView(
         [named.global_tensor_id for named in component.table.named_d_tensors],
         component.table,

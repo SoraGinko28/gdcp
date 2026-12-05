@@ -362,7 +362,8 @@ def test_hdfs_rank_state_only_downloads_no_tensor_files(
     downloads = _trace_downloads(monkeypatch)
     assert_ok(_run(fmt, uri, target, loading=True))
     marker = ".gdtensor_committed" if fmt == "hf" else "gdcp_manifest.json"
-    expected = [(marker, f"extra_state/extra_state_rank_{r}.pt") for r in (0, 1, 0)]
+    metadata = (marker,) if fmt == "hf" else (marker, "objects.json")
+    expected = [(*metadata, f"extra_state/extra_state_rank_{r}.pt") for r in (0, 1, 0)]
     assert Counter(map(tuple, downloads.values())) == Counter(expected)
 
 
@@ -388,3 +389,15 @@ def test_hdfs_legacy_hf_headers_and_catalog_validation(uri):
     with pytest.raises((RuntimeError, ValueError), match="HF header disagrees"):
         load_hf(uri, state)
     assert not state["weight"].count_nonzero()
+
+
+def test_hdfs_inspect_fetches_both_json_files(uri, monkeypatch):
+    source = _fixture(2)
+    assert_ok(_run("safetensors", uri, source))
+    downloads = _trace_downloads(monkeypatch)
+    inspected = core.inspect(uri)
+    assert isinstance(inspected, Ok), inspected
+    assert inspected.value is not None
+    assert inspected.value.world_size == 2
+    assert inspected.value.rank_state["extra_state"]["ranks"] == [0, 1]
+    assert list(downloads.values()) == [["gdcp_manifest.json", "objects.json"]]

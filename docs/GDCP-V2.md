@@ -125,8 +125,8 @@ FSDP2 validates save options collectively and requires every rank to select the
 same format and HF export mode. A descriptor close failure during a save aborts
 publication on every rank.
 
-GDCP records the saved rank files in its manifest for per-rank safetensors and
-DCP, and in the completion marker for HF. A missing declared file fails
+Per-rank safetensors and DCP record saved rank files in the root `objects.json`.
+HF records them in its completion marker. A missing declared file fails
 validation on all ranks. When the loading world is larger,
 ranks outside the saved world warn and use rank 0's file. Older HF checkpoints
 without a rank-state inventory still use the rank filenames to look up state.
@@ -183,7 +183,7 @@ ownership; unrecorded legacy rank-state names remain foreign.
 Save preflight and recovery read native DCP `.metadata` as data. Unreadable,
 unsupported, or malformed metadata, including a truncated pickle frame,
 establishes no native DCP ownership. Recovery leaves a backup in place when that
-metadata is needed to verify it. `inspect` reads only the JSON manifest. Native DCP
+metadata is needed to verify it. `inspect` reads the manifest and its referenced root `objects.json`. Native DCP
 loads also decode `.metadata` as data and can use pickle for non-tensor objects
 after collective validation of metadata and tensor records. Manifest-backed DCP
 loads use pickle for component metadata. Only load DCP checkpoints you trust.

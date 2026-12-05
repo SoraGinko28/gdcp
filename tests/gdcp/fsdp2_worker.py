@@ -138,16 +138,19 @@ def atomic(args):
 def _damage(path, variant):
     manifest_path = path / "gdcp_manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    tensors = manifest["components"]["model"]["tensors"]
-    weight = next(tensor for tensor in tensors if tensor["id"] == "weight")
+    tensors = manifest["storage_view"]["model"]["d_tensor_table"]["named_d_tensors"]
+    weight = next(
+        tensor for tensor in tensors if tensor["global_tensor_id"] == "weight"
+    )
+    meta = weight["d_tensor"]["naive"]["global_tensor_meta"]
     if variant == "missing":
         tensors.remove(weight)
     elif variant == "unexpected":
-        tensors.append(dict(weight, id="unexpected.weight"))
+        tensors.append(dict(weight, global_tensor_id="unexpected.weight"))
     elif variant == "shape":
-        weight["shape"] = [11, 4]
+        meta["global_shape"] = [11, 4]
     else:
-        weight["dtype"], weight["itemsize"] = "F64", 8
+        meta["dtype"], meta["itemsize"] = "F64", 8
     manifest_path.write_text(json.dumps(manifest))
 
 
@@ -227,9 +230,7 @@ def global_steps(args):
     assert (root / "direct" / "gdcp_manifest.json").is_file()
     assert not (root / "direct" / "global_step_123").exists()
     for path in (nested, root / "direct"):
-        assert (
-            json.loads((path / "gdcp_manifest.json").read_text())["global_steps"] == 123
-        )
+        assert json.loads((path / "objects.json").read_text())["global_steps"] == 123
     print(
         f"ACCEPTANCE 11 PASS rank={get_rank()} global_step_123 and direct directory",
         flush=True,

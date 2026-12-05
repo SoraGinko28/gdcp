@@ -16,7 +16,7 @@ import safetensors
 
 from gdtensor.builder import Ok
 from gdtensor_conn.iobackend import FileIO
-from tests.support.gdcp_reader import independent_reader
+from tests.support.gdcp_reader import independent_reader, tensor_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.skipif(
@@ -258,9 +258,9 @@ def test_06_replicated_tensor_dedup(checkpoints):
     source, _oracle = checkpoints(2)
     manifest = json.loads((source / "gdcp_manifest.json").read_text())
     checked = []
-    for component, description in manifest["components"].items():
+    for component, description in manifest["storage_view"].items():
         counts = _tensor_entry_counts(source / component, description)
-        for tensor in description["tensors"]:
+        for tensor in description["d_tensor_table"]["named_d_tensors"]:
             _assert_dedup(component, tensor, counts, checked)
     assert "model.running_mean" in checked and "model.count" in checked
     assert sum(key.endswith(".step") for key in checked) == 3
@@ -269,7 +269,8 @@ def test_06_replicated_tensor_dedup(checkpoints):
 
 def _tensor_entry_counts(root, description):
     counts = {}
-    for path in description["files"]:
+    for file in description["physical_layout"]["files"]:
+        path = file["path"]
         entries = dict(safetensors.deserialize((root / path).read_bytes()))
         for name in entries:
             key = name.partition("/slot")[0]
@@ -278,11 +279,12 @@ def _tensor_entry_counts(root, description):
 
 
 def _assert_dedup(component, tensor, counts, checked):
-    replicated = tensor["placements"] == [{"replicate": None}]
-    nonempty = all(size > 0 for size in tensor["shape"])
+    naive = tensor["d_tensor"]["naive"]
+    replicated = naive["placements"] == [{"replicate": None}]
+    nonempty = all(size > 0 for size in naive["global_tensor_meta"]["global_shape"])
     if replicated and nonempty:
-        assert counts[tensor["id"]] == 1, (component, tensor)
-        checked.append(f"{component}.{tensor['id']}")
+        assert counts[tensor["global_tensor_id"]] == 1, (component, tensor)
+        checked.append(f"{component}.{tensor['global_tensor_id']}")
 
 
 def test_07_atomicity_rank_fault_and_retry(checkpoints, tmp_path):
@@ -341,12 +343,10 @@ def test_13_inspect_without_tensor_open(checkpoints, monkeypatch):
     description = result.value
     assert description is not None
     assert description.world_size == 2
-    tensors = {
-        tensor["id"]: tensor for tensor in description.components["model"]["tensors"]
-    }
-    assert tensors["weight"]["shape"] == [10, 4]
+    tensors = tensor_metadata(description.storage_view["model"])
+    assert tensors["weight"]["global_shape"] == [10, 4]
     assert tensors["tiny"]["dtype"] == "BF16"
-    assert tensors["count"]["logical_shape"] == []
+    assert description.logical_shapes["model"]["count"] == []
     assert set(tensors) == {"weight", "tiny", "bias", "running_mean", "count", "empty"}
     assert any(path.endswith("gdcp_manifest.json") for path in opened)
     print(

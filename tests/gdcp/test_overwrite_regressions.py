@@ -251,6 +251,7 @@ def test_entry_created_after_obsolete_scan_is_retained_on_retry(
     ("fmt", "name"),
     [
         ("safetensors", "model/__0_0.safetensors"),
+        ("safetensors", "objects.json"),
         ("dcp", "model/__0_0.distcp"),
         ("hf", "model.safetensors"),
     ],
@@ -288,6 +289,7 @@ def test_old_recorded_component_rank_and_object_files_are_removed(tmp_path, fmt)
     assert_ok(_run(fmt, root, new))
     assert not (root / "optimizer").exists()
     assert not (root / "extra_state").exists()
+    assert desc.read_manifest(root).component_objects == {"model": {}}
     assert not (root / "model" / "objects.json").exists()
     suffix = "safetensors" if fmt == "safetensors" else "distcp"
     assert not (root / "model" / f"__1_0.{suffix}").exists()
@@ -590,6 +592,7 @@ def test_native_dcp_metadata_owns_recorded_files_without_gdcp_manifest(tmp_path)
         state.rank_state.clear()
     assert_ok(_run("dcp", root, old))
     (root / desc.MANIFEST_NAME).unlink()
+    (root / desc.OBJECTS_NAME).unlink()
     old_rank = root / "model" / "__1_0.distcp"
     assert old_rank.exists()
     foreign = root / "model" / "__99_0.distcp"

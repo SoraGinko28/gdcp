@@ -9,7 +9,7 @@ import pytest
 
 import gdtensor.builder as gb
 from gdtensor.tag import WorldSize
-from gdcp import core, desc
+from gdcp import _storage_spec, core, desc
 from gdcp.policy import PerRankPolicy
 from gdcp.state import RankContext
 from tests.support.gdcp import assert_ok, collective, numpy_checkpoint
@@ -38,7 +38,7 @@ def test_inventory_classifies_each_group_once(monkeypatch, world):
     counts = {"equalities": 0, "rectangles": 0, "hashes": 0}
     equality = gb.DisjointStorageMeshList.__eq__
     group_hash = gb.DisjointStorageMeshList.__hash__
-    rectangles = desc._layout_rectangles
+    rectangles = _storage_spec._encode_meshes
 
     def equal(left, right):
         counts["equalities"] += 1
@@ -54,9 +54,9 @@ def test_inventory_classifies_each_group_once(monkeypatch, world):
 
     monkeypatch.setattr(gb.DisjointStorageMeshList, "__eq__", equal)
     monkeypatch.setattr(gb.DisjointStorageMeshList, "__hash__", hashed)
-    monkeypatch.setattr(desc, "_layout_rectangles", convert)
-    value = desc.describe_component(table, layout, world)
-    assert len(value["files"]) == world
+    monkeypatch.setattr(_storage_spec, "_encode_meshes", convert)
+    value = desc.describe_component(table, layout)
+    assert len(value["physical_layout"]["files"]) == world
     assert counts["equalities"] <= 2 * world
     assert counts["hashes"] <= 3 * world
     assert counts["rectangles"] == world
@@ -64,24 +64,25 @@ def test_inventory_classifies_each_group_once(monkeypatch, world):
 
 def test_inventory_preserves_equal_distinct_and_first_path(monkeypatch):
     table, layout = _layout()
-    before = desc.describe_component(table, layout, 8)
+    before = desc.describe_component(table, layout)
     pos = list(layout.tensor_entries)[1]
     layout.tensor_entries[pos] = copy.deepcopy(layout.tensor_entries[pos])
-    assert desc.describe_component(table, layout, 8) == before
+    assert desc.describe_component(table, layout) == before
     # Each call observes mutable file paths; no identity cache crosses calls.
     leader = next(iter(layout.file_paths))
     old = layout.file_paths[leader]
     layout.file_paths[leader] = "renamed.safetensors"
-    value = desc.describe_component(table, layout, 8)
-    assert old not in value["files"]
-    assert "renamed.safetensors" in value["files"]
+    value = desc.describe_component(table, layout)
+    paths = [file["path"] for file in value["physical_layout"]["files"]]
+    assert old not in paths
+    assert "renamed.safetensors" in paths
 
 
 def test_inventory_rejects_group_without_path():
     table, layout = _layout()
     del layout.file_paths[next(iter(layout.file_paths))]
     with pytest.raises(ValueError, match="no file path"):
-        desc.describe_component(table, layout, 8)
+        desc.describe_component(table, layout)
 
 
 def test_load_rebuilds_each_component_once_including_unrequested(tmp_path, monkeypatch):
@@ -105,8 +106,8 @@ def test_reused_layout_still_rejects_invalid_unrequested_component(tmp_path):
     assert_ok(collective(core.save, tmp_path, source))
     manifest = tmp_path / desc.MANIFEST_NAME
     document = json.loads(manifest.read_text())
-    files = document["components"]["optimizer"]["files"]
-    next(iter(files.values()))["slots"][0][0] = "missing.tensor"
+    files = document["storage_view"]["optimizer"]["physical_layout"]["files"]
+    files[0]["entries"][0]["tensor_id"] = "missing.tensor"
     manifest.write_bytes(desc.json_bytes(document))
     target = numpy_checkpoint(2, initialized=False)
     results = collective(core.load, tmp_path, target)
@@ -162,11 +163,11 @@ def test_agreement_releases_schema_before_votes():
 
 def test_inventory_preserves_first_equal_file_leader():
     table, layout = _layout()
-    before = desc.describe_component(table, layout, 8)
+    before = desc.describe_component(table, layout)
     pos = list(layout.tensor_entries)[1]
     layout.tensor_entries[pos] = copy.deepcopy(layout.tensor_entries[pos])
     layout.file_paths[pos] = "later.safetensors"
-    assert desc.describe_component(table, layout, 8) == before
+    assert desc.describe_component(table, layout) == before
 
 
 def test_fragmented_rectangles_are_recorded_once_and_in_order(monkeypatch):
@@ -180,17 +181,18 @@ def test_fragmented_rectangles_are_recorded_once_and_in_order(monkeypatch):
     ]
     assert type(layout.check_constraints()) is gb.Ok
     calls = []
-    convert = desc._layout_rectangles
+    convert = _storage_spec._encode_meshes
 
     def rectangles(value):
         calls.append(value)
         return convert(value)
 
-    monkeypatch.setattr(desc, "_layout_rectangles", rectangles)
-    inventory = desc.describe_component(table, layout, 8)
+    monkeypatch.setattr(_storage_spec, "_encode_meshes", rectangles)
+    inventory = desc.describe_component(table, layout)
     assert len(calls) == 8
     path = layout.file_paths[leader]
-    assert inventory["files"][path]["rectangles"] == [
-        [[0, 16, None], [0, 1, None]],
-        [[16, 32, None], [0, 1, None]],
+    file = next(f for f in inventory["physical_layout"]["files"] if f["path"] == path)
+    assert [mesh["sliced"]["slices"] for mesh in file["meshes"]] == [
+        [{"start": a, "stop": b, "step": None}, {"start": 0, "stop": 1, "step": None}]
+        for a, b in [(0, 16), (16, 32)]
     ]

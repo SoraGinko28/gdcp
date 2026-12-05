@@ -275,6 +275,10 @@ def localize(path, stack, *, latest=False, manifest_only=False, selective=False)
     local = Path(stack.enter_context(TemporaryDirectory(prefix="gdcp-hdfs-read-")))
     if manifest_only:
         _download_file(client, remote / desc.MANIFEST_NAME, local / desc.MANIFEST_NAME)
+        if desc._manifest_header(local)["objects"] == desc.OBJECTS_NAME:
+            _download_file(
+                client, remote / desc.OBJECTS_NAME, local / desc.OBJECTS_NAME
+            )
     else:
         cache = _ReadCache(client, remote, local)
         _stage_metadata(cache, selective, stack)

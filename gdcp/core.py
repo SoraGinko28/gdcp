@@ -33,6 +33,7 @@ from gdtensor.io import (
 from gdtensor_conn._geometry import _mesh, naive_of, owned_intervals
 
 from . import _hdfs, desc
+from ._storage_spec import layout_paths
 from ._transaction import PREFLIGHT, DirectoryTransaction
 from .backend import SafeTensorsBackend, _raise_io_interrupt
 from .policy import PerRankPolicy
@@ -314,24 +315,10 @@ def _save_one(agreement, compute, storage):
     return result
 
 
-def _save_objects(path, component, ctx):
-    if ctx.rank == 0 and component.objects:
-        desc.write_objects(
-            Path(path) / component.name / "objects.json", component.objects
-        )
-
-
-def _save_components(path, prepared, agreement):
-    ctx = agreement.ctx
+def _save_components(prepared, agreement):
     for component, compute, storage in prepared:
         result = agreement.phase(
             f"save {component.name}", lambda: _save_one(agreement, compute, storage)
-        )
-        if type(result) is Err:
-            return result
-        result = agreement.phase(
-            f"objects {component.name}",
-            lambda: _save_objects(path, component, ctx),
         )
         if type(result) is Err:
             return result
@@ -360,23 +347,23 @@ def _rank_state_inventory(rank_state, ctx):
 def _publish(path, state, prepared, ctx, inventory):
     if ctx.rank != 0:
         return
-    components = {}
-    for component, compute, storage in prepared:
-        components[component.name] = desc.describe_component(
-            storage.d_tensor_table,
-            storage.physical_layout,
-            ctx.world_size,
-            objects=bool(component.objects),
-            logical_shapes=component.logical_shapes,
-            root=Path(path) / component.name,
-        )
+    views, sizes = {}, {}
+    for component, _, storage in prepared:
+        layout = storage.physical_layout
+        views[component.name] = desc.describe_component(storage.d_tensor_table, layout)
+        root = Path(path) / component.name
+        files = set(layout.file_paths.values())
+        if layout.container_format == "distcp" and (root / "__0_0.distcp").is_file():
+            files.add("__0_0.distcp")
+        sizes[component.name] = {name: (root / name).stat().st_size for name in files}
+    desc.write_checkpoint_objects(
+        Path(path) / desc.OBJECTS_NAME, state, ctx.world_size, inventory, sizes
+    )
     manifest = {
         "gdcp_version": 1,
-        "framework": state.framework,
-        "world_size": ctx.world_size,
-        "global_steps": state.global_steps,
-        "components": components,
-        "rank_state": inventory,
+        "storage_view": views,
+        "session_configure": None,
+        "objects": desc.OBJECTS_NAME,
     }
     desc.write_manifest(path, manifest)
     (Path(path) / desc.PENDING_NAME).unlink()
@@ -391,29 +378,24 @@ def _planned_rank_files(rank_state, ctx):
 
 
 def _planned_files(state, prepared, ctx, rank_state):
-    files = {Path(desc.MANIFEST_NAME), Path(desc.PENDING_NAME)}
+    files = {Path(desc.MANIFEST_NAME), Path(desc.PENDING_NAME), Path(desc.OBJECTS_NAME)}
     files.update(Path(component.name) for component in state.components)
     files.update(_planned_rank_files(rank_state, ctx))
     for component, _compute, storage in prepared:
         prefix = Path(component.name)
-        saved = desc.describe_component(
-            storage.d_tensor_table, storage.physical_layout, ctx.world_size
-        )
-        files.update(prefix / name for name in saved["files"])
-        if saved["files"]:
-            fixed = (
-                (".metadata",)
-                if saved["format"] != "safetensors"
-                else (".gdtensor_committed", "model.safetensors.index.json")
-            )
-            files.update(prefix / name for name in fixed)
-        if component.objects:
-            files.add(prefix / "objects.json")
-        if saved["format"] == "distcp":
+        layout = storage.physical_layout
+        for path in layout.file_paths.values():
+            desc._safe_relative(path)
+            files.add(prefix / path)
+        if layout.container_format == "distcp":
             files.add(prefix / ".metadata")
-        if component.objects and saved["format"] == "distcp":
+        elif layout.file_paths:
+            files.update(
+                prefix / name
+                for name in (desc.HF_COMMITTED_NAME, "model.safetensors.index.json")
+            )
+        if layout.container_format == "distcp" and component.objects:
             files.add(prefix / "__0_0.distcp")
-        del saved
     return files
 
 
@@ -457,7 +439,7 @@ def _save_staged(transaction, state, agreement, inventory, policy, backend):
     )
     if type(initialized) is Err:
         return initialized
-    result = _save_components(path, prepared.value, agreement)
+    result = _save_components(prepared.value, agreement)
     if type(result) is Err:
         return result
     result = agreement.phase(
@@ -766,7 +748,7 @@ def _require_not_pending(path):
 
 
 def inspect(path) -> Result[desc.CheckpointDesc]:
-    """Read only the JSON manifest, without opening tensor or object files."""
+    """Read the checkpoint JSON metadata without opening tensor payloads."""
     try:
         with ExitStack() as stack:
             local, _ = _hdfs.localize(path, stack, manifest_only=True)
@@ -776,11 +758,11 @@ def inspect(path) -> Result[desc.CheckpointDesc]:
         return _error("inspect", exc)
 
 
-def _strict_tensors(component, saved, strict):
+def _strict_tensors(component, table, logical_shapes, strict):
     actual = {
         named.global_tensor_id: named for named in component.table.named_d_tensors
     }
-    expected = {info["id"]: info for info in saved["tensors"]}
+    expected = {row.global_tensor_id: row for row in table.named_d_tensors}
     missing = actual.keys() - expected.keys()
     unexpected = expected.keys() - actual.keys()
     if missing:
@@ -788,19 +770,20 @@ def _strict_tensors(component, saved, strict):
     if strict and unexpected:
         raise ValueError(f"{component.name}: unexpected key {sorted(unexpected)[0]}")
     for tensor_id, named in actual.items():
-        _strict_tensor(component, tensor_id, named, expected[tensor_id])
+        _strict_tensor(component, tensor_id, named, expected[tensor_id], logical_shapes)
 
 
-def _strict_tensor(component, tensor_id, named, saved):
+def _strict_tensor(component, tensor_id, named, saved, logical_shapes):
+    expected = global_tensor_meta_of(saved)
     meta = global_tensor_meta_of(named)
     logical = component.logical_shapes.get(tensor_id, list(meta.global_shape))
-    if list(meta.global_shape) != saved["shape"] or logical != saved.get(
-        "logical_shape", saved["shape"]
+    if meta.global_shape != expected.global_shape or logical != logical_shapes.get(
+        tensor_id, expected.global_shape
     ):
         raise ValueError(f"{component.name}: shape mismatch for {tensor_id}")
-    if meta.dtype != saved["dtype"] or meta.itemsize != saved["itemsize"]:
+    if meta.dtype != expected.dtype or meta.itemsize != expected.itemsize:
         raise ValueError(f"{component.name}: dtype mismatch for {tensor_id}")
-    if sorted(named.alias) != sorted(saved.get("aliases", [])):
+    if sorted(named.alias) != sorted(saved.alias):
         raise _Failure(
             _LoadValidationError(
                 ValueError(
@@ -810,20 +793,24 @@ def _strict_tensor(component, tensor_id, named, saved):
         )
 
 
-def _load_objects(path, component, saved, strict, validate_groups=None):
-    objects = {}
-    if saved["objects"] is not None:
-        desc._safe_relative(saved["objects"])
-        objects = desc.read_objects(
-            _hdfs.local_file(Path(path) / component.name / saved["objects"])
-        )
+def _load_objects(component, description, table, validate_groups, strict):
+    objects = description.component_objects.get(component.name, {})
     if validate_groups is not None:
+        tensors = {}
+        logical = description.logical_shapes.get(component.name, {})
+        for row in table.named_d_tensors:
+            meta = global_tensor_meta_of(row)
+            key = row.global_tensor_id
+            tensors[key] = {
+                "shape": logical.get(key, meta.global_shape),
+                "dtype": meta.dtype,
+            }
         component = _validate_load_call(
             lambda: validate_groups(
                 objects.get("param_groups"),
-                objects.keys() | {t["id"] for t in saved["tensors"]},
+                objects.keys() | tensors.keys(),
                 objects,
-                {t["id"]: t for t in saved["tensors"]},
+                tensors,
             )
         )
     missing = component.objects.keys() - objects.keys()
@@ -831,7 +818,7 @@ def _load_objects(path, component, saved, strict, validate_groups=None):
     if missing or (strict and unexpected):
         key = sorted(missing or unexpected)[0]
         raise ValueError(f"{component.name}: objects key mismatch for {key}")
-    return objects
+    return component, objects
 
 
 def _prepare_load(path, state, ctx, backend, strict, validate_groups):
@@ -844,62 +831,52 @@ def _prepare_load(path, state, ctx, backend, strict, validate_groups):
         )
     _require_not_pending(path)
     rebuilt = dict.fromkeys(component.name for component in state.components)
-    description = desc.read_manifest(
-        path,
-        _validate_components=bool(state.components),
-        _rebuilt_components=rebuilt,
-    )
-    optimizer_objects = None
-    if validate_groups is not None and "optimizer" in description.components:
-        optimizer = next(c for c in state.components if c.name == "optimizer")
-        optimizer_objects = _load_objects(
-            path,
-            optimizer,
-            description.components["optimizer"],
-            strict,
-            validate_groups,
-        )
+    description = desc.read_manifest(path, _rebuilt_components=rebuilt)
     prepared = []
     for component in state.components:
-        objects = optimizer_objects if component.name == "optimizer" else None
-        item = _prepare_load_component(
-            path,
+        layout_pair = rebuilt[component.name]
+        if layout_pair is None:
+            raise ValueError(f"missing component {component.name}")
+        table, layout = layout_pair
+        component, objects = _load_objects(
             component,
             description,
-            ctx,
-            backend,
+            table,
+            validate_groups if component.name == "optimizer" else None,
             strict,
-            objects,
-            rebuilt=rebuilt.pop(component.name, None),
         )
-        prepared.append(item)
+        _strict_tensors(
+            component, table, description.logical_shapes.get(component.name, {}), strict
+        )
+        prepared.append(
+            _prepare_load_component(
+                path,
+                component,
+                ctx,
+                backend,
+                objects,
+                table,
+                layout,
+                description.file_bytes.get(component.name, {}),
+            )
+        )
     return prepared, (description.rank_state, description.world_size)
 
 
 def _prepare_load_component(
-    path, component, description, ctx, backend, strict, objects, *, rebuilt=None
+    path, component, ctx, backend, objects, table, layout, sizes
 ):
-    if component.name not in description.components:
-        raise ValueError(f"missing component {component.name}")
-    saved = description.components[component.name]
-    _strict_tensors(component, saved, strict)
-    if objects is None:
-        objects = _load_objects(path, component, saved, strict)
     compute = _compute_view(component)
     _require(compute.check_constraints())
-    table, layout = (
-        desc.rebuild_component(saved, description.world_size)
-        if rebuilt is None
-        else rebuilt
-    )
     root = Path(path) / component.name
-    for name, info in saved["files"].items():
-        size = info.get("bytes")
-        if size and _hdfs.file_size(root / name) != size:
+    for name, size in sizes.items():
+        if _hdfs.file_size(root / name) != size:
             raise ValueError(f"{component.name}: file size mismatch for {name}")
     if _hdfs.cache_for(root) is not None:
         metadata = (
-            ".metadata" if saved["format"] == "distcp" else desc.HF_COMMITTED_NAME
+            ".metadata"
+            if layout.container_format == "distcp"
+            else desc.HF_COMMITTED_NAME
         )
         if _hdfs.is_file(root / metadata):
             _hdfs.local_file(root / metadata)
@@ -966,7 +943,7 @@ def _load_positions(compute, storage, session, rank, filenames):
     if index is None:
         # Third-party session implementations need not expose a payload index.
         layout = storage.physical_layout
-        paths = desc._layout_paths(layout)
+        paths = layout_paths(layout)
         return [
             pos
             for pos, group in layout.tensor_entries.items()
