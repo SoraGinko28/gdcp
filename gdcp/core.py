@@ -27,7 +27,7 @@ from gdtensor.builder import (
 from gdtensor.io import (
     validate_single_writer_save,
     rank_load,
-    rank_load_files,
+    prepare_rank_load,
     rank_save,
 )
 from gdtensor.session import StorageSaveSession
@@ -1020,7 +1020,7 @@ def _load_rank_blob(name, files, rank, saved_world):
     return _hdfs.local_file(files[0]).read_bytes()
 
 
-def _load_one(ctx, compute, storage):
+def _load_one(ctx, compute, storage, prepared):
     if not storage.physical_layout.tensor_entries:
         return Ok(None)
     accessor = compute.data_accessor
@@ -1030,7 +1030,7 @@ def _load_one(ctx, compute, storage):
     )
     try:
         _admit_arm(ctx, accessor)
-        result = rank_load(ctx.rank, compute, storage)
+        result = rank_load(ctx.rank, compute, storage, prepared=prepared)
         _raise_io_interrupt(storage)
         if type(result) is Ok:
             getattr(accessor, "_gdcp_drain", lambda: None)()
@@ -1094,13 +1094,13 @@ def _slot_intersects(local, intervals):
 
 
 def _prepare_load_view(ctx, compute, storage, stack, root):
-    filenames = _require(rank_load_files(ctx.rank, compute, storage))
+    filenames, prepared = _require(prepare_rank_load(ctx.rank, compute, storage))
     cache = _hdfs.cache_for(root)
     if cache is not None:
         for filename in filenames:
             cache.fetch_payload(root, filename)
     if not storage.physical_layout.tensor_entries:
-        return storage
+        return storage, prepared
     assert storage.begin_load is not None
     session = _require(storage.begin_load(storage, ctx.rank))
     unused = session
@@ -1132,7 +1132,7 @@ def _prepare_load_view(ctx, compute, storage, stack, root):
     for pos in positions:
         _require(session.get_file_offset(pos))
     getattr(session, "_finish_preflight", lambda positions: None)(local)
-    return replace(storage, begin_load=begin_load)
+    return replace(storage, begin_load=begin_load), prepared
 
 
 def _load_payloads(views, ctx, load_rank_state, *, preflight=None, validate=None):
@@ -1187,9 +1187,9 @@ def _validate_load(views, ctx, validate, stack):
 
 
 def _copy_load_payloads(views, ctx):
-    for name, compute, storage in views:
+    for name, compute, (storage, prepared) in views:
         result = _collective(
-            ctx, f"load {name}", lambda: _load_one(ctx, compute, storage)
+            ctx, f"load {name}", lambda: _load_one(ctx, compute, storage, prepared)
         )
         if type(result) is Err:
             return result
