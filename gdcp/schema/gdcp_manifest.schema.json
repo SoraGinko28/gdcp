@@ -1,0 +1,642 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/gdcp_manifest.CheckpointManifest",
+  "$defs": {
+    "gdcp_manifest.CheckpointManifest": {
+      "type": "object",
+      "properties": {
+        "gdcp_version": {
+          "const": 1
+        },
+        "storage_view": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/gdcp_manifest.StorageViewSpec"
+          }
+        },
+        "session_configure": {
+          "$ref": "#/$defs/gdcp_manifest.SessionConfigure"
+        },
+        "objects": {
+          "oneOf": [
+            {
+              "const": "objects.json"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "gdcp_version",
+        "storage_view",
+        "session_configure",
+        "objects"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.StorageViewSpec": {
+      "type": "object",
+      "properties": {
+        "d_tensor_table": {
+          "$ref": "#/$defs/gdcp_manifest.DTensorTable"
+        },
+        "physical_layout": {
+          "$ref": "#/$defs/gdcp_manifest.PhysicalLayoutTable"
+        }
+      },
+      "required": [
+        "d_tensor_table",
+        "physical_layout"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.DTensorTable": {
+      "type": "object",
+      "properties": {
+        "named_d_tensors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.NamedDTensor"
+          }
+        }
+      },
+      "required": [
+        "named_d_tensors"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.NamedDTensor": {
+      "type": "object",
+      "properties": {
+        "global_tensor_id": {
+          "type": "string"
+        },
+        "d_tensor": {
+          "$ref": "#/$defs/gdcp_manifest.GenericDTensor"
+        },
+        "alias": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "global_tensor_id",
+        "d_tensor",
+        "alias"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.GenericDTensor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "naive": {
+              "$ref": "#/$defs/gdcp_manifest.NaiveDTensor"
+            }
+          },
+          "required": [
+            "naive"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reshaped": {
+              "$ref": "#/$defs/gdcp_manifest.ReshapedDTensor"
+            }
+          },
+          "required": [
+            "reshaped"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "gdcp_manifest.NaiveDTensor": {
+      "type": "object",
+      "properties": {
+        "global_tensor_meta": {
+          "$ref": "#/$defs/gdcp_manifest.GlobalTensorMeta"
+        },
+        "placements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.Placement"
+          }
+        },
+        "mesh": {
+          "$ref": "#/$defs/gdcp_manifest.SingleTensorStorageMesh"
+        }
+      },
+      "required": [
+        "global_tensor_meta",
+        "placements",
+        "mesh"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.GlobalTensorMeta": {
+      "type": "object",
+      "properties": {
+        "global_shape": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "dtype": {
+          "type": "string"
+        },
+        "itemsize": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "global_shape",
+        "dtype",
+        "itemsize"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.Placement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "shard": {
+              "$ref": "#/$defs/gdcp_manifest.Shard"
+            }
+          },
+          "required": [
+            "shard"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "replicate": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "replicate"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "partial": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "partial"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "gdcp_manifest.Shard": {
+      "type": "object",
+      "properties": {
+        "axis": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "axis"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.SingleTensorStorageMesh": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "slot_outer_product": {
+              "type": "object",
+              "properties": {
+                "tensor_slots": {
+                  "$ref": "#/$defs/gdcp_manifest.SingleTensorSlots"
+                },
+                "content_slots": {
+                  "$ref": "#/$defs/gdcp_manifest.ContentSlotsMesh"
+                }
+              },
+              "required": [
+                "tensor_slots",
+                "content_slots"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "slot_outer_product"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reshaped": {
+              "type": "object",
+              "properties": {
+                "underlying_mesh": {
+                  "$ref": "#/$defs/gdcp_manifest.SingleTensorStorageMesh"
+                },
+                "shape": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "required": [
+                "underlying_mesh",
+                "shape"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "reshaped"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sliced": {
+              "type": "object",
+              "properties": {
+                "underlying_mesh": {
+                  "$ref": "#/$defs/gdcp_manifest.SingleTensorStorageMesh"
+                },
+                "slices": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/gdcp_manifest.Slice"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "underlying_mesh",
+                "slices"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "sliced"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "gdcp_manifest.SingleTensorSlots": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "object",
+          "properties": {
+            "constant_one": {
+              "const": 1
+            }
+          },
+          "required": [
+            "constant_one"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "size"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.ContentSlotsMesh": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "literal": {
+              "type": "object",
+              "properties": {
+                "ranks": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "max": {
+                  "$ref": "#/$defs/gdcp_manifest.WorldSize"
+                }
+              },
+              "required": [
+                "ranks",
+                "max"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "literal"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "arranged": {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "$ref": "#/$defs/gdcp_manifest.WorldSize"
+                }
+              },
+              "required": [
+                "size"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "arranged"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "gdcp_manifest.WorldSize": {
+      "type": "object",
+      "properties": {
+        "world_size": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "world_size"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.Slice": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "oneOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stop": {
+          "oneOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "oneOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "start",
+        "stop",
+        "step"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.ReshapedDTensor": {
+      "type": "object",
+      "properties": {
+        "underlying_d_tensor": {
+          "$ref": "#/$defs/gdcp_manifest.NaiveDTensor"
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        }
+      },
+      "required": [
+        "underlying_d_tensor",
+        "shape"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.PhysicalLayoutTable": {
+      "type": "object",
+      "properties": {
+        "container_format": {
+          "oneOf": [
+            {
+              "const": "safetensors"
+            },
+            {
+              "const": "distcp"
+            }
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.StorageFileGroup"
+          }
+        }
+      },
+      "required": [
+        "container_format",
+        "files"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.StorageFileGroup": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "meshes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.MultiTensorsStorageMesh"
+          }
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.TensorComponentPos"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "meshes",
+        "entries"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.MultiTensorsStorageMesh": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "slot_outer_product": {
+              "type": "object",
+              "properties": {
+                "tensor_slots": {
+                  "$ref": "#/$defs/gdcp_manifest.MultiTensorSlots"
+                },
+                "content_slots": {
+                  "$ref": "#/$defs/gdcp_manifest.ContentSlotsMesh"
+                }
+              },
+              "required": [
+                "tensor_slots",
+                "content_slots"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "slot_outer_product"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reshaped": {
+              "type": "object",
+              "properties": {
+                "underlying_mesh": {
+                  "$ref": "#/$defs/gdcp_manifest.MultiTensorsStorageMesh"
+                },
+                "shape": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "required": [
+                "underlying_mesh",
+                "shape"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "reshaped"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "sliced": {
+              "type": "object",
+              "properties": {
+                "underlying_mesh": {
+                  "$ref": "#/$defs/gdcp_manifest.MultiTensorsStorageMesh"
+                },
+                "slices": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/gdcp_manifest.Slice"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "underlying_mesh",
+                "slices"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "sliced"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "gdcp_manifest.MultiTensorSlots": {
+      "type": "object",
+      "properties": {
+        "size": {
+          "type": "object",
+          "properties": {
+            "tensor_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tensor_count"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "size"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.TensorComponentPos": {
+      "type": "object",
+      "properties": {
+        "tensor_id": {
+          "type": "string"
+        },
+        "rank": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tensor_id",
+        "rank"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.SessionConfigure": {
+      "type": "null"
+    }
+  }
+}

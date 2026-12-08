@@ -1,0 +1,42 @@
+CheckpointManifest =
+  Object
+  * $gdcp_version 1
+  * $storage_view dict[str, StorageViewSpec]
+  * $session_configure SessionConfigure
+  * $objects ("objects.json" | nil)
+
+SessionConfigure = nil
+
+StorageViewSpec = $d_tensor_table DTensorTable * $physical_layout PhysicalLayoutTable
+DTensorTable = $named_d_tensors list[NamedDTensor]
+NamedDTensor = $global_tensor_id str * $d_tensor GenericDTensor * $alias list[str]
+GenericDTensor = $naive NaiveDTensor | $reshaped ReshapedDTensor
+NaiveDTensor = $global_tensor_meta GlobalTensorMeta * $placements list[Placement] * $mesh SingleTensorStorageMesh
+GlobalTensorMeta = $global_shape list[int] * $dtype str * $itemsize int
+ReshapedDTensor = $underlying_d_tensor NaiveDTensor * $shape list[int]
+Placement = $shard Shard | $replicate nil | $partial nil
+Shard = $axis int
+
+SingleTensorSlots = $size ($constant_one 1)
+MultiTensorSlots = $size ($tensor_count int)
+SingleTensorStorageMesh =
+  Oneof
+  | $slot_outer_product ($tensor_slots SingleTensorSlots * $content_slots ContentSlotsMesh)
+  | $reshaped ($underlying_mesh SingleTensorStorageMesh * $shape list[int])
+  | $sliced ($underlying_mesh SingleTensorStorageMesh * $slices list[Slice | nil])
+
+MultiTensorsStorageMesh =
+  Oneof
+  | $slot_outer_product ($tensor_slots MultiTensorSlots * $content_slots ContentSlotsMesh)
+  | $reshaped ($underlying_mesh MultiTensorsStorageMesh * $shape list[int])
+  | $sliced ($underlying_mesh MultiTensorsStorageMesh * $slices list[Slice | nil])
+ContentSlotsMesh =
+  Oneof
+  | $literal ($ranks list[int] * $max WorldSize)
+  | $arranged ($size WorldSize)
+WorldSize = $world_size int
+Slice = $start (int | nil) * $stop (int | nil) * $step (int | nil)
+
+PhysicalLayoutTable = $container_format ("safetensors" | "distcp") * $files list[StorageFileGroup]
+StorageFileGroup = $path str * $meshes list[MultiTensorsStorageMesh] * $entries list[TensorComponentPos]
+TensorComponentPos = $tensor_id str * $rank int
