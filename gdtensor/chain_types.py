@@ -10,6 +10,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+try:
+    from typing import TypeAliasType as TypeAliasType
+except ImportError:  # Python 3.10 and 3.11
+    from typing_extensions import TypeAliasType as TypeAliasType
+
 if TYPE_CHECKING:
     from typing import TypeVar, Union
 

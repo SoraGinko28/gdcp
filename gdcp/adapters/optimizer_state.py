@@ -251,17 +251,34 @@ def _independent_mesh(layout, parameter_mesh, ctx, mesh_cache=None):
     return cache[key]
 
 
+def _root_mesh(mesh):
+    if hasattr(mesh, "_get_root_mesh"):
+        return mesh._get_root_mesh()
+    from torch.distributed.device_mesh import _mesh_resources
+
+    return _mesh_resources.get_root_mesh(mesh)
+
+
+def _flattened_meshes(root):
+    if hasattr(root, "_flatten_mapping"):
+        return root._flatten_mapping
+    from torch.distributed.device_mesh import _mesh_resources
+
+    return _mesh_resources.root_to_flatten_mapping.get(root, {})
+
+
 def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, cache):
     """Reuse the parameter's topology, including named views of its root mesh."""
-    root = parameter_mesh._get_root_mesh()
-    candidates = [parameter_mesh, root, *root._flatten_mapping.values()]
+    root = _root_mesh(parameter_mesh)
+    flattened = _flattened_meshes(root)
+    candidates = [parameter_mesh, root, *flattened.values()]
     # Other parameters/current slots can already hold the requested root slice.
     # Keep those actual objects instead of asking PyTorch for another view.
     if cache is not None:
         candidates.extend(
             mesh
             for mesh in cache.get("parameter_meshes", ())
-            if mesh._get_root_mesh() is root
+            if _root_mesh(mesh) is root
         )
     names = tuple(names) if names is not None else None
 
@@ -278,7 +295,7 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
             return mesh
     # Slicing reuses the root's layout and communicators; it does not initialize
     # an equivalent standalone DeviceMesh or create any process groups.
-    available = set(root.mesh_dim_names or ()) | set(root._flatten_mapping)
+    available = set(root.mesh_dim_names or ()) | set(flattened)
     if not names or not set(names) <= available:
         return None
     try:

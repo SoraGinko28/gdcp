@@ -31,7 +31,7 @@ from .views import (
     DTensorsView,
     StorageDTensorsView,
 )
-from ..chain_types import Result
+from ..chain_types import Result, TypeAliasType as _TypeAliasType
 
 
 S = TypeVar("S")
@@ -117,10 +117,12 @@ class TwoLayerCachedDTensorsCopyChain(
         return check_constraints(self)
 
 
-ConcreteDTensorsCopyChain = (
+ConcreteDTensorsCopyChain = _TypeAliasType(
+    "ConcreteDTensorsCopyChain",
     DirectDTensorsCopyChain[S, T]
     | OneLayerCachedDTensorsCopyChain[S, T]
-    | TwoLayerCachedDTensorsCopyChain[S, T]
+    | TwoLayerCachedDTensorsCopyChain[S, T],
+    type_params=(S, T),
 )
 
 
@@ -149,15 +151,23 @@ class MixedDTensorsCopyChain(MixedDTensorsCopyChainBuilderMixin, Generic[S, T]):
         return check_constraints(self)
 
 
-DTensorsCopyChain = (
+DTensorsCopyChain = _TypeAliasType(
+    "DTensorsCopyChain",
     DirectDTensorsCopyChain[S, T]
     | OneLayerCachedDTensorsCopyChain[S, T]
     | TwoLayerCachedDTensorsCopyChain[S, T]
-    | MixedDTensorsCopyChain[S, T]
+    | MixedDTensorsCopyChain[S, T],
+    type_params=(S, T),
 )
-DTensorsWriteChain = DTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView]
-DTensorsReadChain = DTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView]
-DTensorsRWChain = DTensorsWriteChain | DTensorsReadChain
+DTensorsWriteChain = _TypeAliasType(
+    "DTensorsWriteChain", DTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView]
+)
+DTensorsReadChain = _TypeAliasType(
+    "DTensorsReadChain", DTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView]
+)
+DTensorsRWChain = _TypeAliasType(
+    "DTensorsRWChain", DTensorsWriteChain | DTensorsReadChain
+)
 
 
 # --------------------------------------------------------------- plan chain
