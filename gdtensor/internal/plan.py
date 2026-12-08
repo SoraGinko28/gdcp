@@ -407,22 +407,90 @@ def validate_single_writer_save(rank, compute_view, storage_view) -> Result[None
     return Ok(None)
 
 
+def _validated_load_plan(rank, compute_view, storage_view):
+    plan = _plan_load_compact(rank, compute_view, storage_view)
+    _validate_compact_load(rank, compute_view, storage_view, plan)
+    return plan
+
+
+def _load_files(plan):
+    if plan.legacy is not None:
+        return sorted(
+            {
+                src.file_path
+                for src, _ in plan.legacy
+                if isinstance(src, RangeFromStorageView) and src.size
+            }
+        )
+    return sorted({copy.file_path for copy in plan.transfers if copy.storage.size})
+
+
 @catch
 def rank_load_files(rank, compute_view, storage_view) -> Result[list[str]]:
     """Physical files supplying nonempty reads in this rank's validated plan."""
-    plan = _plan_load_compact(rank, compute_view, storage_view)
-    _validate_compact_load(rank, compute_view, storage_view, plan)
-    if plan.legacy is not None:
-        return Ok(
-            sorted(
-                {
-                    src.file_path
-                    for src, _ in plan.legacy
-                    if isinstance(src, RangeFromStorageView) and src.size
-                }
+    return Ok(_load_files(_validated_load_plan(rank, compute_view, storage_view)))
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedRankLoad:
+    rank: int
+    plan: _CopyPlan
+    compute_metadata: MetadataSnapshot
+    storage_metadata: MetadataSnapshot
+    storage_ids: tuple[str, ...]
+
+    def resolve(self, rank, compute, storage):
+        # GDCP rebinds begin_load to the admitted session. Its replacement
+        # view copies tensor_ids but retains the original table and layout.
+        if (
+            rank != self.rank
+            or tuple(storage.tensor_ids) != self.storage_ids
+            or not self.compute_metadata.matches(
+                compute.tensor_ids, compute.d_tensor_table
             )
+            or not self.storage_metadata.matches(
+                storage.d_tensor_table, storage.physical_layout
+            )
+        ):
+            raise invalid(
+                "prepared_load", "rank or tensor metadata changed after load preflight"
+            )
+        return self.plan
+
+
+@catch
+def prepare_rank_load(rank, compute_view, storage_view):
+    """Return required files and a transaction-local plan for rank_load.
+
+    Metadata outside the snapshot protocol keeps the ordinary replan path.
+    """
+    plan = _validated_load_plan(rank, compute_view, storage_view)
+    files = _load_files(plan)
+    # The index builder already captured the entire storage metadata graph.
+    # Keep that exact snapshot alive for this operation, independently of
+    # subsequent cache replacement or collection of the original view.
+    with _INDEX_LOCK:
+        hit = _INDEX_CACHE.get(id(storage_view))
+        if hit is None or hit[0]() is not storage_view or hit[2] is not plan.index:
+            return Ok((files, None))
+        storage_metadata = hit[1]
+    compute_metadata = MetadataSnapshot.capture(
+        compute_view.tensor_ids, compute_view.d_tensor_table
+    )
+    if compute_metadata is None:
+        return Ok((files, None))
+    return Ok(
+        (
+            files,
+            _PreparedRankLoad(
+                rank,
+                plan,
+                compute_metadata,
+                storage_metadata,
+                tuple(storage_view.tensor_ids),
+            ),
         )
-    return Ok(sorted({copy.file_path for copy in plan.transfers if copy.storage.size}))
+    )
 
 
 @dataclass(frozen=True, slots=True)

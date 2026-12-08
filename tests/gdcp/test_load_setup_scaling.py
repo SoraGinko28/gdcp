@@ -121,14 +121,14 @@ def test_safetensors_preflight_reads_only_plan_files_except_coordinator(
     assert_ok(collective(core.save, tmp_path, source))
     target = numpy_checkpoint(4, initialized=False)
     expected = {}
-    original = core.rank_load_files
+    original = core.prepare_rank_load
 
     def files(rank, *args):
         result = original(rank, *args)
-        expected[rank] = result.value
+        expected[rank] = result.value[0]
         return result
 
-    monkeypatch.setattr(core, "rank_load_files", files)
+    monkeypatch.setattr(core, "prepare_rank_load", files)
     io = _HeaderIO()
     assert_ok(collective(core.load, tmp_path, target, backend=SafeTensorsBackend(io)))
     assert_values(target, source)
@@ -413,3 +413,78 @@ def test_payload_uses_only_sealed_preflight_offsets(tmp_path, monkeypatch, fmt):
         off_plan = next(pos for pos in session.index.slots if pos not in positions)
         assert type(session.get_file_offset(off_plan)) is gb.Err
     assert len(parsed) == count
+
+
+def test_reshard_builds_and_validates_each_rank_plan_once(tmp_path):
+    from collections import Counter
+    import threading
+
+    source = numpy_checkpoint(2, initialized=True, names=("model", "optimizer"))
+    assert_ok(collective(core.save, tmp_path, source))
+    target = numpy_checkpoint(3, initialized=False, names=("optimizer", "model"))
+    calls = []
+    functions = {"_plan_load_compact", "_validate_compact_load"}
+
+    def count(frame, event, arg):
+        name = frame.f_code.co_name
+        if event == "call" and name in functions:
+            calls.append((name, frame.f_locals["rank"]))
+
+    previous = threading.getprofile()
+    threading.setprofile(count)
+    try:
+        assert_ok(collective(core.load, tmp_path, target))
+    finally:
+        threading.setprofile(previous)
+    assert_values(target, source)
+    assert Counter(calls) == {
+        (name, rank): 2
+        for name in ("_plan_load_compact", "_validate_compact_load")
+        for rank in range(3)
+    }
+
+
+@pytest.mark.parametrize(
+    "change", ["rank", "target_shape", "storage_path", "ids", "handle"]
+)
+def test_prepared_plan_rejects_stale_inputs_before_open(change):
+    table = _compute_table("fsdp")
+    stored, layout = PerRankPolicy().plan(SimpleNamespace(table=table), 4)
+    trace = Trace()
+    compute = compute_view(table, trace)
+    storage = storage_view(stored, layout, trace)
+    rank = 1
+    table.named_d_tensors[0].d_tensor.torch_d_tensor = object()
+    files, prepared = gio.prepare_rank_load(rank, compute, storage).value
+    assert files and prepared is not None
+    if change == "rank":
+        rank = 2
+    elif change == "target_shape":
+        table.named_d_tensors[0].d_tensor.global_tensor_meta.global_shape[0] += 1
+    elif change == "storage_path":
+        layout.file_paths[next(iter(layout.file_paths))] = "other.safetensors"
+    elif change == "handle":
+        table.named_d_tensors[0].d_tensor.torch_d_tensor = object()
+    else:
+        storage.tensor_ids.append("unknown")
+    storage.begin_load = lambda *_: pytest.fail("opened stale plan")
+    result = gio.rank_load(rank, compute, storage, prepared=prepared)
+    assert isinstance(result, gb.Err)
+    assert result.value.argument_name == "prepared_load"
+    assert not trace.ranges
+
+
+def test_untracked_metadata_keeps_uncached_load():
+    class CustomList(list):
+        pass
+
+    table = _compute_table("fsdp")
+    stored, layout = PerRankPolicy().plan(SimpleNamespace(table=table), 4)
+    trace = Trace()
+    compute = compute_view(table, trace)
+    storage = storage_view(stored, layout, trace)
+    compute.tensor_ids = CustomList(compute.tensor_ids)
+    files, prepared = gio.prepare_rank_load(0, compute, storage).value
+    assert files == gio.rank_load_files(0, compute, storage).value
+    assert prepared is None
+    assert gio.rank_load(0, compute, storage, prepared=prepared) == gb.Ok(None)

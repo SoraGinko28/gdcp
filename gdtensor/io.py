@@ -7,7 +7,11 @@ from .internal.api import (
     d_tensors_view_rank_load as rank_load,
     d_tensors_view_rank_save as rank_save,
 )
-from .internal.plan import validate_single_writer_save, rank_load_files
+from .internal.plan import (
+    prepare_rank_load,
+    validate_single_writer_save,
+    rank_load_files,
+)
 from .internal.write_chain import (
     d_tensors_view_rank_chain_save as chain_save,
 )
@@ -20,6 +24,7 @@ from .internal.chain import (
 __all__ = [
     "rank_load",
     "rank_load_files",
+    "prepare_rank_load",
     "rank_save",
     "validate_single_writer_save",
     "chain_load",

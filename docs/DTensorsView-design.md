@@ -2521,6 +2521,7 @@ class DTensorDataAccessor[RangeT](abc.ABC):
 |  | `gdtensor.Error` | `Error` |
 | `io` | `gdtensor.io.rank_load` | `d_tensors_view_rank_load` |
 | `io` | `gdtensor.io.validate_single_writer_save` | 检查各文件的存储分片和本 rank 实际写入计划是否都由对应的文件主 rank 写入（无 I/O） |
+| `io` | `gdtensor.io.prepare_rank_load` | 返回本 rank 需要的文件名和可传给 `rank_load(..., prepared=...)` 的已验证计划。元数据不支持快照时计划为 None；复用前检查 rank、张量表和物理布局。 |
 | `io` | `gdtensor.io.rank_load_files` | 返回当前 rank 的加载计划实际读取的文件名（去重，无 I/O） |
 | `io` | `gdtensor.io.rank_save` | `d_tensors_view_rank_save` |
 | `io` | `gdtensor.io.chain_load` | `d_tensors_view_rank_chain_load` |
