@@ -1,7 +1,7 @@
 """Versioned optimizer schemas and lazy buffers, independent of optimizer algorithms."""
 
 from contextlib import nullcontext
-from itertools import combinations, product
+from itertools import chain, combinations, product
 from math import prod
 
 import torch
@@ -267,31 +267,46 @@ def _flattened_meshes(root):
     return _mesh_resources.root_to_flatten_mapping.get(root, {})
 
 
+def _mesh_signature(mesh):
+    cells = mesh.mesh
+    return (
+        mesh.device_type,
+        tuple(cells.shape),
+        mesh.mesh_dim_names,
+        tuple(cells.reshape(-1).tolist()),
+    )
+
+
+def _parameter_mesh_index(tensors):
+    # DeviceMesh equality can conflate distinct root layouts. Index by root
+    # identity and keep the first matching object in parameter/slot order.
+    index = {}
+    seen = set()
+    for tensor in tensors:
+        if not isinstance(tensor, DTensor):
+            continue
+        mesh = tensor.device_mesh
+        if id(mesh) not in seen:
+            seen.add(id(mesh))
+            index.setdefault((id(_root_mesh(mesh)), _mesh_signature(mesh)), mesh)
+    return index
+
+
 def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, cache):
     """Reuse the parameter's topology, including named views of its root mesh."""
+    names = tuple(names) if names is not None else None
+    signature = device_type, tuple(shape), names, tuple(ranks)
+    if _mesh_signature(parameter_mesh) == signature:
+        return parameter_mesh
     root = _root_mesh(parameter_mesh)
     flattened = _flattened_meshes(root)
-    candidates = [parameter_mesh, root, *flattened.values()]
-    # Other parameters/current slots can already hold the requested root slice.
-    # Keep those actual objects instead of asking PyTorch for another view.
+    for mesh in chain((root,), flattened.values()):
+        if _mesh_signature(mesh) == signature:
+            return mesh
+    key = id(root), signature
     if cache is not None:
-        candidates.extend(
-            mesh
-            for mesh in cache.get("parameter_meshes", ())
-            if _root_mesh(mesh) is root
-        )
-    names = tuple(names) if names is not None else None
-
-    def matches(mesh):
-        return (
-            mesh.device_type == device_type
-            and tuple(mesh.mesh.shape) == tuple(shape)
-            and mesh.mesh_dim_names == names
-            and mesh.mesh.reshape(-1).tolist() == list(ranks)
-        )
-
-    for mesh in candidates:
-        if matches(mesh):
+        mesh = cache.get("parameter_mesh_index", {}).get(key)
+        if mesh is not None:
             return mesh
     # Slicing reuses the root's layout and communicators; it does not initialize
     # an equivalent standalone DeviceMesh or create any process groups.
@@ -303,10 +318,10 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
     except (KeyError, RuntimeError):
         # An unrelated mesh can reuse names that overlap a flattened axis.
         return None
-    if not matches(mesh):
+    if _mesh_signature(mesh) != signature:
         return None
     if cache is not None:
-        cache.setdefault("parameter_meshes", []).append(mesh)
+        cache.setdefault("parameter_mesh_index", {}).setdefault(key, mesh)
     return mesh
 
 
@@ -397,18 +412,13 @@ def _mesh_axis_group(cells, axis, backend):
 
 def load_slots(parameters, current, saved, objects, ctx=None):
     slots = {}
+    current_fields = chain.from_iterable(
+        fields.values() for fields in current["state"].values()
+    )
     mesh_cache = {
-        "parameter_meshes": [
-            value.device_mesh
-            for value in parameters.values()
-            if isinstance(value, DTensor)
-        ]
-        + [
-            value.device_mesh
-            for fields in current["state"].values()
-            for value in fields.values()
-            if isinstance(value, DTensor)
-        ]
+        "parameter_mesh_index": _parameter_mesh_index(
+            chain(parameters.values(), current_fields)
+        )
     }
     for name, fields in saved["fields"].items():
         if name not in parameters:
