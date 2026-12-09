@@ -251,6 +251,22 @@ def _independent_mesh(layout, parameter_mesh, ctx, mesh_cache=None):
     return cache[key]
 
 
+def _root_mesh(mesh):
+    if hasattr(mesh, "_get_root_mesh"):
+        return mesh._get_root_mesh()
+    from torch.distributed.device_mesh import _mesh_resources
+
+    return _mesh_resources.get_root_mesh(mesh)
+
+
+def _flattened_meshes(root):
+    if hasattr(root, "_flatten_mapping"):
+        return root._flatten_mapping
+    from torch.distributed.device_mesh import _mesh_resources
+
+    return _mesh_resources.root_to_flatten_mapping.get(root, {})
+
+
 def _mesh_signature(mesh):
     cells = mesh.mesh
     return (
@@ -272,7 +288,7 @@ def _parameter_mesh_index(tensors):
         mesh = tensor.device_mesh
         if id(mesh) not in seen:
             seen.add(id(mesh))
-            index.setdefault((id(mesh._get_root_mesh()), _mesh_signature(mesh)), mesh)
+            index.setdefault((id(_root_mesh(mesh)), _mesh_signature(mesh)), mesh)
     return index
 
 
@@ -282,8 +298,9 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
     signature = device_type, tuple(shape), names, tuple(ranks)
     if _mesh_signature(parameter_mesh) == signature:
         return parameter_mesh
-    root = parameter_mesh._get_root_mesh()
-    for mesh in chain((root,), root._flatten_mapping.values()):
+    root = _root_mesh(parameter_mesh)
+    flattened = _flattened_meshes(root)
+    for mesh in chain((root,), flattened.values()):
         if _mesh_signature(mesh) == signature:
             return mesh
     key = id(root), signature
@@ -293,7 +310,7 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
             return mesh
     # Slicing reuses the root's layout and communicators; it does not initialize
     # an equivalent standalone DeviceMesh or create any process groups.
-    available = set(root.mesh_dim_names or ()) | set(root._flatten_mapping)
+    available = set(root.mesh_dim_names or ()) | set(flattened)
     if not names or not set(names) <= available:
         return None
     try:

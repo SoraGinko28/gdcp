@@ -8,7 +8,13 @@ alias is defined in the package ``__init__``.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType as TypeAliasType
+else:  # Python 3.10 and 3.11
+    from typing_extensions import TypeAliasType as TypeAliasType
 
 if TYPE_CHECKING:
     from typing import TypeVar, Union

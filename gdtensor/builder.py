@@ -7,7 +7,7 @@ package top level (5.6).
 
 from __future__ import annotations
 
-from typing import Callable as _Callable, Optional as _Optional
+from typing import TypeVar as _TypeVar, Callable as _Callable, Optional as _Optional
 from dataclasses import dataclass as _dataclass
 
 from .internal.builder_mixin import (
@@ -380,8 +380,11 @@ __all__ = [
 ]
 
 
-def _factory[T](cls: type[T], name: str) -> _Callable[[], T]:
-    def create() -> T:
+_T = _TypeVar("_T")
+
+
+def _factory(cls: type[_T], name: str) -> _Callable[[], _T]:
+    def create() -> _T:
         return cls()
 
     create.__name__ = name

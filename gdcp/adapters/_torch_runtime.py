@@ -5,7 +5,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from functools import cache, partial
 from types import MappingProxyType
-from typing import cast
+from typing import TypeVar, cast
 
 import torch
 from torch.distributed import (
@@ -98,9 +98,10 @@ def _unwrap(result):
     return result.value
 
 
-def _collective[T](
-    ctx, action: Callable[[], T], *, label: str = "state preparation"
-) -> T:
+T = TypeVar("T")
+
+
+def _collective(ctx, action: Callable[[], T], *, label: str = "state preparation") -> T:
     value, error = None, None
     try:
         value = action()

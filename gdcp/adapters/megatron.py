@@ -21,7 +21,7 @@ from itertools import chain, product
 from math import prod
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TypeVar, Any, cast
 
 import torch
 from torch.distributed.distributed_c10d import (
@@ -233,7 +233,10 @@ class TensorSpec:
         )
 
 
-def gather[T](ctx: RankContext, value: T) -> list[T]:
+T = TypeVar("T")
+
+
+def gather(ctx: RankContext, value: T) -> list[T]:
     if ctx.world_size == 1:
         return [value]
     coordinator = ctx.coordinator

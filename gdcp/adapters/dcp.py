@@ -19,7 +19,7 @@ from itertools import accumulate
 from math import prod
 from contextlib import ExitStack
 from pathlib import Path
-from typing import IO, Callable, NoReturn, cast
+from typing import TypeVar, IO, Callable, NoReturn, cast
 
 import numpy as np
 import torch
@@ -238,7 +238,10 @@ class _Plan:
     metadata: Metadata | None
 
 
-def _admit_plan[T](action: Callable[[], T], coordinator, message) -> T:
+T = TypeVar("T")
+
+
+def _admit_plan(action: Callable[[], T], coordinator, message) -> T:
     value, error = None, None
     try:
         value = action()

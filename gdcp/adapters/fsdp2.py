@@ -4,18 +4,22 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from functools import partial
 from math import prod
-from typing import cast
+from typing import TypeVar, cast
 
 import torch
 from torch.distributed.checkpoint.state_dict import (
     get_optimizer_state_dict,
 )
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import (
     DTensor,
     Replicate as TorchReplicate,
     Shard as TorchShard,
 )
+
+try:
+    from torch.distributed.fsdp import FSDPModule
+except ImportError:  # PyTorch 2.5
+    from torch.distributed._composable.fsdp import FSDPModule
 
 from gdtensor.builder import (
     ArrangedMesh,
@@ -49,7 +53,10 @@ from .torch_placements import is_strided, strided_parts
 _NO_EXTRA_STATE = object()
 
 
-def _collective[T](ctx, action: Callable[[], T]) -> T:
+T = TypeVar("T")
+
+
+def _collective(ctx, action: Callable[[], T]) -> T:
     return _torch_runtime._collective(ctx, action, label="FSDP2 state preparation")
 
 
