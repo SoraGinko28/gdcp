@@ -380,7 +380,7 @@ __all__ = [
 ]
 
 
-_T = _TypeVar("T")
+_T = _TypeVar("_T")
 
 
 def _factory(cls: type[_T], name: str) -> _Callable[[], _T]:

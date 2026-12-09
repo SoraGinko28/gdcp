@@ -101,9 +101,7 @@ def _unwrap(result):
 T = TypeVar("T")
 
 
-def _collective(
-    ctx, action: Callable[[], T], *, label: str = "state preparation"
-) -> T:
+def _collective(ctx, action: Callable[[], T], *, label: str = "state preparation") -> T:
     value, error = None, None
     try:
         value = action()

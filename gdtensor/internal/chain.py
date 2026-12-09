@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import numbers
-from typing import Any, Generic, List, Tuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, List, Tuple, TypeAlias, TypeVar, cast
 
 from .builder_mixin import field_hash, make_builder_mixin
 from .plan import (
@@ -117,17 +117,26 @@ class TwoLayerCachedDTensorsCopyChain(
         return check_constraints(self)
 
 
-ConcreteDTensorsCopyChain = _TypeAliasType(
-    "ConcreteDTensorsCopyChain",
-    DirectDTensorsCopyChain[S, T]
-    | OneLayerCachedDTensorsCopyChain[S, T]
-    | TwoLayerCachedDTensorsCopyChain[S, T],
-    type_params=(S, T),
-)
+if TYPE_CHECKING:
+    ConcreteDTensorsCopyChain: TypeAlias = (
+        DirectDTensorsCopyChain[S, T]
+        | OneLayerCachedDTensorsCopyChain[S, T]
+        | TwoLayerCachedDTensorsCopyChain[S, T]
+    )
+else:
+    ConcreteDTensorsCopyChain = _TypeAliasType(
+        "ConcreteDTensorsCopyChain",
+        DirectDTensorsCopyChain[S, T]
+        | OneLayerCachedDTensorsCopyChain[S, T]
+        | TwoLayerCachedDTensorsCopyChain[S, T],
+        type_params=(S, T),
+    )
 
 
 @dataclass(eq=True)
-class DisjointTensorIdsAndCopyChain(DisjointTensorIdsAndCopyChainBuilderMixin, Generic[S, T]):
+class DisjointTensorIdsAndCopyChain(
+    DisjointTensorIdsAndCopyChainBuilderMixin, Generic[S, T]
+):
     tensor_ids: List[str] = field(default_factory=list)
     copy_chain: ConcreteDTensorsCopyChain[S, T] = cast(Any, None)
     __hash__ = field_hash
@@ -151,23 +160,40 @@ class MixedDTensorsCopyChain(MixedDTensorsCopyChainBuilderMixin, Generic[S, T]):
         return check_constraints(self)
 
 
-DTensorsCopyChain = _TypeAliasType(
-    "DTensorsCopyChain",
-    DirectDTensorsCopyChain[S, T]
-    | OneLayerCachedDTensorsCopyChain[S, T]
-    | TwoLayerCachedDTensorsCopyChain[S, T]
-    | MixedDTensorsCopyChain[S, T],
-    type_params=(S, T),
-)
-DTensorsWriteChain = _TypeAliasType(
-    "DTensorsWriteChain", DTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView]
-)
-DTensorsReadChain = _TypeAliasType(
-    "DTensorsReadChain", DTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView]
-)
-DTensorsRWChain = _TypeAliasType(
-    "DTensorsRWChain", DTensorsWriteChain | DTensorsReadChain
-)
+if TYPE_CHECKING:
+    DTensorsCopyChain: TypeAlias = (
+        DirectDTensorsCopyChain[S, T]
+        | OneLayerCachedDTensorsCopyChain[S, T]
+        | TwoLayerCachedDTensorsCopyChain[S, T]
+        | MixedDTensorsCopyChain[S, T]
+    )
+    DTensorsWriteChain: TypeAlias = DTensorsCopyChain[
+        ComputeDTensorsView, StorageDTensorsView
+    ]
+    DTensorsReadChain: TypeAlias = DTensorsCopyChain[
+        StorageDTensorsView, ComputeDTensorsView
+    ]
+    DTensorsRWChain: TypeAlias = DTensorsWriteChain | DTensorsReadChain
+else:
+    DTensorsCopyChain = _TypeAliasType(
+        "DTensorsCopyChain",
+        DirectDTensorsCopyChain[S, T]
+        | OneLayerCachedDTensorsCopyChain[S, T]
+        | TwoLayerCachedDTensorsCopyChain[S, T]
+        | MixedDTensorsCopyChain[S, T],
+        type_params=(S, T),
+    )
+    DTensorsWriteChain = _TypeAliasType(
+        "DTensorsWriteChain",
+        DTensorsCopyChain[ComputeDTensorsView, StorageDTensorsView],
+    )
+    DTensorsReadChain = _TypeAliasType(
+        "DTensorsReadChain",
+        DTensorsCopyChain[StorageDTensorsView, ComputeDTensorsView],
+    )
+    DTensorsRWChain = _TypeAliasType(
+        "DTensorsRWChain", DTensorsWriteChain | DTensorsReadChain
+    )
 
 
 # --------------------------------------------------------------- plan chain

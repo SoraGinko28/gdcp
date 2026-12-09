@@ -13,7 +13,11 @@ Public surface (design appendix C.3):
 
 from __future__ import annotations
 
-from typing import TypeVar as _TypeVar
+from typing import (
+    TYPE_CHECKING as _TYPE_CHECKING,
+    TypeAlias as _TypeAlias,
+    TypeVar as _TypeVar,
+)
 
 from .chain_types import TypeAliasType as _TypeAliasType
 
@@ -27,8 +31,11 @@ from .internal.torch_bridge import (
 )
 from .internal.products import Err as _Err, Ok as _Ok
 
-_T = _TypeVar("T")
-Result = _TypeAliasType("Result", _Ok[_T] | _Err[Error], type_params=(_T,))
+_T = _TypeVar("_T")
+if _TYPE_CHECKING:
+    Result: _TypeAlias = _Ok[_T] | _Err[Error]
+else:
+    Result = _TypeAliasType("Result", _Ok[_T] | _Err[Error], type_params=(_T,))
 
 from .chain_export import get_chain_tensor_ids as get_chain_tensor_ids
 
