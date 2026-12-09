@@ -74,11 +74,23 @@ jobs:
           uv run --locked --extra torch-cpu python tests/mutation_check.py --group notorch
 
   torch:
-    name: Torch, types and LAWA (CPU)
+    name: Torch CPU (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    # The complete CPU rank suite exceeded the former 30-minute job budget.
-    # Preserve every test and the zero-skip gate; allow the slow runner to finish.
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: bridge, LAWA and connectors
+            tests: tests/torch tests/sim tests/checkpoint tests/demo tests/io/test_real_file_cache_strategy.py
+          - suite: GDCP
+            tests: tests/gdcp --ignore=tests/gdcp/test_fsdp2.py --ignore=tests/gdcp/test_megatron.py --ignore=tests/gdcp/test_qwen_shards.py
+          - suite: FSDP2
+            tests: tests/gdcp/test_fsdp2.py
+          - suite: Megatron
+            tests: tests/gdcp/test_megatron.py
+          - suite: Qwen
+            tests: tests/gdcp/test_qwen_shards.py
+    timeout-minutes: 90
     env:
       GDTENSOR_TORCH_TESTS: "1"
       GDTENSOR_LAWA_JOIN_SECONDS: "300"
@@ -92,25 +104,30 @@ jobs:
       - name: Install locked CPU torch dependencies
         run: uv sync --locked --extra torch-cpu --group model-tests
       - name: Type check (ty)
+        if: matrix.suite == 'bridge, LAWA and connectors'
         run: |
           uv run --locked --extra torch-cpu --group model-tests ty check --error-on-warning
           uv run --locked --extra torch-cpu --group model-tests ty check --error-on-warning gdcp
       - name: Type check (Pyrefly)
+        if: matrix.suite == 'bridge, LAWA and connectors'
         run: |
           uv run --locked --extra torch-cpu --group model-tests pyrefly check --min-severity=warn
           uv run --locked --extra torch-cpu --group model-tests pyrefly check --min-severity=warn gdcp
-      - name: Bridge, LAWA, sim DCP and checkpoint distcp (zero skip)
+      - name: CPU tests (zero skip)
+        env:
+          TEST_PATHS: ${{ matrix.tests }}
         run: |
           set -euo pipefail
+          read -r -a test_args <<< "$TEST_PATHS"
           uv run --locked --extra torch-cpu --group model-tests pytest -v -s -p no:cacheprovider \
-            -m 'not cuda and not large_scratch' tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
-            tests/io/test_real_file_cache_strategy.py -rs | tee torch.txt
+            -m 'not cuda and not large_scratch' "${test_args[@]}" -rs | tee torch.txt
           if grep -q '^SKIPPED' torch.txt; then
             echo "Unexpected skips in torch job (must be zero):" >&2
             grep '^SKIPPED' torch.txt >&2
             exit 1
           fi
       - name: CLI smoke (real python -m subprocess; distcp/safetensors x single/per_rank)
+        if: matrix.suite == 'bridge, LAWA and connectors'
         run: |
           set -euo pipefail
           uv run --locked --extra torch-cpu --group model-tests pytest -v -s -p no:cacheprovider \
@@ -125,6 +142,7 @@ jobs:
             exit 1
           fi
       - name: "Behavioral mutations (torch: DCP contiguous-guard)"
+        if: matrix.suite == 'bridge, LAWA and connectors'
         run: uv run --locked --extra torch-cpu --group model-tests python tests/mutation_check.py --group torch
 
   formal:

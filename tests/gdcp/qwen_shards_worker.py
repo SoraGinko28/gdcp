@@ -125,12 +125,14 @@ def disk(path, fmt, model, optimizer, world, ranks=None):
             path / "extra_state" / f"extra_state_rank_{r}.pt", weights_only=False
         ) == {"rank": r}
     if model.config.tie_word_embeddings and fmt == "safetensors":
-        specs = json.loads((path / "gdcp_manifest.json").read_text())["components"][
-            "model"
-        ]["tensors"]
-        assert next(x for x in specs if x["id"] == "model.embed_tokens.weight")[
-            "aliases"
-        ] == ["lm_head.weight"]
+        manifest = json.loads((path / "gdcp_manifest.json").read_text())
+        table = manifest["storage_view"]["model"]["d_tensor_table"]
+        embed = next(
+            row
+            for row in table["named_d_tensors"]
+            if row["global_tensor_id"] == "model.embed_tokens.weight"
+        )
+        assert embed["alias"] == ["lm_head.weight"]
     if fmt == "dcp":
         for component in ("model", "optimizer"):
             verify_dcp_component(
