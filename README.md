@@ -57,7 +57,7 @@ For a weights-only FSDP2 export or import, use `gdcp.save_hf` or `gdcp.load_hf`.
 
 ## Repository and runtime
 
-`main` contains the development tree, tests, specifications and formal proofs. The [fsdp2-perf branch](https://github.com/SoraGinko28/gdcp/tree/fsdp2-perf) carries the slim, sanitized runtime distribution. The [v0.2.0 tag](https://github.com/SoraGinko28/gdcp/tree/v0.2.0) pins all three runtime packages, including the Megatron adapter. The tensor core and connectors incorporate upstream changes through [cklxx/gdtensor PR #19](https://github.com/cklxx/gdtensor/pull/19).
+`main` contains the development tree, tests, specifications and formal proofs. The [release branch](https://github.com/SoraGinko28/gdcp/tree/release) carries the slim, sanitized runtime distribution. The [v0.2.0 tag](https://github.com/SoraGinko28/gdcp/tree/v0.2.0) pins all three runtime packages, including the Megatron adapter. The tensor core and connectors incorporate upstream changes through [cklxx/gdtensor PR #19](https://github.com/cklxx/gdtensor/pull/19).
 
 | Package or namespace | Responsibility |
 | --- | --- |
