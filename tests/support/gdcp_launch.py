@@ -1,5 +1,6 @@
 """Shared launcher for isolated GDCP FSDP2 acceptance workers."""
 
+import gc
 import os
 import signal
 import subprocess
@@ -15,6 +16,14 @@ NCCL_BACKENDS = (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def finish_gloo_work():
+    """Release rank-local tensors and rendezvous before interpreter teardown."""
+    from torch.distributed.distributed_c10d import barrier
+
+    gc.collect()
+    barrier()
 
 
 def run_fsdp2(world, action, path, *arguments):

@@ -1,13 +1,14 @@
 """Batch tiny real-architecture checks into a few CPU/Gloo launches."""
 
 import argparse
-import gc
 import json
 import shutil
 from pathlib import Path
 
 from torch.distributed import barrier, destroy_process_group, get_rank
 from torch.distributed import get_world_size, init_process_group
+
+from tests.support.gdcp_launch import finish_gloo_work
 
 from gdcp import FSDP2Checkpointer
 from scripts.gdcp_v2_worker import atomic_json, check_equal, native_load
@@ -192,8 +193,7 @@ def main():
     init_process_group("gloo")
     try:
         _run(args, get_rank(), get_world_size())
-        gc.collect()
-        barrier()
+        finish_gloo_work()
     finally:
         destroy_process_group()
 

@@ -1,7 +1,6 @@
 """Distributed torchrun worker for the GDCP FSDP2 acceptance suite."""
 
 import argparse
-import gc
 import io
 import json
 import logging
@@ -15,6 +14,8 @@ import pytest
 import torch
 from torch.distributed import barrier, destroy_process_group, get_rank
 from torch.distributed import get_world_size, init_process_group
+
+from tests.support.gdcp_launch import finish_gloo_work
 
 from gdcp import FSDP2Checkpointer
 from gdtensor_conn.coord import GlooCoordinator
@@ -704,8 +705,7 @@ def main():
     try:
         globals()[args.action](args)
         if args.backend == "gloo":
-            gc.collect()
-            barrier()
+            finish_gloo_work()
     finally:
         destroy_process_group()
 

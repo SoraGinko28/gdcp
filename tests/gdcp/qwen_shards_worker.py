@@ -1,7 +1,6 @@
 """Rank worker for the Qwen storage, ownership, and training-state checks."""
 
 import argparse
-import gc
 import json
 import math
 import os
@@ -13,7 +12,6 @@ import traceback
 import torch
 from torch.distributed import (
     all_gather_object,
-    barrier,
     broadcast_object_list,
     destroy_process_group,
     get_rank,
@@ -23,6 +21,8 @@ from torch.distributed import (
 from safetensors import safe_open
 
 from tests.gdcp.qwen_shard_maps import compute_entry, header_offsets, write_map
+from tests.support.gdcp_launch import finish_gloo_work
+
 from gdcp import FSDP2Checkpointer
 from gdcp.adapters.torch_access import TorchAccessor
 from gdcp.adapters.fsdp2 import FSDP2Adapter, _context
@@ -258,8 +258,7 @@ def main():
     try:
         run_jobs(args)
         axis_intervals.cache_clear()
-        gc.collect()
-        barrier()
+        finish_gloo_work()
     finally:
         destroy_process_group()
 

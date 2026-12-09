@@ -32,6 +32,8 @@ from torch.distributed.distributed_c10d import (
 )
 from torch import nn
 
+from tests.support.gdcp_launch import finish_gloo_work
+
 from gdcp import DataAccessorRequest, MegatronCheckpointer
 from gdtensor.builder import Err, InvalidArgumentError
 from tests.support.gdcp_accessors import MemoryAccessor
@@ -2598,6 +2600,7 @@ def phase5_gloo_worker(rank, root, world_size, mode):
             equal = phase5_groups(1, 2, 2, 1, timeout)
             mixed = phase5_groups(2, 1, 2, 1, timeout)
             _phase5_faults(root, overlapping, equal, mixed)
+        finish_gloo_work()
     finally:
         destroy_process_group()
 
@@ -3000,6 +3003,7 @@ def phase6_gloo_worker(rank, root, world_size, mode):
     )
     try:
         _phase6_run_worker_mode(rank, root, timeout, mode)
+        finish_gloo_work()
     finally:
         destroy_process_group()
 
@@ -3651,6 +3655,7 @@ def phase7_gloo_worker(rank, root, world_size, mode):
             },
         ):
             _phase7_run_worker_mode(root, timeout, mode)
+        finish_gloo_work()
     finally:
         destroy_process_group()
 
@@ -4122,6 +4127,7 @@ def phase4b_gloo_worker(rank, root, world_size, mode):
     )
     try:
         _phase4b_run_worker_mode(rank, root, timeout, mode)
+        finish_gloo_work()
     finally:
         destroy_process_group()
 
@@ -5592,5 +5598,7 @@ if __name__ == "__main__":
             run_matrix(root, groups)
             run_rejections(root, groups)
             run_foreign_and_vocab(root, groups)
+        if backend == "gloo":
+            finish_gloo_work()
     finally:
         destroy_process_group()
