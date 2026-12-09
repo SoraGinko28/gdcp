@@ -23,10 +23,10 @@ import numpy as np
 from ._strided import COPY_BATCH_BYTES, tile_chunks
 from .dtensor import metadata_only_table
 from .plan import (
-    _PreparedRankLoad,
-    _validated_load_plan,
+    PreparedRankLoad,
     _plan_save_compact,
     _validate_compact_save,
+    _validated_load_plan,
 )
 from .ranges import CopyPlan, RangeFromComputeView, RangeFromStorageView
 from .result import Fail, as_error, catch, check_failed, invalid, must_ok
@@ -265,18 +265,19 @@ def d_tensors_view_rank_load(
     compute_view: ComputeDTensorsView,
     storage_view: StorageDTensorsView,
     *,
-    prepared: _PreparedRankLoad | None = None,
+    prepared: PreparedRankLoad | None = None,
 ) -> Result[None]:
-    """Load this rank, optionally reusing metadata validated by prepare_rank_load."""
     if (
         type(compute_view) is not ComputeDTensorsView
         or type(storage_view) is not StorageDTensorsView
     ):
         raise invalid("views", "rank_load requires a compute view and a storage view")
+    if prepared is not None and type(prepared) is not PreparedRankLoad:
+        raise invalid("prepared_load", "rank_load prepared handle has wrong type")
     plan = (
-        _validated_load_plan(rank, compute_view, storage_view)
-        if prepared is None
-        else prepared.resolve(rank, compute_view, storage_view)
+        prepared._resolve(rank, compute_view, storage_view)
+        if prepared is not None
+        else _validated_load_plan(rank, compute_view, storage_view)
     )
     _log_plan("load", rank, plan)
     assert storage_view.begin_load is not None
