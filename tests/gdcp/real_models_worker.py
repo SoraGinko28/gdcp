@@ -1,14 +1,16 @@
 """Batch tiny real-architecture checks into a few CPU/Gloo launches."""
 
 import argparse
+import gc
 import json
+import shutil
 from pathlib import Path
 
 from torch.distributed import barrier, destroy_process_group, get_rank
 from torch.distributed import get_world_size, init_process_group
 
 from gdcp import FSDP2Checkpointer
-from scripts.gdcp_v2_worker import atomic_json, check_equal, disk_guard, native_load
+from scripts.gdcp_v2_worker import atomic_json, check_equal, native_load
 from scripts.gdcp_v2_worker import snapshot, timed
 from tests.support.gdcp_v2_models import build
 
@@ -25,7 +27,10 @@ def _files(root):
 
 
 def _save(path, state, info, fmt):
-    disk_guard(info["nominal_state_bytes"] + 2_000_000_000)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    required = info["nominal_state_bytes"] + 2_000_000_000
+    if shutil.disk_usage(path.parent).free < required:
+        raise RuntimeError(f"tiny checkpoint fixture requires {required} free bytes")
     return timed(
         lambda: FSDP2Checkpointer.save(
             path,
@@ -187,6 +192,8 @@ def main():
     init_process_group("gloo")
     try:
         _run(args, get_rank(), get_world_size())
+        gc.collect()
+        barrier()
     finally:
         destroy_process_group()
 
