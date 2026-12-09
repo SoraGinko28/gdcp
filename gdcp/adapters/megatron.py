@@ -1,7 +1,6 @@
 """Megatron model tensors and Adam optimizer checkpoints."""
 
 import base64
-import binascii
 import enum
 import io
 import os
@@ -1350,7 +1349,7 @@ def _decode_extra_payload(name, entry):
         raise ValueError(f"{name}: invalid TransformerEngine _extra_state payload")
     try:
         raw = base64.b64decode(entry["b64"], validate=True)
-    except (ValueError, binascii.Error) as exc:
+    except ValueError as exc:
         raise ValueError(
             f"{name}: invalid TransformerEngine _extra_state base64"
         ) from exc
