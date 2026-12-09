@@ -108,21 +108,9 @@ def group_name(name):
 
 
 def check_placements(model, layout):
-    from torch.distributed.tensor.placement_types import _StridedShard
-
     counts = {}
     for name, p in model.named_parameters():
-        module = group_name(name)
-        expected = (Shard(0),)
-        if layout == "col" and module == "self_attn.o_proj":
-            expected = (Shard(1),)
-        elif layout in ("tp", "hsdp"):
-            if module in ROWS:
-                expected = (Shard(0), Shard(1))
-            elif module in COLS:
-                expected = (_StridedShard(0, split_factor=2), Shard(0))
-            if layout == "hsdp":
-                expected = (Replicate(), *expected)
+        expected = expected_placements(name, layout)
         assert p.placements == expected, (name, expected, p.placements)
         label = repr(expected)
         counts[label] = counts.get(label, 0) + 1
@@ -230,10 +218,7 @@ class QwenAdamW(MasterAdamW):
     def _initialize(self, name, param, poison):
         if not isinstance(param, DTensor):
             super()._initialize(name, param, poison)
-            if isinstance(self, FlatStatsAdamW) and group_name(name) in ROWS:
-                flat = torch.empty_like(param, dtype=torch.float32).flatten()
-                fill(flat, name + ".flat", 0, 1)
-                self.state[param]["flat"] = flat
+            initialize_dense_flat(self, name, param)
             return
         fields = self.state[param]
         fields["step"] = torch.tensor(77.0 if poison else 3.0)
@@ -242,12 +227,7 @@ class QwenAdamW(MasterAdamW):
         if isinstance(self, FlatStatsAdamW) and group_name(name) in ROWS:
             fields["flat"] = flat_state(torch.empty_like(param, dtype=torch.float32))
         for field, t in [("weight", param), *fields.items()]:
-            if field == "step":
-                continue
-            if poison:
-                local(t).fill_(77)
-            else:
-                values(t, reference(name, False)[field])
+            initialize_field(field, t, name, poison)
 
 
 class FlatStatsAdamW(QwenAdamW):
@@ -281,21 +261,7 @@ def stock_reference(name, stepped):
 def stock_optimizer(model, poison):
     optimizer = torch.optim.AdamW(model.named_parameters(), foreach=False)
     for name, p in model.named_parameters():
-        fields = optimizer.state[p]
-        fields.update(
-            step=torch.tensor(77.0 if poison else 3.0),
-            exp_avg=torch.empty_like(p),
-            exp_avg_sq=torch.empty_like(p),
-        )
-        for field, value in (
-            ("weight", p),
-            ("exp_avg", fields["exp_avg"]),
-            ("exp_avg_sq", fields["exp_avg_sq"]),
-        ):
-            if poison:
-                local(value).fill_(77)
-            else:
-                values(value, stock_reference(name, False)[field])
+        initialize_stock_parameter(optimizer, name, p, poison)
     return optimizer
 
 
@@ -314,32 +280,7 @@ def verify_training(model, optimizer):
     )
     for stepped in (False, True):
         for name, p in model.named_parameters():
-            fields = optimizer.state[p]
-            names = {"step", "exp_avg", "exp_avg_sq"}
-            if not stock:
-                names.add("master_param")
-            if isinstance(optimizer, FlatStatsAdamW) and group_name(name) in ROWS:
-                names.add("flat")
-            assert fields.keys() == names, (name, fields.keys(), names)
-            assert fields["step"].shape == () and fields["step"].dtype == torch.float32
-            assert fields["step"].item() == 3 + int(stepped)
-            for field, t in [("weight", p), *fields.items()]:
-                if field == "step":
-                    continue
-                expected_shape = (p.numel(),) if field == "flat" else p.shape
-                assert (
-                    t.shape == expected_shape
-                    and t.dtype == oracle(name, stepped)[field].dtype
-                ), (name, field, t.shape, t.dtype)
-                values(
-                    t,
-                    oracle(name, stepped)[field],
-                    compare=True,
-                    key=(name, field, stepped),
-                )
-            if not stepped:
-                p.grad = torch.empty_like(p)
-                values(p.grad, oracle(name, False)["gradient"])
+            verify_training_parameter(optimizer, name, p, stock, oracle, stepped)
         if not stepped:
             optimizer.step()
 
@@ -348,18 +289,10 @@ def verify_training(model, optimizer):
 def axis_intervals(shape, mesh, placements):
     """Project PyTorch-sharded axis coordinates into row-major intervals on meta."""
     import numpy as np
-    from torch.distributed.tensor.placement_types import _StridedShard
 
     axes = []
     for dim, n in enumerate(shape):
-        proj: list[Placement] = []
-        for p in placements:
-            if isinstance(p, Replicate) or p.dim != dim:
-                proj.append(Replicate())
-            elif isinstance(p, _StridedShard):
-                proj.append(_StridedShard(0, split_factor=p.split_factor))
-            else:
-                proj.append(Shard(0))
+        proj = axis_placements(dim, placements)
         axes.append(
             distribute_tensor(torch.arange(n), mesh, proj, src_data_rank=None)
             .to_local()
@@ -403,21 +336,125 @@ def verify_meta(model, mapping=None):
         assert elements == local(p).numel()
         total += elements
         if len(p.placements) >= 2 and p.placements[-2:] == (Shard(0), Shard(1)):
-            # Flatten preserves these same row-major indices in one dimension.
-            flat = torch.empty_like(p, dtype=torch.float32).flatten()
-            field = f"optimizer.state.{name}.flat"
-            actual_flat = owned_intervals(
-                NamedDTensor(field, _describe_tensor(field, flat, ctx)),
-                "compute",
-                ctx.rank,
-            )
-            assert np.array_equal(actual_flat, expected), (
-                field,
-                actual_flat[:3],
-                expected[:3],
-            )
-            assert local(flat).numel() == elements
-            if mapping is not None:
-                compute_entry(mapping, field, flat, expected)
+            verify_flat_meta(name, p, ctx, expected, elements, mapping)
 
     return total
+
+
+def expected_placements(name, layout):
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    module = group_name(name)
+    expected = (Shard(0),)
+    if layout == "col" and module == "self_attn.o_proj":
+        expected = (Shard(1),)
+    elif layout in ("tp", "hsdp"):
+        if module in ROWS:
+            expected = (Shard(0), Shard(1))
+        elif module in COLS:
+            expected = (_StridedShard(0, split_factor=2), Shard(0))
+        if layout == "hsdp":
+            expected = (Replicate(), *expected)
+    return expected
+
+
+def initialize_dense_flat(optimizer, name, param):
+    if not isinstance(optimizer, FlatStatsAdamW) or group_name(name) not in ROWS:
+        return
+    flat = torch.empty_like(param, dtype=torch.float32).flatten()
+    fill(flat, name + ".flat", 0, 1)
+    optimizer.state[param]["flat"] = flat
+
+
+def initialize_field(field, t, name, poison):
+    if field == "step":
+        return
+    if poison:
+        local(t).fill_(77)
+    else:
+        values(t, reference(name, False)[field])
+
+
+def initialize_stock_parameter(optimizer, name, p, poison):
+    fields = optimizer.state[p]
+    fields.update(
+        step=torch.tensor(77.0 if poison else 3.0),
+        exp_avg=torch.empty_like(p),
+        exp_avg_sq=torch.empty_like(p),
+    )
+    for field, value in (
+        ("weight", p),
+        ("exp_avg", fields["exp_avg"]),
+        ("exp_avg_sq", fields["exp_avg_sq"]),
+    ):
+        if poison:
+            local(value).fill_(77)
+        else:
+            values(value, stock_reference(name, False)[field])
+
+
+def verify_training_parameter(optimizer, name, p, stock, oracle, stepped):
+    fields = optimizer.state[p]
+    names = {"step", "exp_avg", "exp_avg_sq"}
+    if not stock:
+        names.add("master_param")
+    if isinstance(optimizer, FlatStatsAdamW) and group_name(name) in ROWS:
+        names.add("flat")
+    assert fields.keys() == names, (name, fields.keys(), names)
+    assert fields["step"].shape == () and fields["step"].dtype == torch.float32
+    assert fields["step"].item() == 3 + int(stepped)
+    for field, t in [("weight", p), *fields.items()]:
+        if field == "step":
+            continue
+        expected_shape = (p.numel(),) if field == "flat" else p.shape
+        assert (
+            t.shape == expected_shape and t.dtype == oracle(name, stepped)[field].dtype
+        ), (name, field, t.shape, t.dtype)
+        values(
+            t,
+            oracle(name, stepped)[field],
+            compare=True,
+            key=(name, field, stepped),
+        )
+    if not stepped:
+        p.grad = torch.empty_like(p)
+        values(p.grad, oracle(name, False)["gradient"])
+
+
+def axis_placements(dim, placements):
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    proj: list[Placement] = []
+    for p in placements:
+        if isinstance(p, Replicate) or p.dim != dim:
+            proj.append(Replicate())
+        elif isinstance(p, _StridedShard):
+            proj.append(_StridedShard(0, split_factor=p.split_factor))
+        else:
+            proj.append(Shard(0))
+    return proj
+
+
+def verify_flat_meta(name, p, ctx, expected, elements, mapping):
+    from tests.gdcp.qwen_shard_maps import compute_entry
+    import numpy as np
+    from gdcp.adapters.fsdp2 import _describe_tensor
+    from gdtensor.builder import NamedDTensor
+    from gdtensor_conn._geometry import owned_intervals
+
+    # Flatten preserves these same row-major indices in one dimension.
+    flat = torch.empty_like(p, dtype=torch.float32).flatten()
+    field = f"optimizer.state.{name}.flat"
+    actual_flat = owned_intervals(
+        NamedDTensor(field, _describe_tensor(field, flat, ctx)),
+        "compute",
+        ctx.rank,
+    )
+    assert np.array_equal(actual_flat, expected), (
+        field,
+        actual_flat[:3],
+        expected[:3],
+    )
+    assert local(flat).numel() == elements
+    if mapping is not None:
+        compute_entry(mapping, field, flat, expected)

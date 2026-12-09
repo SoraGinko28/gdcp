@@ -7,7 +7,7 @@ import inspect
 import re
 import types
 from pathlib import Path
-from typing import TypeAliasType
+from gdtensor.chain_types import TypeAliasType
 
 import pytest
 

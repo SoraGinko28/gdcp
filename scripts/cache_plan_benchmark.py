@@ -39,8 +39,10 @@ def header(path):
         doc = json.loads(stream.read(size))
     doc.pop("__metadata__", None)
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return doc, digest
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return doc, digest.hexdigest()
 
 
 def retag(table, entries):

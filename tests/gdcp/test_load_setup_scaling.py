@@ -445,7 +445,7 @@ def test_reshard_builds_and_validates_each_rank_plan_once(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "change", ["rank", "target_shape", "storage_path", "ids", "handle"]
+    "change", ["rank", "target_shape", "storage_path", "ids", "compute_ids"]
 )
 def test_prepared_plan_rejects_stale_inputs_before_open(change):
     table = _compute_table("fsdp")
@@ -463,8 +463,8 @@ def test_prepared_plan_rejects_stale_inputs_before_open(change):
         table.named_d_tensors[0].d_tensor.global_tensor_meta.global_shape[0] += 1
     elif change == "storage_path":
         layout.file_paths[next(iter(layout.file_paths))] = "other.safetensors"
-    elif change == "handle":
-        table.named_d_tensors[0].d_tensor.torch_d_tensor = object()
+    elif change == "compute_ids":
+        compute.tensor_ids.append("unknown")
     else:
         storage.tensor_ids.append("unknown")
     storage.begin_load = lambda *_: pytest.fail("opened stale plan")
@@ -483,7 +483,7 @@ def test_untracked_metadata_keeps_uncached_load():
     trace = Trace()
     compute = compute_view(table, trace)
     storage = storage_view(stored, layout, trace)
-    compute.tensor_ids = CustomList(compute.tensor_ids)
+    table.named_d_tensors = CustomList(table.named_d_tensors)
     files, prepared = gio.prepare_rank_load(0, compute, storage).value
     assert files == gio.rank_load_files(0, compute, storage).value
     assert prepared is None

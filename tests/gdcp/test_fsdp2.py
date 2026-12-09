@@ -12,6 +12,8 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
+
+from tests.support.gdcp_launch import NCCL_BACKENDS
 import safetensors
 
 from gdtensor.builder import Ok
@@ -102,7 +104,7 @@ def test_03_training_continues_after_reshard(checkpoints):
     _run(3, "load", source, "--source-world", 2, "--continue-step")
 
 
-@pytest.mark.parametrize("backend", ["nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", NCCL_BACKENDS)
 def test_gpu_save_failure_and_reshard(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if torch.cuda.device_count() < 3 or not torch.distributed.is_nccl_available():
@@ -111,7 +113,7 @@ def test_gpu_save_failure_and_reshard(tmp_path, backend):
     _run(3, "gpu_load", tmp_path, "--backend", backend)
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_independent_process_subgroups(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -122,7 +124,7 @@ def test_independent_process_subgroups(tmp_path, backend):
     assert output.count("subgroup PASS") == 4
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_hsdp_checkpoint_layouts(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -137,7 +139,7 @@ def test_hsdp_checkpoint_layouts(tmp_path, backend):
     assert records == flat
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_parameter_layouts(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -151,7 +153,7 @@ def test_parameter_layouts(tmp_path, backend):
     assert records == flat
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_dp_tp_same_and_different_dimensions(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -162,7 +164,7 @@ def test_dp_tp_same_and_different_dimensions(tmp_path, backend):
     assert output.count("DP+TP PASS") == 4
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 @pytest.mark.parametrize("world", [4, 8])
 def test_hsdp_tp_checkpoint_layouts(tmp_path, backend, world):
     torch = pytest.importorskip("torch")
@@ -176,7 +178,7 @@ def test_hsdp_tp_checkpoint_layouts(tmp_path, backend, world):
         independent_reader(root / "hsdptp" / "safetensors")
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 @pytest.mark.parametrize("flat_world", [2, 3])
 def test_cross_world_native_interchange(tmp_path, backend, flat_world):
     torch = pytest.importorskip("torch")
@@ -193,7 +195,7 @@ def test_cross_world_native_interchange(tmp_path, backend, flat_world):
         assert output.count("CROSS PASS") == world
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_lazy_adamw_resume(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -361,7 +363,7 @@ def test_13_inspect_without_tensor_open(checkpoints, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_general_optimizer_state_layouts(tmp_path, backend):
     torch = pytest.importorskip("torch")
     if backend != "gloo" and (
@@ -372,7 +374,7 @@ def test_general_optimizer_state_layouts(tmp_path, backend):
     assert output.count("optimizer matrix PASS") == 4
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 @pytest.mark.parametrize("world", [4, 8])
 def test_restored_optimizer_state_reuses_parameter_meshes(tmp_path, backend, world):
     torch = pytest.importorskip("torch")

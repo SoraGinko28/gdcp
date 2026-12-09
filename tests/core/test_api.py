@@ -8,6 +8,7 @@ import typing
 import pytest
 
 import gdtensor
+from gdtensor.chain_types import TypeAliasType
 import gdtensor.access as ga
 import gdtensor.builder as gb
 import gdtensor.session as gs
@@ -24,7 +25,7 @@ def test_result_and_error_are_type_aliases():
         gb.InvalidArgumentError,
         gb.GDTensorIOError,
     }
-    assert isinstance(gdtensor.Result, typing.TypeAliasType)
+    assert isinstance(gdtensor.Result, TypeAliasType)
     assert typing.get_origin(gdtensor.Result[int]) is gdtensor.Result
     assert typing.get_args(gdtensor.Result[int]) == (int,)
     # Result[T] = Ok[T] | Err; introspect the union structure without dynamic
@@ -58,6 +59,7 @@ def test_result_products_are_not_boxes():
 
 
 def test_result_union_structure():
+    assert isinstance(gdtensor.Result, TypeAliasType)
     parts = typing.get_args(gdtensor.Result.__value__)
     assert {typing.get_origin(p) for p in parts} == {gb.Ok, gb.Err}
     assert isinstance(gb.NotFoundError(msg="missing"), gdtensor.Error)

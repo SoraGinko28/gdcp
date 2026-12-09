@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from typing import cast
+from typing import NoReturn, cast
 
 import pytest
 
@@ -99,13 +99,12 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
     from gdcp.state import RankContext
     from gdtensor.builder import Err, Ok
 
-    def unexpected(*args, **kwargs):
+    def unexpected(*args, **kwargs) -> NoReturn:
         pytest.fail("single-DP-rank optimizer invoked a collective")
 
     class NoCollectives:
         def vote(self, ok: bool) -> bool:
             unexpected()
-            return ok
 
         def wait(self) -> None:
             unexpected()
@@ -370,6 +369,7 @@ def test_megatron_transformer_engine_extra_state(tmp_path, fmt, carrier):
     MegatronCheckpointer.load(tmp_path / "filled", {"model": first})
     assert type(first[0].extra) is type(value)
     if carrier == "u8":
+        assert isinstance(first[0].extra, torch.Tensor)
         assert first[0].extra.device.type == "cpu"
         assert torch.equal(first[0].extra, value)
     else:
@@ -950,6 +950,7 @@ def test_megatron_phase4a_rejections(tmp_path):
         MegatronCheckpointer.save(tmp_path, {"model": model})
 
 
+@pytest.mark.cuda
 def test_real_megatron_gpt(tmp_path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("megatron.core")
@@ -958,6 +959,7 @@ def test_real_megatron_gpt(tmp_path):
     _run_worker(tmp_path, "real")
 
 
+@pytest.mark.cuda
 def test_real_megatron_gpt_2gpu(tmp_path):
     import torch
     from torch.distributed.distributed_c10d import is_nccl_available
@@ -970,6 +972,7 @@ def test_real_megatron_gpt_2gpu(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["split", "merge", "bias"])
+@pytest.mark.cuda
 def test_real_megatron_moe_4gpu(tmp_path, case):
     torch = pytest.importorskip("torch")
     if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
@@ -990,6 +993,7 @@ def test_real_megatron_moe_4gpu(tmp_path, case):
         ("nondist", "fp32-moe"),
     ],
 )
+@pytest.mark.cuda
 def test_real_megatron_optimizer_4gpu(tmp_path, family, variant):
     torch = pytest.importorskip("torch")
     if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
@@ -1008,6 +1012,7 @@ def test_real_megatron_optimizer_4gpu(tmp_path, family, variant):
     "mode",
     ["te-dense-std", "te-grouped-moe", "te-precision-aware", "te-extra-state-gpu"],
 )
+@pytest.mark.cuda
 def test_real_megatron_te_4gpu(tmp_path, mode):
     torch = pytest.importorskip("torch")
     if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
@@ -1405,6 +1410,9 @@ class _FlakyVoteCoordinator:
         self.base = base
         self.failed = failed
 
+    def wait(self) -> None:
+        self.base.wait()
+
     def vote(self, ok):
         if self.rank == 0 and not self.failed[0]:
             self.failed[0] = True
@@ -1536,7 +1544,7 @@ def test_megatron_rejects_active_te_extra_on_noop_shim_and_bad_pickle(tmp_path):
     _validate_te_extra_payload("ok-proto4", "u8", nested_valid)
     with pytest.raises(ValueError, match="malformed|truncated"):
         _validate_te_extra_payload("bad", "u8", b"\x80\x04not-a-pickle")
-    evil = pickle.dumps((os.system, ("echo hi",)))
+    evil = pickle.dumps((len, ("hello",)))
     with pytest.raises(ValueError, match="disallowed"):
         _validate_te_extra_payload("evil", "u8", evil)
 
@@ -1761,6 +1769,7 @@ def test_megatron_vocab_schema_modes(tmp_path, fmt, rows):
     }
     assert key not in v2_component.shape_hints
     if rows == 6:
+        assert v2_component.data_request is not None
         assert (
             v2_component.data_request.tensors[key].data_ptr()
             == source.get_parameter(key).data_ptr()
@@ -2041,7 +2050,7 @@ def _check_vocab_interval_case(random, physical_fn, vocab_fn, transfer_fn):
     for loading in (False, True):
         transfers = list(transfer_fn("weight", physical, canonical, loading=loading))
         source, target = (canonical, physical) if loading else (physical, canonical)
-        received = [[] for _ in target]
+        received: list[list[int]] = [[] for _ in target]
         assert sum(item.count for item in transfers) == rows * width
         for item in transfers:
             _, s, e = source[item.sender]
@@ -2081,6 +2090,7 @@ def test_megatron_phase4b_gloo(tmp_path, mode):
 
 
 @pytest.mark.parametrize("case", ["local-tied", "fp32-untied", "te-tied", "te-untied"])
+@pytest.mark.cuda
 def test_real_megatron_vocab_4gpu(tmp_path, case):
     torch = pytest.importorskip("torch")
     if os.environ.get("GDCP_RUN_MEGATRON_TESTS") != "1":
@@ -2154,12 +2164,11 @@ def _zip_with_extra_pkl(good_pkl: bytes, extra_pkl: bytes) -> bytes:
 
 
 def _nested_storage_exploit(torch) -> bytes:
-    import os
     import pickle
 
     class _InnerEvil:
         def __reduce__(self):
-            return (os.system, ("echo pwned",))
+            return (len, ("nested",))
 
     inner = pickle.dumps(_InnerEvil(), protocol=4)
 

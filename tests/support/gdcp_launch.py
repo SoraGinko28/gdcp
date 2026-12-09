@@ -9,6 +9,11 @@ from pathlib import Path
 
 import pytest
 
+NCCL_BACKENDS = (
+    pytest.param("nccl", marks=pytest.mark.cuda),
+    pytest.param("cuda:nccl,cpu:gloo", marks=pytest.mark.cuda),
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

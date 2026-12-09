@@ -90,20 +90,20 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install locked CPU torch dependencies
-        run: uv sync --locked --extra torch-cpu
+        run: uv sync --locked --extra torch-cpu --group model-tests
       - name: Type check (ty)
         run: |
-          uv run --locked --extra torch-cpu ty check --error-on-warning
-          uv run --locked --extra torch-cpu ty check --error-on-warning gdcp
+          uv run --locked --extra torch-cpu --group model-tests ty check --error-on-warning
+          uv run --locked --extra torch-cpu --group model-tests ty check --error-on-warning gdcp
       - name: Type check (Pyrefly)
         run: |
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn
-          uv run --locked --extra torch-cpu pyrefly check --min-severity=warn gdcp
+          uv run --locked --extra torch-cpu --group model-tests pyrefly check --min-severity=warn
+          uv run --locked --extra torch-cpu --group model-tests pyrefly check --min-severity=warn gdcp
       - name: Bridge, LAWA, sim DCP and checkpoint distcp (zero skip)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
-            tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
+          uv run --locked --extra torch-cpu --group model-tests pytest -v -s -p no:cacheprovider \
+            -m 'not cuda and not large_scratch' tests/torch tests/gdcp tests/sim tests/checkpoint tests/demo \
             tests/io/test_real_file_cache_strategy.py -rs | tee torch.txt
           if grep -q '^SKIPPED' torch.txt; then
             echo "Unexpected skips in torch job (must be zero):" >&2
@@ -113,7 +113,7 @@ jobs:
       - name: CLI smoke (real python -m subprocess; distcp/safetensors x single/per_rank)
         run: |
           set -euo pipefail
-          uv run --locked --extra torch-cpu pytest -v -s -p no:cacheprovider \
+          uv run --locked --extra torch-cpu --group model-tests pytest -v -s -p no:cacheprovider \
             tests/sim/test_cli_smoke.py -rs | tee cli.txt
           if grep -q '^SKIPPED' cli.txt; then
             echo "CLI smoke was skipped (torch must import; only torch importorskip is legal):" >&2
@@ -125,7 +125,7 @@ jobs:
             exit 1
           fi
       - name: "Behavioral mutations (torch: DCP contiguous-guard)"
-        run: uv run --locked --extra torch-cpu python tests/mutation_check.py --group torch
+        run: uv run --locked --extra torch-cpu --group model-tests python tests/mutation_check.py --group torch
 
   formal:
     name: Formal proofs (Lean v4.34.0 + TLC v1.8.0)

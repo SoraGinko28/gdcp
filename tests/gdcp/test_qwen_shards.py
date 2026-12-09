@@ -59,15 +59,7 @@ def test_qwen_architecture_matrix(tmp_path):
     saves, loads = {}, {}
     for key, fmt in itertools.product(("3B", "7B"), FORMATS):
         for src in WORLDS:
-            for kind in ("", "flat", "stock") if src in ("dp3", "tp") else ("",):
-                queue(saves, key, src, src, fmt, "save" + kind)
-                targets = (
-                    {src, "dp3"}
-                    if src != "dp3"
-                    else ({"dp3", "tp"} if kind else set(WORLDS))
-                )
-                for dest in sorted(targets):
-                    queue(loads, key, dest, src, fmt, "load" + kind)
+            queue_layout(saves, loads, key, fmt, src)
         if key == "7B":
             queue(saves, key, "dp4", "dp4", fmt, "savetied")
             queue(loads, key, "dp3", "dp4", fmt, "loadtied")
@@ -131,6 +123,7 @@ FULL_SAVES = (
     [(*cell, key) for cell in FULL_SAVES for key in ("3B", "7B")]
     + [("dp4", "safetensors", "tied", "7B")],
 )
+@pytest.mark.large_scratch
 def test_qwen_full_checkpoint(model, layout, fmt, kind):
     import shutil
     import tempfile
@@ -143,10 +136,24 @@ def test_qwen_full_checkpoint(model, layout, fmt, kind):
         prefix=f"{model}-{layout}-{fmt}-", dir=root
     ) as staging:
         stage = Path(staging)
-        try:
-            for target, action in ((layout, "save"), ("dp3", "load")):
-                job = (model, target, layout, fmt, action + kind)
-                assert not launch(stage, {WORLDS[target]: [job]}, full=True)
-        finally:
-            if (stage / "results.jsonl").exists():
-                (stage / "results.jsonl").replace(root / (stage.name + ".jsonl"))
+        run_full_checkpoint(stage, root, layout, model, fmt, kind)
+
+
+def queue_layout(saves, loads, key, fmt, src):
+    for kind in ("", "flat", "stock") if src in ("dp3", "tp") else ("",):
+        queue(saves, key, src, src, fmt, "save" + kind)
+        targets = (
+            {src, "dp3"} if src != "dp3" else ({"dp3", "tp"} if kind else set(WORLDS))
+        )
+        for dest in sorted(targets):
+            queue(loads, key, dest, src, fmt, "load" + kind)
+
+
+def run_full_checkpoint(stage, root, layout, model, fmt, kind):
+    try:
+        for target, action in ((layout, "save"), ("dp3", "load")):
+            job = (model, target, layout, fmt, action + kind)
+            assert not launch(stage, {WORLDS[target]: [job]}, full=True)
+    finally:
+        if (stage / "results.jsonl").exists():
+            (stage / "results.jsonl").replace(root / (stage.name + ".jsonl"))

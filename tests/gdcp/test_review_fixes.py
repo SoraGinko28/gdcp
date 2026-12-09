@@ -546,8 +546,7 @@ def test_rank_state_filesystem_aliases_fail_before_payloads(
 ):
     probe = tmp_path / names[0]
     probe.mkdir()
-    if not (tmp_path / names[1]).exists():
-        pytest.skip("checkpoint filesystem distinguishes these names")
+    aliases = (tmp_path / names[1]).exists()
     probe.rmdir()
     root = tmp_path / "checkpoint"
     old, source = _fixture(), _fixture(shift=7)
@@ -564,6 +563,10 @@ def test_rank_state_filesystem_aliases_fail_before_payloads(
     with monkeypatch.context() as patch:
         patch.setattr(core, "_save_rank_state", track_write)
         results = _run(fmt, root, source)
+    if not aliases:
+        assert_ok(results)
+        assert writes
+        return
     assert all(type(result) is Err for result in results), results
     assert any(all(name in result.value.msg for name in names) for result in results)
     assert not writes

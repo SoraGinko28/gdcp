@@ -11,13 +11,15 @@ from pathlib import Path
 from time import monotonic, sleep
 from importlib import import_module
 from itertools import product
-from typing import Any
+from typing import Any, cast
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed.distributed_c10d as c10d
 from torch.distributed.distributed_c10d import (
+    broadcast_object_list,
     all_gather_object,
     barrier,
     broadcast,
@@ -198,6 +200,10 @@ def _initialize_fake_slots(optimizer):
 
 
 class DistributedOptimizer:
+    ddp_config: SimpleNamespace
+    distributed_optimizer_instance_id: int
+    grad_scaler: GradScaler | None
+
     def __init__(
         self, param_groups, group, *, initialized, lr, alias_fp32=True, cut_shift=0
     ):
@@ -1871,7 +1877,8 @@ class SequentialMLP(nn.Module):
 
 
 class MoELayer(nn.Module):
-    pass
+    local_expert_indices: list[int]
+    config: SimpleNamespace
 
 
 class SharedExpertMLP(nn.Module):
@@ -1889,11 +1896,11 @@ def _phase5_attach_vocab(model, parameter, stage, pp, padded_vocab, tied, device
         model.embedding.word_embeddings = VocabParallelEmbedding(
             parameter((padded_vocab, 4), 1, 0)
         )
-        model.embedding.position_embeddings = nn.Embedding(8, 4, device=device)
-        model.embedding.position_embeddings.weight = parameter((8, 4), 5)
-        model.embedding.position_embeddings.weight.is_embedding_or_output_parameter = (
-            True
-        )
+        positions = nn.Embedding(8, 4, device=device)
+        model.embedding.position_embeddings = positions
+        weight = parameter((8, 4), 5)
+        positions.weight = weight
+        weight.is_embedding_or_output_parameter = True
     if stage == pp - 1 and (pp > 1 or not tied):
         model.output_layer = nn.Module()
         model.output_layer.weight = parameter((padded_vocab, 4), 1 if tied else 73, 0)
@@ -1926,8 +1933,9 @@ def _phase5_build_layer(
         )
         moe.shared_experts = mlp(82)
         moe.shared_experts.shared_expert_gate = nn.Module()
-        moe.shared_experts.shared_expert_gate.weight = parameter((1, 8), 90)
-        moe.shared_experts.shared_expert_gate.weight.sequence_parallel = True
+        gate_weight = parameter((1, 8), 90)
+        gate_weight.sequence_parallel = True
+        moe.shared_experts.shared_expert_gate.weight = gate_weight
         moe.router = TopKRouter()
         moe.router.weight = parameter((4, 8), 99)
         moe.router.bias = parameter((4,), 102)
@@ -2031,7 +2039,7 @@ def _phase5_state(
     )
     stage = get_rank(groups.pp)
     expert_transport = ep != 1 or etp != tp
-    model: Any = nn.Module()
+    model = cast(Any, nn.Module())
     dense_parameters, expert_parameters = [], []
 
     def parameter(shape, shift, dim=None, stride=1, *, routed=False):
@@ -2044,7 +2052,7 @@ def _phase5_state(
             get_rank(group),
         )
         dtype = precision if dim == 0 and (kind != "hybrid" or not routed) else None
-        result = nn.Parameter(local.to(device=device, dtype=dtype))
+        result = cast(Any, nn.Parameter(local.to(device=device, dtype=dtype)))
         result.allreduce = not (routed and expert_transport)
         if dim is not None:
             result.tensor_model_parallel = True
@@ -2057,7 +2065,7 @@ def _phase5_state(
         return result
 
     def mlp(shift, *, routed=False):
-        layer: Any = nn.Module() if routed else SharedExpertMLP()
+        layer = cast(Any, nn.Module() if routed else SharedExpertMLP())
         layer.config = SimpleNamespace(gated_linear_unit=True)
         layer.linear_fc1 = nn.Module()
         layer.linear_fc1.weight = parameter((16, 8), shift, 0, 2, routed=routed)
@@ -2070,7 +2078,8 @@ def _phase5_state(
         return layer
 
     model.decoder = nn.Module()
-    model.decoder.layers = nn.ModuleList()
+    layers = nn.ModuleList()
+    model.decoder.layers = layers
     if padded_vocab is not None:
         _phase5_attach_vocab(model, parameter, stage, pp, padded_vocab, tied, device)
     elif tied:
@@ -2093,7 +2102,7 @@ def _phase5_state(
     else:
         numbers = range(1, 3) if pp == 1 else (number_on_stage,)
     for number in numbers:
-        model.decoder.layers.append(
+        layers.append(
             _phase5_build_layer(
                 number,
                 parameter,
@@ -2167,9 +2176,10 @@ def _phase5_step_child(child):
                 inner.param_groups[group]["params"][order].detach(),
             )
         )
-    peers = [None] * get_world_size(child.data_parallel_group)
+    peers: list[Any] = [None] * get_world_size(child.data_parallel_group)
     all_gather_object(peers, updates, group=child.data_parallel_group)
     for payload in peers:
+        assert payload is not None
         for index, start, end, data in payload:
             params[index].view(-1)[start:end].copy_(data)
 
@@ -2648,6 +2658,7 @@ def _phase6_check(actual, expected):
         )
         assert (actual_scaler is None) == (expected_scaler is None)
         if actual_scaler is not None:
+            assert expected_scaler is not None
             check_bits(actual_scaler.scale, expected_scaler.scale)
 
 
@@ -2693,7 +2704,7 @@ def _phase6_instance_faults(root, groups):
         dense._get_main_param_and_optimizer_states(param)["exp_avg"].add_(1)
     with pytest.raises(ValueError, match="optimizer replica differs.*linear.exp_avg"):
         MegatronCheckpointer.save(root / "divergent", source)
-    torch.distributed.barrier()
+    barrier()
     source = _phase5_state(groups, **options)
     path = root / "source"
     MegatronCheckpointer.save(path, source)
@@ -2712,13 +2723,13 @@ def _phase6_instance_faults(root, groups):
         ),
     ):
         MegatronCheckpointer.load(path, target)
-    torch.distributed.barrier()
+    barrier()
 
     broken = _phase5_state(groups, **options)
     _phase5_children(broken)[0].data_parallel_group = groups.dp_cp
     with pytest.raises(ValueError, match="complete, ordered, contiguous"):
         MegatronCheckpointer.save(root / "invalid-partition", broken)
-    torch.distributed.barrier()
+    barrier()
 
     original_component = adapter.OptimizerState._component
 
@@ -2765,7 +2776,7 @@ def _phase6_alias_model(groups, kind, offset, lr):
         ("middle_half", torch.float16),
         ("z_alias", torch.float32),
     ):
-        param = nn.Parameter(values((4, 4), offset).to(dtype))
+        param = cast(Any, nn.Parameter(values((4, 4), offset).to(dtype)))
         if name == "z_alias":
             param.tensor_model_parallel = True
             param.partition_dim = 0
@@ -2963,7 +2974,7 @@ def _phase6_run_worker_mode(rank, root, timeout, mode):
     alias_groups = parallel_groups(2, timeout=timeout)
     for fmt, legacy in product(FORMATS, (False, True)):
         _phase6_alias_mismatch(root, alias_groups, fmt, legacy=legacy)
-        torch.distributed.barrier()
+        barrier()
     mixed = phase5_groups(2, 1, 2, 1, timeout)
     full = phase5_groups(1, 1, 1, 1, timeout)
     _phase6_meta_and_stubs(root, full, mixed)
@@ -3026,10 +3037,15 @@ class FusedAdam(torch.optim.Optimizer):
 
 
 class TEGroupedMLP(nn.Module):
-    pass
+    config: SimpleNamespace
+    num_local_experts: int
+    linear_fc1: "TEGroupedLinear"
+    linear_fc2: "TEGroupedLinear"
 
 
 class TEGroupedLinear(nn.Module):
+    extra: torch.Tensor | io.BytesIO
+
     def __init__(self, count):
         super().__init__()
         self.num_gemms = count
@@ -3830,7 +3846,7 @@ def _vocab_external_optimizer(root, fmt, groups):
         saved[request.mode, request.component] = storage
         return MemoryAccessor(request, storage)
 
-    options = {"unpadded_vocab_size": rows, "data_accessor": factory}
+    options: dict[str, Any] = {"unpadded_vocab_size": rows, "data_accessor": factory}
     path = root / f"external-optimizer-{fmt}"
     MegatronCheckpointer.save(path, state, checkpoint_format=fmt, **options)
     MegatronCheckpointer.load(path, state, **options)
@@ -3856,7 +3872,9 @@ def _perturb_vocab_valid_row(state, model, key, field):
     if field == "model":
         parameter.view(-1)[0].add_(1)
         return
-    _local_optimizer_fields(state["optimizer"], parameter)[field][0].add_(1)
+    fields = _local_optimizer_fields(state["optimizer"], parameter)
+    assert fields is not None
+    fields[field][0].add_(1)
 
 
 def _vocab_divergence(root, groups, *, tied, field, instances=1):
@@ -4017,7 +4035,10 @@ def _vocab_subgroup(root, timeout):
             expt_dp=checkpoint_group,
         )
         path = root / "vocab-subgroup"
-        options = {"process_group": checkpoint_group, "unpadded_vocab_size": 53}
+        options: dict[str, Any] = {
+            "process_group": checkpoint_group,
+            "unpadded_vocab_size": 53,
+        }
         source = _vocab_worker_state(source_groups, "distributed", padded=128)
         expected = _vocab_worker_state(target_groups, "distributed")
         target = _vocab_worker_state(target_groups, "distributed", offset=200, lr=0.2)
@@ -4128,7 +4149,7 @@ def _real_forward_step(mask, data, model):
 
 
 def _real_destroy_extra_pgs(initial_pgs):
-    for pg in list(torch.distributed.distributed_c10d._world.pg_map):
+    for pg in list(c10d._world.pg_map):
         if pg not in initial_pgs:
             destroy_process_group(pg)
 
@@ -4159,7 +4180,7 @@ def run_real(root):
     Float16Module = import_module("megatron.core.transformer.module").Float16Module
 
     device = torch.device("cuda", torch.cuda.current_device())
-    initial_pgs = set(torch.distributed.distributed_c10d._world.pg_map)
+    initial_pgs = set(c10d._world.pg_map)
 
     def topology(tp, *, pp=1, cp=1, vpp=None):
         parallel_state.initialize_model_parallel(
@@ -4178,7 +4199,7 @@ def run_real(root):
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        torch.distributed.barrier()
+        barrier()
         parallel_state.destroy_model_parallel()
         _real_destroy_extra_pgs(initial_pgs)
 
@@ -4703,7 +4724,7 @@ def _compare_hf_checkpoints(first, second, *, trained=False, optimizer_precision
         except BaseException as exc:
             error = f"{type(exc).__name__}: {exc}"
     box = [error]
-    torch.distributed.broadcast_object_list(box, src=0)
+    broadcast_object_list(box, src=0)
     if box[0] is not None:
         raise AssertionError(box[0])
 
@@ -4767,8 +4788,8 @@ def _phase7_gpu_extra_expected(state, count, experts, *, replicated):
 
 
 def _phase7_gpu_extra_save(root, wrapped, *, replicated=False):
-    from transformer_engine.common.recipe import DelayedScaling
-    from transformer_engine.pytorch import fp8_autocast
+    DelayedScaling = import_module("transformer_engine.common.recipe").DelayedScaling
+    fp8_autocast = import_module("transformer_engine.pytorch").fp8_autocast
 
     modules = list(_phase7_gpu_extra_modules(wrapped))
     for module, _, _ in modules:
@@ -4823,7 +4844,7 @@ def _check_all_ranks(fn):
         fn()
     except BaseException as exc:
         error = f"rank {get_rank()} {type(exc).__name__}: {exc}"
-    gathered = [None] * get_world_size()
+    gathered: list[str | None] = [None] * get_world_size()
     all_gather_object(gathered, error)
     failures = [msg for msg in gathered if msg is not None]
     if failures:
@@ -5028,7 +5049,9 @@ class _SequenceParallelLayerNorm(torch.nn.LayerNorm):
 
 
 def _patch_sp_layernorms(spec):
-    from megatron.core.transformer.torch_norm import WrappedTorchNorm
+    WrappedTorchNorm = import_module(
+        "megatron.core.transformer.torch_norm"
+    ).WrappedTorchNorm
 
     if spec.layer_norm is WrappedTorchNorm:
         spec.layer_norm = _SequenceParallelLayerNorm
@@ -5043,7 +5066,9 @@ def _patch_sp_layernorms(spec):
 def _check_real_moe_children(children, te, pp, stage):
     for index, child in enumerate(children):
         if te:
-            from transformer_engine.pytorch.optimizers import FusedAdam as RealFusedAdam
+            RealFusedAdam = import_module(
+                "transformer_engine.pytorch.optimizers"
+            ).FusedAdam
 
             assert type(child.optimizer) is RealFusedAdam
         assert all(
@@ -5251,7 +5276,7 @@ def run_real_moe(
     vocab_te = vocab_case is not None and vocab_case.startswith("te-")
     if te_case is not None or vocab_te:
         assert version("transformer-engine") == "2.17.0"
-    initial_pgs = set(torch.distributed.distributed_c10d._world.pg_map)
+    initial_pgs = set(c10d._world.pg_map)
     parallel = import_module("megatron.core.parallel_state")
     ddp = import_module("megatron.core.distributed")
     optim = import_module("megatron.core.optimizer")
@@ -5443,7 +5468,7 @@ def run_real_moe(
         gc.collect()
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        torch.distributed.barrier()
+        barrier()
         parallel.destroy_model_parallel()
         _real_destroy_extra_pgs(initial_pgs)
 

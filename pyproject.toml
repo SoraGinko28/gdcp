@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hdfs = ["hdfs-native>=0.15.1,<0.16"]
+hdfs = ["hdfs-native>=0.15.1,<0.16; python_version >= '3.11'"]
 torch = [
     "torch>=2.12",
 ]
@@ -18,6 +18,7 @@ torch-cpu = [
 ]
 
 [dependency-groups]
+model-tests = ["transformers>=5,<6"]
 dev = [
     "jsonschema>=4.18",
     "pyrefly>=1.4.0",
@@ -42,6 +43,7 @@ search-path = ["."]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["cuda: requires CUDA and NCCL", "large_scratch: requires a full-size checkpoint volume"]
 
 [tool.uv]
 conflicts = [[{ extra = "torch" }, { extra = "torch-cpu" }]]

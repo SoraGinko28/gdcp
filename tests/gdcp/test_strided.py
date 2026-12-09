@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.gdcp_launch import NCCL_BACKENDS
+
 from gdtensor.builder import (
     ArrangedMesh,
     GlobalTensorMeta,
@@ -59,7 +61,7 @@ def test_private_placement_roundtrip():
     assert decode_placements(encode_placements(original)) == original
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_real_fsdp2_strided_all_formats(tmp_path, backend):
     if not os.environ.get("GDTENSOR_TORCH_TESTS"):
         pytest.skip("set GDTENSOR_TORCH_TESTS=1")
@@ -74,7 +76,7 @@ def test_real_fsdp2_strided_all_formats(tmp_path, backend):
     assert output.count("general strided PASS") == 4
 
 
-@pytest.mark.parametrize("backend", ["gloo", "nccl", "cuda:nccl,cpu:gloo"])
+@pytest.mark.parametrize("backend", ("gloo", *NCCL_BACKENDS))
 def test_real_fsdp2_strided_cross_world(tmp_path, backend):
     if not os.environ.get("GDTENSOR_TORCH_TESTS"):
         pytest.skip("set GDTENSOR_TORCH_TESTS=1")
