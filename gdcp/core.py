@@ -34,6 +34,7 @@ from gdtensor.session import StorageSaveSession
 from gdtensor_conn._geometry import _mesh, naive_of, owned_intervals
 
 from . import _hdfs, desc
+from ._megatron_writers import balanced_save_view
 from ._storage_spec import layout_paths
 from ._transaction import PREFLIGHT, DirectoryTransaction
 from .backend import SafeTensorsBackend, _raise_io_interrupt
@@ -224,14 +225,24 @@ def _compute_view(component, tensor_ids=None):
     return ComputeDTensorsView(tensor_ids, table, component.accessor)
 
 
+def _save_compute_view(component, framework, ctx, agreement):
+    compute = _compute_view(component)
+    _require(compute.check_constraints())
+    if framework == "megatron" and not (agreement and agreement.single_writer):
+        projected = balanced_save_view(compute, ctx.world_size)
+        if projected is not compute:
+            _require(projected.check_constraints())
+        return projected
+    return compute
+
+
 def _prepare_save(path, state, agreement, policy, backend):
     ctx = agreement.ctx
     policy = PerRankPolicy() if policy is None else policy
     backend = SafeTensorsBackend() if backend is None else backend
     prepared = []
     for component in state.components:
-        compute = _compute_view(component)
-        _require(compute.check_constraints())
+        compute = _save_compute_view(component, state.framework, ctx, agreement)
         table, layout = policy.plan(component, ctx.world_size)
         agreement.observe()
         storage = backend.open(

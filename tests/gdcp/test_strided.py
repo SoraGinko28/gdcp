@@ -90,3 +90,85 @@ def test_real_fsdp2_strided_cross_world(tmp_path, backend):
     run_fsdp2(4, "strided_save", tmp_path, "--backend", backend)
     for world in (2, 3):
         run_fsdp2(world, "strided_load", tmp_path, "--backend", backend)
+
+
+def _writer_model():
+    import gdtensor.builder as gb
+    from tests.support.setup_plans import Trace, compute_view
+
+    cells = gb.ReshapedMesh(gb.ArrangedMesh(WorldSize(8)), [2, 4])
+    layouts = [
+        ("q_proj", (256, 64), gb.Shard(0)),
+        ("o_proj", (256, 64), gb.Shard(1)),
+        ("linear_fc1", (512, 64), gb.StridedShard(0, 2)),
+        ("linear_fc2", (256, 64), gb.Shard(1)),
+    ]
+    tensors = [
+        (f"layer.{i}.{name}", shape, placement)
+        for i in range(4)
+        for name, shape, placement in layouts
+    ]
+    tensors += [("embedding", (117, 64), gb.Shard(0)), ("norm", (64,), gb.Replicate())]
+    rows = [
+        gb.NamedDTensor(
+            key,
+            gb.NaiveDTensor(
+                gb.GlobalTensorMeta(list(shape), "F32", 4),
+                [gb.Replicate(), placement],
+                cells,
+            ),
+        )
+        for key, shape, placement in tensors
+    ]
+    return compute_view(gb.DTensorTable(rows), Trace())
+
+
+def _rank_transfer_counts(view, disk):
+    from dataclasses import replace
+    from gdtensor.builder import Ok
+    from gdtensor.io import rank_save
+    from tests.support.setup_plans import Trace
+
+    class Counter(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            self.ranges.append((key, len(buffer)))
+            return Ok(None)
+
+    counts = []
+    for rank in range(8):
+        counter = Counter()
+        assert rank_save(rank, replace(view, data_accessor=counter), disk) == Ok(None)
+        counts.append(len(counter.ranges))
+    return counts
+
+
+def test_eight_rank_writer_agreement_and_byte_balance():
+    from gdcp._megatron_writers import balanced_save_view
+    from gdtensor_conn._geometry import participants_of
+
+    tables = [balanced_save_view(_writer_model(), 8).d_tensor_table for _ in range(8)]
+    assert all(t == tables[0] for t in tables)
+    loads = [0] * 8
+    for row in tables[0].named_d_tensors:
+        ranks = participants_of(row, "compute")
+        if row.global_tensor_id == "norm":
+            assert len(ranks) == 1
+        else:
+            assert sorted(rank % 4 for rank in ranks) == list(range(4))
+        for rank in ranks:
+            runs = owned_intervals(row, "compute", rank)
+            loads[rank] += int((runs[:, 1] - runs[:, 0]).sum()) * 4
+    assert max(loads) / min(loads) < 1.25
+    from gdcp.policy import PerRankPolicy
+    from tests.support.setup_plans import Trace, storage_view
+
+    original = _writer_model()
+    table, layout = PerRankPolicy().plan(
+        SimpleNamespace(table=original.d_tensor_table), 8
+    )
+    disk = storage_view(table, layout, Trace())
+    rotated = _rank_transfer_counts(original, disk)
+    balanced = _rank_transfer_counts(balanced_save_view(original, 8), disk)
+    assert sum(rotated) == sum(balanced)
+    assert max(rotated) / min(rotated) > 3
+    assert max(balanced) / min(balanced) <= 1.1
