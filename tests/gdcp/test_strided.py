@@ -7,6 +7,7 @@ import pytest
 
 from tests.support.gdcp_launch import NCCL_BACKENDS
 
+import gdtensor.builder as gb
 from gdtensor.builder import (
     ArrangedMesh,
     GlobalTensorMeta,
@@ -90,3 +91,92 @@ def test_real_fsdp2_strided_cross_world(tmp_path, backend):
     run_fsdp2(4, "strided_save", tmp_path, "--backend", backend)
     for world in (2, 3):
         run_fsdp2(world, "strided_load", tmp_path, "--backend", backend)
+
+
+def _column_accessor(torch, rows=6, cols=8, width=3, start=2):
+    # Rank-local column block [start, start + width) of a rows x cols I16 tensor.
+    full = torch.arange(rows * cols, dtype=torch.int16).reshape(rows, cols)
+    local = full[:, start : start + width].contiguous()
+    owned = [(r * cols + start, r * cols + start + width) for r in range(rows)]
+    from gdcp.adapters.torch_access import TorchAccessor
+
+    return full, local, TorchAccessor({"w": local}, {}, {"w": owned})
+
+
+def test_torch_accessor_strided_read_matches_row_reads():
+    torch = pytest.importorskip("torch")
+    full, local, accessor = _column_accessor(torch)
+    item, cols, width = 2, 8, 3
+    buffer = memoryview(bytearray(6 * width * item))
+    result = accessor._read_strided_to_buffer(
+        "w", 2 * item, width * item, (6,), (cols * item,), buffer
+    )
+    assert type(result) is gb.Ok
+    packed = torch.frombuffer(buffer, dtype=torch.int16).reshape(6, width)
+    assert torch.equal(packed, full[:, 2:5])
+    accessor.finish()
+
+
+def test_torch_accessor_strided_write_fills_local_shard():
+    torch = pytest.importorskip("torch")
+    full, local, accessor = _column_accessor(torch)
+    local.zero_()
+    item, cols, width = 2, 8, 3
+    source = full[:, 2:5].contiguous().view(torch.uint8).numpy().tobytes()
+    result = accessor._write_strided_from_buffer(
+        "w", 2 * item, width * item, (6,), (cols * item,), memoryview(bytearray(source))
+    )
+    assert type(result) is gb.Ok
+    accessor.finish()
+    assert torch.equal(local, full[:, 2:5])
+
+
+def test_torch_accessor_declines_tiles_outside_its_shard():
+    torch = pytest.importorskip("torch")
+    _, _, accessor = _column_accessor(torch)
+    buffer = memoryview(bytearray(6 * 4 * 2))
+    # Four columns per row exceed the three owned columns: decline, untouched.
+    result = accessor._read_strided_to_buffer("w", 4, 8, (6,), (16,), buffer)
+    assert result is NotImplemented
+    assert bytes(buffer) == bytes(len(buffer))
+
+
+def test_group_name_tolerates_unnamed_process_group_wrappers():
+    pytest.importorskip("torch")
+    from gdcp.adapters._megatron_optimizer import _group_name
+
+    class Unnamed:
+        @property
+        def group_name(self):
+            raise RuntimeError("ProcessGroup name not set")
+
+    class Wrapper(Unnamed):
+        group = SimpleNamespace(group_name="pg7")
+
+    assert _group_name(Wrapper()) == "pg7"
+    assert _group_name(Unnamed()) is None
+    assert _group_name(SimpleNamespace(group_name="pg1")) == "pg1"
+    assert _group_name(object()) is None
+
+
+def test_packed_digest_equals_interval_digest():
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+
+    from gdcp.adapters.access_checks import owned_digest
+
+    _, local, accessor = _column_accessor(torch)
+    ownership = tuple(
+        (start, end) for start, end in zip(accessor.runs["w"][0], accessor.runs["w"][1])
+    )
+    request = SimpleNamespace(ownership={"w": ownership})
+    fast = SimpleNamespace(
+        source_accessor=accessor, accessor=accessor, data_request=request
+    )
+    slow_accessor = type(accessor)(accessor.tensors, {}, accessor.intervals)
+    slow_accessor.packed_digest = lambda *_args: False
+    slow = SimpleNamespace(
+        source_accessor=slow_accessor, accessor=slow_accessor, data_request=request
+    )
+    expected = sha256(local.contiguous().view(torch.uint8).numpy().tobytes()).digest()
+    assert owned_digest(fast, "w") == owned_digest(slow, "w") == expected

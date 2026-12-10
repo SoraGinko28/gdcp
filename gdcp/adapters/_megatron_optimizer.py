@@ -14,16 +14,16 @@ from tempfile import TemporaryFile
 from typing import Any, BinaryIO
 
 import torch
-from torch.distributed.distributed_c10d import (
+from torch.distributed import (
     all_to_all_single,
     get_backend,
     get_process_group_ranks,
-    group as default_group,
     is_initialized,
 )
+from torch.distributed.distributed_c10d import group as default_group
 from torch import Tensor
 
-from gdtensor.access import DTensorDataAccessor
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to
 from gdtensor.builder import (
     Err,
     InvalidArgumentError,
@@ -36,6 +36,29 @@ from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 from ..access import DataAccessorRequest
 from ..state import CheckpointState, Component, RankContext
 from . import _torch_runtime as runtime
+from .torch_access import (
+    affine_strides,
+    local_tile_offsets,
+    packed_buffer,
+    strided_region,
+)
+
+
+def _group_name(group):
+    """Name of a process group, tolerating wrappers without a C++ name.
+
+    ``ProcessGroup.group_name`` raises ``RuntimeError`` (not ``AttributeError``)
+    when a subclass never registered a name, so ``getattr(..., None)`` alone
+    is not enough. Wrapped groups expose the registered group as ``.group``.
+    """
+    for candidate in (group, getattr(group, "group", None)):
+        if candidate is None:
+            continue
+        try:
+            return getattr(candidate, "group_name", None)
+        except RuntimeError:
+            continue
+    return None
 
 
 _SCHEMA = "_gdcp_megatron_optimizer"
@@ -1916,6 +1939,62 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         except Exception as exc:
             return Err(InvalidArgumentError("global_range", str(exc)))
 
+    def _strided_grid(self, key, base, width, counts, strides, loading):
+        # One affine tile of one key lives in one canonical window. Anything
+        # else declines so the per-range path reports the exact error.
+        if (
+            self.loading != loading
+            or self._aborted
+            or self._state is not _StreamState.ARMED
+            or key not in self.locations
+            or self.locations[key][0] < self._current
+        ):
+            return None
+        try:
+            local = local_tile_offsets(
+                self.request.local_offset, key, base, width, counts, strides
+            )
+        except ValueError:
+            return None
+        grid = affine_strides(local, counts)
+        limit = self.fields[key].local_size * self.fields[key].dtype.itemsize
+        if grid is None or int(local.min()) < 0 or int(local.max()) + width > limit:
+            return None
+        return grid
+
+    def _strided(self, key, base, width, counts, strides, buffer, *, loading):
+        packed = packed_buffer(buffer, counts, width)
+        grid = packed is not None and self._strided_grid(
+            key, base, width, counts, strides, loading
+        )
+        if not grid:
+            return NotImplemented
+        origin, steps = grid
+        index, start = self.locations[key]
+        itemsize = self.fields[key].dtype.itemsize
+        try:
+            self._advance(index)
+            assert self._canonical is not None
+            region = strided_region(
+                self._canonical.view(torch.uint8),
+                start * itemsize + origin,
+                steps,
+                counts,
+                width,
+            )
+            (region if loading else packed).copy_(packed if loading else region)
+            return Ok(None)
+        except Exception as exc:
+            return Err(InvalidArgumentError("global_range", str(exc)))
+
+    @_bind_strided_to(read_to_buffer)
+    def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, loading=False)
+
+    @_bind_strided_to(write_from_buffer)
+    def _write_strided_from_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, loading=True)
+
     def _rounds(self, window):
         transfers = (
             item
@@ -3262,7 +3341,7 @@ class OptimizerState:
             for name, shard in local.items()
         }
         transport_ids = {
-            domain: (getattr(group, "group_name", None), device.type)
+            domain: (_group_name(group), device.type)
             for domain, (group, device) in transports.items()
         }
         return (

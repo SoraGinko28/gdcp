@@ -23,7 +23,10 @@ from types import SimpleNamespace
 from typing import TypeVar, Any, cast
 
 import torch
-from torch.distributed.distributed_c10d import (
+
+# Public torch.distributed entry points honor wrapped process groups (for
+# example reloadable groups that unwrap themselves in patched collectives).
+from torch.distributed import (
     all_gather_object,
     get_process_group_ranks,
     get_world_size,

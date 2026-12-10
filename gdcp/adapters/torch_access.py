@@ -4,11 +4,12 @@ from bisect import bisect_right
 from itertools import accumulate
 from math import prod
 
+import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
 
-from gdtensor.access import DTensorDataAccessor
-from gdtensor.builder import Err, InvalidArgumentError
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to
+from gdtensor.builder import Err, InvalidArgumentError, Ok
 
 
 def _local_tensor(tensor):
@@ -73,6 +74,80 @@ def _run_offset(runs, offset, size):
     return prefix[index] + offset - starts[index]
 
 
+def tile_offsets(base, counts, strides):
+    """Byte offset of every row of a strided tile, in packed (row-major) order."""
+    offsets = np.asarray(base, dtype=np.int64)
+    for count, stride in zip(counts, strides):
+        steps = np.arange(int(count), dtype=np.int64) * int(stride)
+        offsets = offsets[..., None] + steps
+    return offsets.reshape(tuple(int(count) for count in counts))
+
+
+def _vector_run_offsets(runs, offsets, size):
+    starts, ends, prefix = runs
+    index = np.searchsorted(starts, offsets, side="right") - 1
+    if (index < 0).any() or (offsets + size > ends[np.maximum(index, 0)]).any():
+        raise ValueError("range is outside the local shard")
+    return prefix[index] + offsets - starts[index]
+
+
+def _vector_span_offsets(spans, offsets, size):
+    for period, start, width in spans:
+        block, within = np.divmod(offsets, period)
+        relative = within - start
+        if (relative < 0).any() or (relative + size > width).any():
+            raise ValueError("range is outside the local shard")
+        offsets = block * width + relative
+    return offsets
+
+
+def affine_strides(local, counts):
+    """Per-axis local strides if ``local`` is an affine grid, else ``None``."""
+    origin = int(local.flat[0])
+    steps = []
+    for axis, count in enumerate(counts):
+        if count > 1:
+            index = [0] * len(counts)
+            index[axis] = 1
+            steps.append(int(local[tuple(index)]) - origin)
+        else:
+            steps.append(0)
+    if any(step < 0 for step in steps):
+        return None
+    if not np.array_equal(tile_offsets(origin, counts, steps), local):
+        return None
+    return origin, tuple(steps)
+
+
+def local_tile_offsets(local_offset, key, base, width, counts, strides):
+    """Local byte offsets of a strided global tile through ``local_offset``."""
+    offsets = tile_offsets(base, counts, strides)
+    owner = getattr(local_offset, "__self__", None)
+    if isinstance(owner, TorchAccessor):
+        return owner.local_offsets(key, offsets, width)
+    flat = [local_offset(key, int(offset), width) for offset in offsets.flat]
+    return np.asarray(flat, dtype=np.int64).reshape(offsets.shape)
+
+
+def strided_region(data, origin, steps, counts, width):
+    """A ``(*counts, width)`` uint8 view of ``data`` at an affine grid."""
+    return data.as_strided(
+        (*counts, width), (*steps, 1), data.storage_offset() + origin
+    )
+
+
+def _require_within(key, end, size):
+    if end > size:
+        raise ValueError(f"{key}: range is outside the local tensor")
+
+
+def packed_buffer(buffer, counts, width):
+    """A writable uint8 tensor over a caller buffer, shaped like a tile."""
+    if len(buffer) != width * prod(counts) or not len(buffer):
+        return None
+    return torch.frombuffer(buffer, dtype=torch.uint8).view(*counts, width)
+
+
 class TorchAccessor(DTensorDataAccessor):
     """Stage at most one local tensor, independent of its number of I/O ranges.
 
@@ -96,6 +171,7 @@ class TorchAccessor(DTensorDataAccessor):
             key: _byte_runs(key, tensors[key], owned)
             for key, owned in (intervals or {}).items()
         }
+        self._vector_runs = {}
         self._key = None
         self._tensor = None
         self._host = None
@@ -140,6 +216,34 @@ class TorchAccessor(DTensorDataAccessor):
             return _run_offset(runs, offset, size)
         return _local_offset(self.spans[key], offset, size)
 
+    def packed_digest(self, key, digest, nbytes):
+        """Hash ``key``'s local bytes in packed order, if they are all owned.
+
+        Packed local order is the concatenation of the owned intervals, so
+        this equals hashing every owned interval in order through
+        ``read_to_buffer``, without one callback per interval.
+        """
+        tensor = _local_tensor(self.tensors[key])
+        if (
+            tensor.device.type == "meta"
+            or tensor.numel() * tensor.element_size() != nbytes
+        ):
+            return False
+        host = tensor.contiguous().cpu().reshape(-1).view(torch.uint8)
+        digest.update(memoryview(host.numpy()))
+        return True
+
+    def local_offsets(self, key, offsets, size):
+        """Vectorized ``local_offset`` for an int64 array of global offsets."""
+        offsets = np.asarray(offsets, dtype=np.int64)
+        if (runs := self.runs.get(key)) is None:
+            return _vector_span_offsets(self.spans[key], offsets, size)
+        if key not in self._vector_runs:
+            self._vector_runs[key] = tuple(
+                np.asarray(part, dtype=np.int64) for part in runs
+            )
+        return _vector_run_offsets(self._vector_runs[key], offsets, size)
+
     def _buffer(self, rng, mode):
         offset = self.local_offset(
             rng.global_tensor_id, rng.global_tensor_offset, rng.size
@@ -168,3 +272,47 @@ class TorchAccessor(DTensorDataAccessor):
             return result
         except Exception as exc:
             return Err(InvalidArgumentError("global_range", str(exc)))
+
+    def _strided_grid(self, key, base, width, counts, strides):
+        # Decline (None) whenever the tile is not one affine local grid: the
+        # executor then falls back to per-range callbacks, which report the
+        # precise error and leave both sides untouched.
+        try:
+            local = local_tile_offsets(
+                self.local_offset, key, base, width, counts, strides
+            )
+        except ValueError:
+            return None
+        grid = affine_strides(local, counts)
+        if grid is None:
+            return None
+        return grid, int(local.max()) + width
+
+    def _strided(self, key, base, width, counts, strides, buffer, mode):
+        packed = packed_buffer(buffer, counts, width)
+        found = packed is not None and self._strided_grid(
+            key, base, width, counts, strides
+        )
+        if not found:
+            return NotImplemented
+        (origin, steps), end = found
+        try:
+            self._stage(key, mode)
+            assert self._host is not None
+            data = self._host.reshape(-1).view(torch.uint8)
+            _require_within(key, end, data.numel())
+            region = strided_region(data, origin, steps, counts, width)
+            reading = mode == "read"
+            (packed if reading else region).copy_(region if reading else packed)
+            self._written += 0 if reading else packed.numel()
+            return Ok(None)
+        except Exception as exc:
+            return Err(InvalidArgumentError("global_range", str(exc)))
+
+    @_bind_strided_to(read_to_buffer)
+    def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, "read")
+
+    @_bind_strided_to(write_from_buffer)
+    def _write_strided_from_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, "write")

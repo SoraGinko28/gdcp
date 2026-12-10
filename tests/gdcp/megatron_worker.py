@@ -4,7 +4,7 @@ import io
 import os
 import sys
 from bisect import bisect_right
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -1069,10 +1069,30 @@ def _check_streaming_matrix(root, groups):
         _check_matrix_target(path, groups[2], 2, True, wide=True)
 
 
-def _storage_fault(root, path, fmt, groups, *, loading):
+def _per_range_storage_patches():
+    """Decline strided storage tiles, forcing one storage call per range."""
+    from gdtensor_conn.access import StorageDataAccessor
+
+    def decline(*_args):
+        return NotImplemented
+
+    return [
+        patch.object(StorageDataAccessor, name, decline)
+        for name in ("_read_strided_to_buffer", "_write_strided_from_buffer")
+    ]
+
+
+def _storage_fault(root, path, fmt, groups, *, loading, ranged):
+    """Fail one optimizer tensor on rank 0 after part of the copy ran.
+
+    ``ranged`` copies one storage range per row and fails the second range of
+    the tensor. Otherwise rows are batched into strided tiles and the first
+    tile of that tensor fails after earlier tensors were already copied.
+    """
     from gdtensor_conn.access import StorageDataAccessor
 
     original = StorageDataAccessor._file_offset
+    fire_at = 2 if ranged else 1
     hits = 0
     fired = False
 
@@ -1085,20 +1105,21 @@ def _storage_fault(root, path, fmt, groups, *, loading):
             get_rank() == 0 and key.removeprefix("optimizer.") == "state.row.main_param"
         )
         hits += int(selected)
-        if selected and hits == 2:
+        if selected and hits == fire_at:
             fired = True
             raise OSError("injected optimizer storage fault")
         return original(self, file_path, start, end)
 
     message = "injected optimizer storage fault" if get_rank() == 0 else "another rank"
-    with (
-        patch.object(StorageDataAccessor, "_file_offset", faulty),
-        pytest.raises(RuntimeError, match=message),
-    ):
+    with ExitStack() as stack:
+        for patcher in _per_range_storage_patches() if ranged else ():
+            stack.enter_context(patcher)
+        stack.enter_context(patch.object(StorageDataAccessor, "_file_offset", faulty))
+        stack.enter_context(pytest.raises(RuntimeError, match=message))
         if loading:
             MegatronCheckpointer.load(path, _native_state(groups, offset=12))
         else:
-            dst = root / f"storage-fault-{fmt}"
+            dst = root / f"storage-fault-{fmt}-{'ranged' if ranged else 'tiled'}"
             MegatronCheckpointer.save(dst, _native_state(groups), checkpoint_format=fmt)
     assert fired == (get_rank() == 0)
     barrier()
@@ -1274,8 +1295,8 @@ def run_streaming_faults(root, groups, tp_groups):
 def _format_faults(root, fmt, groups, tp_groups):
     path = root / f"fault-source-{fmt}"
     MegatronCheckpointer.save(path, _native_state(tp_groups), checkpoint_format=fmt)
-    for loading in (False, True):
-        _storage_fault(root, path, fmt, tp_groups, loading=loading)
+    for loading, ranged in product((False, True), (True, False)):
+        _storage_fault(root, path, fmt, tp_groups, loading=loading, ranged=ranged)
     for publishing in (False, True):
         _session_fault(
             root / f"session-fault-{fmt}-{publishing}",

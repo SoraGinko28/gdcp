@@ -44,8 +44,13 @@ def owned_digest(component, key):
     digest = sha256()
     accessor = component.source_accessor or component.accessor
     assert component.data_request is not None
+    ownership = component.data_request.ownership[key]
+    packed = getattr(component.source_accessor, "packed_digest", None)
+    nbytes = sum(end - start for start, end in ownership)
+    if packed is not None and nbytes and packed(key, digest, nbytes):
+        return digest.digest()
     chunk = max(1, _DIGEST_CHUNK)
-    for start, end in component.data_request.ownership[key]:
+    for start, end in ownership:
         _hash_interval(accessor, key, start, end, chunk, digest)
     # Checks must not leave the default accessor's consecutive-range staging
     # session open before the executor begins reading the component again.
