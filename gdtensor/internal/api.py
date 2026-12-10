@@ -140,7 +140,7 @@ def _copy_compact(plan, src_view, dst_view, *, saving):
     write = _strided_method(dst, "_write_strided_from_buffer", "write_from_buffer")
     copies = iter(plan.transfers)
     next_copy = next(copies, None)
-    for key in (src_view if saving else dst_view).tensor_ids:
+    for key in plan.tensor_ids:
         if key in plan.intervals:
             _copy(plan.intervals[key], src_view, dst_view)
         while next_copy is not None and next_copy.pos.tensor_id == key:

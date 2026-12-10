@@ -219,3 +219,40 @@ def test_mixed_tensor_plans_keep_column_shards_compact():
             assert sum(key == "x" for key, *_ in trace.tiles) == 2
             trace.tiles.clear()
             trace.ranges.clear()
+
+
+@pytest.mark.parametrize("op", ["save", "load", "prepared_load"])
+def test_session_callback_cannot_change_validated_copy_order(op):
+    source = np.arange(1, 17, dtype=np.uint8)
+    target = np.zeros_like(source)
+    written = []
+
+    class Bytes(Trace):
+        def read_to_buffer(self, rng, callback):
+            return callback(source.ctypes.data, rng.size)
+
+        def write_from_buffer(self, rng, callback):
+            written.append(rng.size)
+            return callback(target.ctypes.data, rng.size)
+
+    cv, sv = _views((8,), (1,), [gb.Shard(0)], [gb.Shard(0)], Bytes())
+    saving = op == "save"
+    begin = sv.begin_save if saving else sv.begin_load
+
+    def clear_ids(view, rank):
+        cv.tensor_ids.clear()
+        return begin(view, rank)
+
+    if saving:
+        sv.begin_save = clear_ids
+        result = gio.rank_save(0, cv, sv)
+    else:
+        sv.begin_load = clear_ids
+        prepared = None
+        if op == "prepared_load":
+            _, prepared = gio.prepare_rank_load(0, cv, sv).value
+            assert prepared is not None
+        result = gio.rank_load(0, cv, sv, prepared=prepared)
+    assert result == gb.Ok(None)
+    assert sum(written) == 16
+    assert target.tobytes() == source.tobytes()

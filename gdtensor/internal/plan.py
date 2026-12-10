@@ -423,9 +423,10 @@ class TileCopy:
     storage: Tile
 
 
-@dataclass
+@dataclass(frozen=True)
 class _CopyPlan:
     index: PayloadIndex
+    tensor_ids: tuple[str, ...]
     transfers: list[TileCopy] = field(default_factory=list)
     legacy: CopyPlan | None = None
     intervals: dict[str, CopyPlan] = field(default_factory=dict)
@@ -518,6 +519,7 @@ def _needs_intervals(nd, stored):
 
 def _plan_compact(rank, compute_view, storage_view, saving):
     _check_tensor_ids(compute_view, storage_view)
+    tensor_ids = tuple(compute_view.tensor_ids)
     c_rows = _tensor_rows(compute_view.d_tensor_table)
     s_rows = _tensor_rows(storage_view.d_tensor_table)
     if not (
@@ -528,12 +530,12 @@ def _plan_compact(rank, compute_view, storage_view, saving):
             d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
         )
         legacy = must_ok(planner(rank, compute_view, storage_view))
-        return _CopyPlan(payload_index_of(storage_view), legacy=legacy)
+        return _CopyPlan(payload_index_of(storage_view), tensor_ids, legacy=legacy)
     _check_same_tensors(compute_view, storage_view, c_rows, s_rows)
-    plan = _CopyPlan(payload_index_of(storage_view))
+    plan = _CopyPlan(payload_index_of(storage_view), tensor_ids)
     compute = _Side(compute_view, tensors=_TensorIndex(compute_view.d_tensor_table))
     storage = _Side(storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table))
-    for tid in compute_view.tensor_ids:
+    for tid in plan.tensor_ids:
         order, nd = c_rows[tid]
         if _needs_intervals(nd, s_rows[tid][1]):
             plan.intervals[tid] = (
