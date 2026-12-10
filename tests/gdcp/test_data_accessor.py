@@ -314,8 +314,6 @@ def test_meta_tile_requires_external_storage():
 )
 @pytest.mark.parametrize("route", ["megatron", "range", "tile"])
 def test_singleton_strided_view_roundtrip(tmp_path, dtype, route):
-    import ctypes
-    from types import SimpleNamespace
     from gdcp.adapters.torch_access import TorchAccessor
     from gdtensor.builder import Ok
 
@@ -336,20 +334,7 @@ def test_singleton_strided_view_roundtrip(tmp_path, dtype, route):
         reader, writer = (TorchAccessor({"x": v}, {}) for v in (source, target))
         packed = bytearray(size)
         if route == "range":
-            rng = SimpleNamespace(
-                global_tensor_id="x", global_tensor_offset=0, size=size
-            )
-
-            def read(ptr, n):
-                packed[:] = ctypes.string_at(ptr, n)
-                return Ok(None)
-
-            def write(ptr, n):
-                ctypes.memmove(ptr, bytes(packed), n)
-                return Ok(None)
-
-            assert reader.read_to_buffer(rng, read) == Ok(None)
-            assert writer.write_from_buffer(rng, write) == Ok(None)
+            _copy_single_range(reader, writer, packed)
         else:
             assert reader._read_strided_to_buffer(
                 "x", 0, 1, (size,), (1,), packed
@@ -364,3 +349,23 @@ def test_singleton_strided_view_roundtrip(tmp_path, dtype, route):
         dst.view(torch.uint8).numpy().tobytes()
         == expected.view(torch.uint8).numpy().tobytes()
     )
+
+
+def _copy_single_range(reader, writer, packed):
+    import ctypes
+    from types import SimpleNamespace
+    from gdtensor.builder import Ok
+
+    size = len(packed)
+    rng = SimpleNamespace(global_tensor_id="x", global_tensor_offset=0, size=size)
+
+    def read(ptr, n):
+        packed[:] = ctypes.string_at(ptr, n)
+        return Ok(None)
+
+    def write(ptr, n):
+        ctypes.memmove(ptr, bytes(packed), n)
+        return Ok(None)
+
+    assert reader.read_to_buffer(rng, read) == Ok(None)
+    assert writer.write_from_buffer(rng, write) == Ok(None)

@@ -228,16 +228,17 @@ def test_session_callback_cannot_change_validated_copy_order(op):
     written = []
 
     class Bytes(Trace):
-        def read_to_buffer(self, rng, callback):
-            return callback(source.ctypes.data, rng.size)
+        def read_to_buffer(self, global_range, read_to_buffer):
+            return read_to_buffer(source.ctypes.data, global_range.size)
 
-        def write_from_buffer(self, rng, callback):
-            written.append(rng.size)
-            return callback(target.ctypes.data, rng.size)
+        def write_from_buffer(self, global_range, write_from_buffer):
+            written.append(global_range.size)
+            return write_from_buffer(target.ctypes.data, global_range.size)
 
     cv, sv = _views((8,), (1,), [gb.Shard(0)], [gb.Shard(0)], Bytes())
     saving = op == "save"
     begin = sv.begin_save if saving else sv.begin_load
+    assert begin is not None
 
     def clear_ids(view, rank):
         cv.tensor_ids.clear()

@@ -99,49 +99,51 @@ def test_independent_mesh_unwraps_new_groups(tmp_path, shape):
 
 
 def _rebuild_wrapped_mesh(rank, tmp_path, shape):
-    import torch.distributed as dist
+    dist = torch.distributed
     from torch.distributed.device_mesh import DeviceMesh
 
     dist.init_process_group(
         "gloo", init_method=(tmp_path / "store").as_uri(), rank=rank, world_size=2
     )
     try:
-        root = DeviceMesh("cpu", [0, 1], mesh_dim_names=("parameter",))
-        new_group = dist.new_group
-        get_ranks = dist.get_process_group_ranks
-
-        class Wrapper(dist.ProcessGroup):
-            def __init__(self, group):
-                super().__init__(group.rank(), group.size())
-                self.group = group
-
-            @property
-            def group_name(self):
-                raise RuntimeError("unnamed wrapper")
-
-        def wrapped_group(**kwargs):
-            group = new_group(**kwargs)
-            return (
-                Wrapper(Wrapper(group))
-                if isinstance(group, dist.ProcessGroup)
-                else group
-            )
-
-        def ranks(group):
-            while isinstance(group, Wrapper):
-                group = group.group
-            return get_ranks(group)
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(dist, "new_group", wrapped_group)
-            mp.setattr(dist, "get_process_group_ranks", ranks)
-            names = tuple(f"slot{i}" for i in range(len(shape)))
-            layout = dict(mesh_ranks=[0, 1], mesh_shape=shape, mesh_dim_names=names)
-            mesh = opt._independent_mesh(layout, root, None)
-            assert mesh.mesh_dim_names == names and tuple(mesh.shape) == shape
-            for axis, size in enumerate(shape):
-                pg = mesh.get_group(axis)
-                assert not isinstance(pg, Wrapper)
-                assert get_ranks(pg) == ([rank] if size == 1 else [0, 1])
+        _check_wrapped_mesh(rank, shape, dist, DeviceMesh)
     finally:
         dist.destroy_process_group()
+
+
+def _check_wrapped_mesh(rank, shape, dist, DeviceMesh):
+    root = DeviceMesh("cpu", [0, 1], mesh_dim_names=("parameter",))
+    new_group = dist.new_group
+    get_ranks = dist.get_process_group_ranks
+
+    class Wrapper(dist.ProcessGroup):
+        def __init__(self, group):
+            super().__init__(group.rank(), group.size())
+            self.group = group
+
+        @property
+        def group_name(self):
+            raise RuntimeError("unnamed wrapper")
+
+    def wrapped_group(**kwargs):
+        group = new_group(**kwargs)
+        return (
+            Wrapper(Wrapper(group)) if isinstance(group, dist.ProcessGroup) else group
+        )
+
+    def ranks(group):
+        while isinstance(group, Wrapper):
+            group = group.group
+        return get_ranks(group)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dist, "new_group", wrapped_group)
+        mp.setattr(dist, "get_process_group_ranks", ranks)
+        names = tuple(f"slot{i}" for i in range(len(shape)))
+        layout = dict(mesh_ranks=[0, 1], mesh_shape=shape, mesh_dim_names=names)
+        mesh = opt._independent_mesh(layout, root, None)
+        assert mesh.mesh_dim_names == names and tuple(mesh.shape) == shape
+        for axis, size in enumerate(shape):
+            pg = mesh.get_group(axis)
+            assert not isinstance(pg, Wrapper)
+            assert get_ranks(pg) == ([rank] if size == 1 else [0, 1])

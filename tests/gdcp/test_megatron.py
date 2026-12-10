@@ -1162,7 +1162,7 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
                 [None],
                 ["AdamW"],
                 {"norm": "dense"},
-                {"dense": (None, "cpu")},
+                {"dense": (f"dp-{rank // 2}", "cpu")},
                 ["dense"],
             )
         )
@@ -1400,7 +1400,7 @@ def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
                 [None],
                 ["AdamW"],
                 {name: "dense"},
-                {"dense": (None, "cpu")},
+                {"dense": (f"dp-{rank // 2}", "cpu")},
                 ["dense"],
             )
         )
@@ -2783,9 +2783,9 @@ def test_optimizer_exchange_group_identity(tmp_path, anonymous):
 
 def _exchange_group_identity(rank, tmp_path, anonymous):
     from datetime import timedelta
-    import torch.distributed as dist
-    from tests.gdcp.megatron_worker import _native_state, parallel_groups
 
+    torch = pytest.importorskip("torch")
+    dist = torch.distributed
     timeout = timedelta(seconds=15)
     dist.init_process_group(
         "gloo",
@@ -2795,69 +2795,71 @@ def _exchange_group_identity(rank, tmp_path, anonymous):
         timeout=timeout,
     )
     try:
-        groups = parallel_groups(1)
-        state = _native_state(groups, wide=False)
-        group = None if rank == 0 else dist.group.WORLD
         with pytest.MonkeyPatch.context() as mp:
-            if anonymous:
-                subgroups = [dist.new_group([0, 1], timeout=timeout) for _ in range(2)]
-                assert subgroups[0].group_name != subgroups[1].group_name
-
-                class Anonymous(dist.ProcessGroup):
-                    @property
-                    def group_name(self):
-                        raise RuntimeError("unnamed wrapper")
-
-                group = Anonymous(rank, 2)
-                # Only the patched public API can see the hidden native group.
-                seen = set()
-                for name in (
-                    "get_backend",
-                    "get_process_group_ranks",
-                    "get_rank",
-                    "get_world_size",
-                    "all_reduce",
-                    "all_to_all_single",
-                    "all_gather_object",
-                    "barrier",
-                ):
-                    mp.setattr(
-                        dist,
-                        name,
-                        _intercept_group(
-                            dist,
-                            name,
-                            group,
-                            subgroups[rank],
-                            seen,
-                            name.startswith("get_"),
-                        ),
-                    )
-            for child in state["optimizer"].chained_optimizers:
-                child.data_parallel_group = child.data_parallel_group_gloo = group
-            if anonymous:
-                with pytest.raises(
-                    ValueError, match="identify.*exchange process group"
-                ):
-                    MegatronCheckpointer.save(tmp_path / "ckpt", state)
-                assert {"get_backend", "get_process_group_ranks"} <= seen
-                assert not (tmp_path / "ckpt").exists()
-            else:
-                MegatronCheckpointer.save(tmp_path / "ckpt", state)
-                target = _native_state(groups, offset=40, lr=0.2, wide=False)
-                MegatronCheckpointer.load(tmp_path / "ckpt", target)
-                import torch
-
-                for a, b in zip(
-                    state["optimizer"].chained_optimizers,
-                    target["optimizer"].chained_optimizers,
-                    strict=True,
-                ):
-                    torch.testing.assert_close(
-                        a.optimizer.state_dict(),
-                        b.optimizer.state_dict(),
-                        rtol=0,
-                        atol=0,
-                    )
+            _check_exchange_group(rank, tmp_path / "ckpt", dist, mp, anonymous, timeout)
     finally:
         dist.destroy_process_group()
+
+
+def _anonymous_exchange_group(rank, dist, mp, timeout):
+    subgroups = [dist.new_group([0, 1], timeout=timeout) for _ in range(2)]
+    assert subgroups[0].group_name != subgroups[1].group_name
+
+    class Anonymous(dist.ProcessGroup):
+        @property
+        def group_name(self):
+            raise RuntimeError("unnamed wrapper")
+
+    group, seen = Anonymous(rank, 2), set()
+    # Only public queries can see the hidden native group. A collective on
+    # the wrong group fails the test immediately instead of hanging Gloo.
+    for name in (
+        "get_backend",
+        "get_process_group_ranks",
+        "get_rank",
+        "get_world_size",
+        "all_reduce",
+        "all_to_all_single",
+        "all_gather_object",
+        "barrier",
+    ):
+        mp.setattr(
+            dist,
+            name,
+            _intercept_group(
+                dist, name, group, subgroups[rank], seen, name.startswith("get_")
+            ),
+        )
+    return group, seen
+
+
+def _check_exchange_group(rank, path, dist, mp, anonymous, timeout):
+    import torch
+    from tests.gdcp.megatron_worker import _native_state, parallel_groups
+
+    groups = parallel_groups(1)
+    state = _native_state(groups, wide=False)
+    group, seen = (
+        _anonymous_exchange_group(rank, dist, mp, timeout)
+        if anonymous
+        else (None if rank == 0 else dist.group.WORLD, set())
+    )
+    for child in state["optimizer"].chained_optimizers:
+        child.data_parallel_group = child.data_parallel_group_gloo = group
+    if anonymous:
+        with pytest.raises(ValueError, match="identify.*exchange process group"):
+            MegatronCheckpointer.save(path, state)
+        assert {"get_backend", "get_process_group_ranks"} <= seen
+        assert not path.exists()
+        return
+    MegatronCheckpointer.save(path, state)
+    target = _native_state(groups, offset=40, lr=0.2, wide=False)
+    MegatronCheckpointer.load(path, target)
+    for a, b in zip(
+        state["optimizer"].chained_optimizers,
+        target["optimizer"].chained_optimizers,
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            a.optimizer.state_dict(), b.optimizer.state_dict(), rtol=0, atol=0
+        )
