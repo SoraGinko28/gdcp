@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import threading
 import weakref
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Dict, Iterable, List, Tuple
@@ -338,6 +339,15 @@ def _check_same_tensors(a, b, a_rows=None, b_rows=None) -> None:
 # ------------------------------------------------------------------ B.1.2
 
 
+def _save_tensor(tid, nd, order, storage, rank):
+    if not is_designated_writer(nd, rank, order):
+        return []
+    intervals = owned_intervals(nd, "compute", rank)
+    return _save_pieces(
+        tid, intervals, itemsize_of(global_tensor_meta_of(nd)), storage, rank=rank
+    )
+
+
 @catch
 def d_tensors_view_rank_save_plan(
     rank: int,
@@ -352,13 +362,7 @@ def d_tensors_view_rank_save_plan(
     plan: CopyPlan = []
     for tid in compute_view.tensor_ids:
         nd = c.tensors.named(tid)
-        if not is_designated_writer(nd, rank, c.tensors.order(tid)):
-            continue
-        iv = owned_intervals(nd, "compute", rank)
-        if iv.size == 0:
-            continue
-        isz = itemsize_of(global_tensor_meta_of(nd))
-        plan.extend(_save_pieces(tid, iv, isz, s, rank=rank))
+        plan.extend(_save_tensor(tid, nd, c.tensors.order(tid), s, rank))
     return Ok(plan)
 
 
@@ -397,13 +401,11 @@ def validate_single_writer_save(rank, compute_view, storage_view) -> Result[None
             )
     # A replicated source may select a different writer from its stored slot.
     plan = _plan_save_compact(rank, compute_view, storage_view)
-    if plan.legacy is not None:
-        for _, dst in plan.legacy:
-            assert isinstance(dst, RangeFromStorageView)
-            _check_writer_owner(index, dst.file_path, dst.size, rank)
-    else:
-        for copy in plan.transfers:
-            _check_writer_owner(index, copy.file_path, copy.storage.size, rank)
+    for _, dst in plan.interval_pairs():
+        assert isinstance(dst, RangeFromStorageView)
+        _check_writer_owner(index, dst.file_path, dst.size, rank)
+    for copy in plan.transfers:
+        _check_writer_owner(index, copy.file_path, copy.storage.size, rank)
     return Ok(None)
 
 
@@ -426,6 +428,12 @@ class _CopyPlan:
     index: PayloadIndex
     transfers: list[TileCopy] = field(default_factory=list)
     legacy: CopyPlan | None = None
+    intervals: dict[str, CopyPlan] = field(default_factory=dict)
+
+    def interval_pairs(self):
+        if self.legacy is not None:
+            return iter(self.legacy)
+        return chain.from_iterable(self.intervals.values())
 
 
 def _slot_positions(index, rank, tid, box):
@@ -498,18 +506,13 @@ def _compute_box(rank, order, nd, saving):
     return None
 
 
-def _needs_intervals(compute, storage, c_rows, s_rows):
-    if not (_compatible_rows(compute, c_rows) and _compatible_rows(storage, s_rows)):
-        return True
-    # Interval callbacks retain their existing behavior when logical shapes
-    # have different physical axes, use StridedShard, or exceed the byte budget.
-    return any(
+def _needs_intervals(nd, stored):
+    return (
         not 0 < itemsize_of(global_tensor_meta_of(nd)) <= COPY_BATCH_BYTES
         or has_strided(nd)
-        or has_strided(s_rows[tid][1])
+        or has_strided(stored)
         or naive_of(nd).global_tensor_meta.global_shape
-        != naive_of(s_rows[tid][1]).global_tensor_meta.global_shape
-        for tid, (_, nd) in c_rows.items()
+        != naive_of(stored).global_tensor_meta.global_shape
     )
 
 
@@ -517,7 +520,10 @@ def _plan_compact(rank, compute_view, storage_view, saving):
     _check_tensor_ids(compute_view, storage_view)
     c_rows = _tensor_rows(compute_view.d_tensor_table)
     s_rows = _tensor_rows(storage_view.d_tensor_table)
-    if _needs_intervals(compute_view, storage_view, c_rows, s_rows):
+    if not (
+        _compatible_rows(compute_view, c_rows)
+        and _compatible_rows(storage_view, s_rows)
+    ):
         planner = (
             d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
         )
@@ -525,8 +531,19 @@ def _plan_compact(rank, compute_view, storage_view, saving):
         return _CopyPlan(payload_index_of(storage_view), legacy=legacy)
     _check_same_tensors(compute_view, storage_view, c_rows, s_rows)
     plan = _CopyPlan(payload_index_of(storage_view))
+    compute = _Side(compute_view, tensors=_TensorIndex(compute_view.d_tensor_table))
+    storage = _Side(storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table))
     for tid in compute_view.tensor_ids:
         order, nd = c_rows[tid]
+        if _needs_intervals(nd, s_rows[tid][1]):
+            plan.intervals[tid] = (
+                _save_tensor(tid, nd, order, storage, rank)
+                if saving
+                else _pair(
+                    compute.dst_intervals(tid, rank), storage.src_candidates(tid, rank)
+                )
+            )
+            continue
         box = _compute_box(rank, order, nd, saving)
         if box is not None:
             positions = _slot_positions(plan.index, rank, tid, box)
@@ -547,6 +564,8 @@ def _validate_tiles(rank, compute_view, plan, saving):
     for copy in plan.transfers:
         copies.setdefault(copy.pos.tensor_id, []).append(copy)
     for tid, (order, nd) in _tensor_rows(compute_view.d_tensor_table).items():
+        if tid in plan.intervals:
+            continue
         box = _compute_box(rank, order, nd, saving)
         if box is None:
             continue
@@ -602,18 +621,58 @@ def _validate_tensor_tiles(index, box: Box, positions, copies, tid, saving):
         )
 
 
-def _validate_compact_save(rank, compute_view, storage_view, plan):
+def _checked_interval_pairs(plan, saving):
+    # Tile validation proves disjointness within each compact slot. Constrain
+    # interval writes to their own tensor's slots before combining the plans.
+    for tid, pairs in plan.intervals.items():
+        slots = {}
+        for pos in plan.index.slots_by_tensor.get(tid, ()):
+            path, slot = plan.index.slots[pos]
+            start = slot.contiguous_payload_offset
+            slots.setdefault(path, []).append((start, start + slot.nbytes))
+        for bounds in slots.values():
+            bounds.sort()
+        yield from _pairs_inside_slots(tid, pairs, slots, saving)
+
+
+def _pairs_inside_slots(tid, pairs, slots, saving):
+    for src, dst in pairs:
+        compute, storage = (src, dst) if saving else (dst, src)
+        start = storage.contiguous_payload_offset
+        bounds = slots.get(storage.file_path, ())
+        index = bisect_right(bounds, start, key=lambda bound: bound[0]) - 1
+        if (
+            compute.global_tensor_id != tid
+            or compute.size != storage.size
+            or index < 0
+            or start + storage.size > bounds[index][1]
+        ):
+            raise check_failed(CHECK, f"{tid}: interval outside its payload slot")
+        yield src, dst
+
+
+def _validate_compact(rank, compute, storage, plan, saving):
+    validate = validate_rank_save if saving else validate_rank_load
     if plan.legacy is not None:
-        validate_rank_save(rank, compute_view, storage_view, plan.legacy)
-    else:
-        _validate_tiles(rank, compute_view, plan, saving=True)
+        validate(rank, compute, storage, plan.legacy)
+        return
+    _validate_tiles(rank, compute, plan, saving)
+    if plan.intervals:
+        validate(
+            rank,
+            compute,
+            storage,
+            list(_checked_interval_pairs(plan, saving)),
+            only=plan.intervals,
+        )
+
+
+def _validate_compact_save(rank, compute_view, storage_view, plan):
+    _validate_compact(rank, compute_view, storage_view, plan, True)
 
 
 def _validate_compact_load(rank, compute_view, storage_view, plan):
-    if plan.legacy is not None:
-        validate_rank_load(rank, compute_view, storage_view, plan.legacy)
-    else:
-        _validate_tiles(rank, compute_view, plan, saving=False)
+    _validate_compact(rank, compute_view, storage_view, plan, False)
 
 
 def _validated_load_plan(rank, compute_view, storage_view):
@@ -625,15 +684,9 @@ def _validated_load_plan(rank, compute_view, storage_view):
 
 
 def _load_files(plan):
-    if plan.legacy is not None:
-        return sorted(
-            {
-                src.file_path
-                for src, _ in plan.legacy
-                if isinstance(src, RangeFromStorageView) and src.size
-            }
-        )
-    return sorted({copy.file_path for copy in plan.transfers if copy.storage.size})
+    files = {copy.file_path for copy in plan.transfers if copy.storage.size}
+    files.update(src.file_path for src, _ in plan.interval_pairs() if src.size)
+    return sorted(files)
 
 
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
@@ -760,7 +813,9 @@ def _storage_side_within(view, plan: CopyPlan, which: str):
     return index, by_f
 
 
-def validate_rank_save(rank: int, compute_view, storage_view, plan: CopyPlan) -> None:
+def validate_rank_save(
+    rank: int, compute_view, storage_view, plan: CopyPlan, *, only=None
+) -> None:
     """One rank reads exactly the compute elements it is designated to write,
     no more and no less, and writes disjoint bytes into storage.
 
@@ -771,6 +826,8 @@ def validate_rank_save(rank: int, compute_view, storage_view, plan: CopyPlan) ->
     tensors = _TensorIndex(compute_view.d_tensor_table)
     for nd in compute_view.d_tensor_table.named_d_tensors:
         tid = nd.global_tensor_id
+        if only is not None and tid not in only:
+            continue
         pairs = by_tensor.get(tid, [])
         designated = is_designated_writer(nd, rank, tensors.order(tid))
         owns = iv_total(owned_intervals(nd, "compute", rank)) > 0
@@ -826,7 +883,9 @@ def _check_rank_writes_only_owned(rank: int, tid: str, pairs, owns: bool) -> Non
         )
 
 
-def validate_rank_load(rank: int, compute_view, storage_view, plan: CopyPlan) -> None:
+def validate_rank_load(
+    rank: int, compute_view, storage_view, plan: CopyPlan, *, only=None
+) -> None:
     """One rank must fill every element it owns on the compute side, and
     its reads of one storage file must stay within that file's payload.
 
@@ -843,6 +902,8 @@ def validate_rank_load(rank: int, compute_view, storage_view, plan: CopyPlan) ->
     if extra:
         raise check_failed(CHECK, f"compute range on unknown tensor {sorted(extra)}")
     for tid, nd in nd_by_id.items():
+        if only is not None and tid not in only:
+            continue
         pairs = by_tensor.get(tid, [])
         owned = owned_intervals(nd, "compute", rank)
         owns = iv_total(owned) > 0

@@ -176,3 +176,46 @@ def test_rectangular_rank_io_avoids_row_expansion_and_bounds_staging(
             == prod(shape) * 2
         )
         trace.tiles.clear()
+
+
+def test_mixed_tensor_plans_keep_column_shards_compact():
+    grid = (2,)
+    trace = _TileProbe()
+    cv, sv = _views((32, 8), grid, [gb.Shard(1)], [gb.Shard(0)], trace)
+    for name, placement in (
+        ("fc1", gb.StridedShard(0, 2)),
+        ("reshape", gb.Shard(0)),
+        ("replica", gb.Replicate()),
+    ):
+        for view, disk in [(cv, False), (sv, True)]:
+            template = view.d_tensor_table.named_d_tensors[0].d_tensor
+            tensor = gb.NaiveDTensor(
+                template.global_tensor_meta,
+                [gb.Shard(0) if disk else placement],
+                template.mesh,
+            )
+            view.d_tensor_table.named_d_tensors.append(gb.NamedDTensor(name, tensor))
+            view.tensor_ids.append(name)
+    # Same logical tensor with different physical axes in the two views.
+    row = next(
+        nd
+        for nd in cv.d_tensor_table.named_d_tensors
+        if nd.global_tensor_id == "reshape"
+    )
+    row.d_tensor.global_tensor_meta = gb.GlobalTensorMeta([16, 16], "I16", 2)
+    row.d_tensor = gb.ReshapedDTensor(row.d_tensor, [32, 8])
+    sv.physical_layout = build_layout(
+        sv.d_tensor_table, 2, "safetensors", lambda order, rank, nd: str(rank)
+    )
+    for rank in range(2):
+        for saving in (True, False):
+            assert (gio.rank_save if saving else gio.rank_load)(rank, cv, sv) == gb.Ok(
+                None
+            )
+            assert {r[1] for r in trace.ranges if r[0] == "compute"} == {
+                "fc1",
+                "reshape",
+            }
+            assert sum(key == "x" for key, *_ in trace.tiles) == 2
+            trace.tiles.clear()
+            trace.ranges.clear()

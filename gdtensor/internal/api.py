@@ -138,10 +138,17 @@ def _copy_compact(plan, src_view, dst_view, *, saving):
     src, dst = src_view.data_accessor, dst_view.data_accessor
     read = _strided_method(src, "_read_strided_to_buffer", "read_to_buffer")
     write = _strided_method(dst, "_write_strided_from_buffer", "write_from_buffer")
-    for copy in plan.transfers:
-        itemsize = plan.index.slots[copy.pos][1].itemsize
-        limit = COPY_BATCH_BYTES // itemsize * itemsize
-        _copy_tile(copy, src, dst, read, write, saving, limit)
+    copies = iter(plan.transfers)
+    next_copy = next(copies, None)
+    for key in (src_view if saving else dst_view).tensor_ids:
+        if key in plan.intervals:
+            _copy(plan.intervals[key], src_view, dst_view)
+        while next_copy is not None and next_copy.pos.tensor_id == key:
+            copy = next_copy
+            next_copy = next(copies, None)
+            itemsize = plan.index.slots[copy.pos][1].itemsize
+            limit = COPY_BATCH_BYTES // itemsize * itemsize
+            _copy_tile(copy, src, dst, read, write, saving, limit)
 
 
 def _copy_tile(copy, src, dst, read, write, saving, limit):
@@ -204,12 +211,11 @@ def _write_tile(accessor, write, key, make_range, tile, buffer):
 def _log_plan(operation, rank, plan):
     if not _LOG.isEnabledFor(logging.INFO):
         return
-    if plan.legacy is None:
-        count = len(plan.transfers)
-        size = sum(copy.compute.size for copy in plan.transfers)
-    else:
-        count = len(plan.legacy)
-        size = sum(src.size for src, _ in plan.legacy)
+    count = len(plan.transfers)
+    size = sum(copy.compute.size for copy in plan.transfers)
+    for src, _ in plan.interval_pairs():
+        count += 1
+        size += src.size
     _LOG.info("%s rank=%d phase=plan pairs=%d bytes=%d", operation, rank, count, size)
 
 
