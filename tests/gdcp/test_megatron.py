@@ -1376,6 +1376,52 @@ def test_owned_digest_rejects_missing_tile_result(value):
         owned_digest(component, "k")
 
 
+@pytest.mark.parametrize("bad_payload", [False, 1])
+def test_owned_digest_rejects_non_none_ok_tile_result(bad_payload):
+    from gdcp.adapters.access_checks import owned_digest
+    from gdtensor.builder import Ok
+
+    class BadOkTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(bad_payload)
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=BadOkTile(bytearray([0x0B, 0x0B]), []),
+        data_request=SimpleNamespace(ownership={"k": [(0, 1), (1, 2)]}),
+    )
+    with pytest.raises(ValueError, match="expected Ok\\(None\\)"):
+        owned_digest(component, "k")
+
+
+def test_owned_digest_passes_writable_memoryview_to_tile_accessor():
+    from hashlib import sha256
+    from gdcp.adapters.access_checks import owned_digest
+    from gdtensor.builder import Ok
+
+    payload = bytes(range(16))
+    seen_types = []
+
+    class MemoryviewOnlyTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            seen_types.append(type(buffer))
+            mv = buffer.cast("B")
+            for idx in range(counts[0]):
+                off = base + idx * strides[0]
+                mv[idx * width : (idx + 1) * width] = payload[off : off + width]
+            return Ok(None)
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=MemoryviewOnlyTile(payload, []),
+        data_request=SimpleNamespace(
+            ownership={"k": [(0, 4), (4, 8), (8, 12), (12, 16)]}
+        ),
+    )
+    assert owned_digest(component, "k") == sha256(payload).digest()
+    assert seen_types == [memoryview]
+
+
 def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
     torch = pytest.importorskip("torch")
     from gdcp.adapters import _megatron_optimizer as adapter

@@ -182,7 +182,11 @@ def _try_tile(method, key, tile, buffer):
         type(result) is Ok and result.value is NotImplemented
     ):
         return False
-    must_ok(result)
+    if must_ok(result) is not None:
+        raise invalid(
+            "result",
+            f"strided accessor returned {result!r}, expected Ok(None)",
+        )
     return True
 
 

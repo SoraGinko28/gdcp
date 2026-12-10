@@ -37,6 +37,8 @@ def _require_result(key, result):
         raise ValueError(f"{key}: {result.value.msg}")
     if type(result) is not Ok:
         raise ValueError(f"{key}: accessor returned {result!r}, not a Result")
+    if result.value is not None:
+        raise ValueError(f"{key}: accessor returned {result!r}, expected Ok(None)")
 
 
 def _hash_interval(accessor, key, start, end, chunk, digest):
@@ -67,7 +69,7 @@ def _digest_rows(accessor, key, intervals, chunk, digest):
     rows = max(1, min(chunk, 4 << 20) // width)
     for i in range(0, len(intervals), rows):
         count = min(rows, len(intervals) - i)
-        buffer = bytearray(count * width)
+        buffer = memoryview(bytearray(count * width))
         result = read(key, start + i * step, width, (count,), (step,), buffer)
         if result is NotImplemented or (
             type(result) is Ok and result.value is NotImplemented

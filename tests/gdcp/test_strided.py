@@ -172,3 +172,33 @@ def test_eight_rank_writer_agreement_and_byte_balance():
     assert sum(rotated) == sum(balanced)
     assert max(rotated) / min(rotated) > 3
     assert max(balanced) / min(balanced) <= 1.1
+
+
+def test_executor_rejects_non_none_ok_from_strided_accessor():
+    from dataclasses import replace
+    from gdcp.policy import PerRankPolicy
+    from gdtensor.builder import Err, Ok
+    from gdtensor.io import rank_save
+    from tests.support.setup_plans import Trace, storage_view
+
+    original = _writer_model()
+    table, layout = PerRankPolicy().plan(
+        SimpleNamespace(table=original.d_tensor_table), 8
+    )
+    disk = storage_view(table, layout, Trace())
+
+    class BadOkReader(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(False)
+
+    result = rank_save(0, replace(original, data_accessor=BadOkReader()), disk)
+    assert type(result) is Err
+    assert "expected Ok(None)" in result.value.msg
+
+    class DeclineReader(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(NotImplemented)
+
+    assert rank_save(0, replace(original, data_accessor=DeclineReader()), disk) == Ok(
+        None
+    )
