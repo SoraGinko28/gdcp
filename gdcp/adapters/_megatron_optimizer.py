@@ -32,6 +32,7 @@ from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 from ..access import DataAccessorRequest
 from ..state import CheckpointState, Component, RankContext
 from . import _torch_runtime as runtime
+from ._process_groups import unwrap_group
 from .torch_access import _byte_view, _packed_array, _copy_bytes, _tile_result
 
 
@@ -258,22 +259,19 @@ def _transfer_piece(transfer, offset, count):
 
 def _group_name(group):
     try:
-        return getattr(group, "group", group).group_name
+        name = unwrap_group(dist.group.WORLD if group is None else group).group_name
+        return name if isinstance(name, str) and name else None
     except (AttributeError, RuntimeError):
         return None
 
 
 def _transport(group):
+    group = dist.group.WORLD if group is None else group
     backends = dist.get_backend(group).split(",")
     if "gloo" in backends or "cpu:gloo" in backends:
         return group, torch.device("cpu")
     if "nccl" in backends or "cuda:nccl" in backends:
-        selected = dist.group.WORLD if group is None else group
-        bound = (
-            getattr(selected, "group", selected).bound_device_id
-            if selected is not None
-            else None
-        )
+        bound = unwrap_group(group).bound_device_id
         return group, bound or torch.device("cuda", torch.cuda.current_device())
     raise NotImplementedError("Megatron optimizer exchange requires Gloo or NCCL")
 
@@ -854,6 +852,12 @@ def _owner_optimizer_reports(peer_rows, specs, domain, replicated, distributed):
     aliases = {}
     for peers in peer_rows:
         ids = [peer.transport_ids.get(domain) for peer in peers]
+        # Compare reports on the checkpoint group before any exchange. Probing
+        # an unidentified transport with a collective could strand its peers.
+        if len(peers) > 1 and any(i is not None and i[0] is None for i in ids):
+            raise ValueError(
+                f"cannot identify Megatron {domain} exchange process group"
+            )
         if any(identity != ids[0] for identity in ids):
             raise ValueError(
                 f"Megatron {domain} DP ranks disagree on the exchange process group"

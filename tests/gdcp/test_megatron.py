@@ -2670,8 +2670,7 @@ def test_core_save_failure_calls_only_gdcp_abort(monkeypatch):
     assert calls == ["_gdcp_abort"]
 
 
-def _intercept_group(dist, name, wrapped, seen, public):
-    group = wrapped.group
+def _intercept_group(dist, name, wrapped, group, seen, public):
     original = getattr(dist, name)
 
     def call(*args, **kwargs):
@@ -2731,7 +2730,7 @@ def _reloadable_roundtrip(rank, tmp_path):
             "barrier",
         ):
             private, public = (
-                _intercept_group(dist, name, wrapped, seen, public)
+                _intercept_group(dist, name, wrapped, group, seen, public)
                 for public in (False, True)
             )
             monkeypatch.setattr(c10d, name, private)
@@ -2769,4 +2768,96 @@ def _reloadable_roundtrip(rank, tmp_path):
             )
     finally:
         monkeypatch.undo()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "anonymous", [False, True], ids=["none-and-world", "anonymous-subgroups"]
+)
+def test_optimizer_exchange_group_identity(tmp_path, anonymous):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(
+        _exchange_group_identity, args=(tmp_path, anonymous), nprocs=2
+    )
+
+
+def _exchange_group_identity(rank, tmp_path, anonymous):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from tests.gdcp.megatron_worker import _native_state, parallel_groups
+
+    timeout = timedelta(seconds=15)
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timeout,
+    )
+    try:
+        groups = parallel_groups(1)
+        state = _native_state(groups, wide=False)
+        group = None if rank == 0 else dist.group.WORLD
+        with pytest.MonkeyPatch.context() as mp:
+            if anonymous:
+                subgroups = [dist.new_group([0, 1], timeout=timeout) for _ in range(2)]
+                assert subgroups[0].group_name != subgroups[1].group_name
+
+                class Anonymous(dist.ProcessGroup):
+                    @property
+                    def group_name(self):
+                        raise RuntimeError("unnamed wrapper")
+
+                group = Anonymous(rank, 2)
+                # Only the patched public API can see the hidden native group.
+                seen = set()
+                for name in (
+                    "get_backend",
+                    "get_process_group_ranks",
+                    "get_rank",
+                    "get_world_size",
+                    "all_reduce",
+                    "all_to_all_single",
+                    "all_gather_object",
+                    "barrier",
+                ):
+                    mp.setattr(
+                        dist,
+                        name,
+                        _intercept_group(
+                            dist,
+                            name,
+                            group,
+                            subgroups[rank],
+                            seen,
+                            name.startswith("get_"),
+                        ),
+                    )
+            for child in state["optimizer"].chained_optimizers:
+                child.data_parallel_group = child.data_parallel_group_gloo = group
+            if anonymous:
+                with pytest.raises(
+                    ValueError, match="identify.*exchange process group"
+                ):
+                    MegatronCheckpointer.save(tmp_path / "ckpt", state)
+                assert {"get_backend", "get_process_group_ranks"} <= seen
+                assert not (tmp_path / "ckpt").exists()
+            else:
+                MegatronCheckpointer.save(tmp_path / "ckpt", state)
+                target = _native_state(groups, offset=40, lr=0.2, wide=False)
+                MegatronCheckpointer.load(tmp_path / "ckpt", target)
+                import torch
+
+                for a, b in zip(
+                    state["optimizer"].chained_optimizers,
+                    target["optimizer"].chained_optimizers,
+                    strict=True,
+                ):
+                    torch.testing.assert_close(
+                        a.optimizer.state_dict(),
+                        b.optimizer.state_dict(),
+                        rtol=0,
+                        atol=0,
+                    )
+    finally:
         dist.destroy_process_group()

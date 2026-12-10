@@ -30,6 +30,7 @@ from ..access import DataAccessorRequest
 from ..checkpointer import _save_route
 from ..state import Component, RankContext
 from . import optimizer_state as _optim
+from ._process_groups import unwrap_group
 from .access_checks import owned_digest
 from .torch_access import TorchAccessor
 
@@ -65,11 +66,7 @@ def _context(process_group=None) -> RankContext:
         coordinator = GlooCoordinator(process_group)
     elif "nccl" in backends or "cuda:nccl" in backends:
         selected = dist.group.WORLD if process_group is None else process_group
-        bound = (
-            getattr(selected, "group", selected).bound_device_id
-            if selected is not None
-            else None
-        )
+        bound = unwrap_group(selected).bound_device_id if selected is not None else None
         device = bound.index if bound is not None else None
         coordinator = NcclCoordinator(
             torch.cuda.current_device() if device is None else device, process_group

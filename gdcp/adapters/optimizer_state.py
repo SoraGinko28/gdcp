@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate
 
 from gdtensor_conn.coord import NcclCoordinator
+from ._process_groups import unwrap_group
 from .access_checks import owned_digest
 
 SCHEMA_KEY = "_gdcp_optimizer"
@@ -369,6 +370,7 @@ def _mesh_from_local_groups(layout, ranks, default_device, backend):
 
 
 def _require_mesh_group(created):
+    created = unwrap_group(created)
     if not isinstance(created, dist.ProcessGroup):
         raise ValueError(
             "independent optimizer mesh is missing a process group for this rank"
