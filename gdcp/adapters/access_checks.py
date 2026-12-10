@@ -27,10 +27,16 @@ def _read_chunk(accessor, key, cursor, size, digest):
         global_tensor_id=key, global_tensor_offset=cursor, size=size
     )
     result = accessor.read_to_buffer(request, consume)
-    if type(result) is Err:
-        raise ValueError(f"{key}: {result.value.msg}")
+    _require_result(key, result)
     if seen != size:
         raise ValueError(f"{key}: accessor delivered {seen} bytes for {size}-byte read")
+
+
+def _require_result(key, result):
+    if type(result) is Err:
+        raise ValueError(f"{key}: {result.value.msg}")
+    if type(result) is not Ok:
+        raise ValueError(f"{key}: accessor returned {result!r}, not a Result")
 
 
 def _hash_interval(accessor, key, start, end, chunk, digest):
@@ -63,13 +69,12 @@ def _digest_rows(accessor, key, intervals, chunk, digest):
         count = min(rows, len(intervals) - i)
         buffer = bytearray(count * width)
         result = read(key, start + i * step, width, (count,), (step,), buffer)
-        if type(result) is Err:
-            raise ValueError(f"{key}: {result.value.msg}")
         if result is NotImplemented or (
             type(result) is Ok and result.value is NotImplemented
         ):
             _hash_intervals(accessor, key, intervals[i : i + count], chunk, digest)
         else:
+            _require_result(key, result)
             digest.update(buffer)
     return True
 

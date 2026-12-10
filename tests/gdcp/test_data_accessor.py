@@ -307,3 +307,60 @@ def test_meta_tile_requires_external_storage():
     for call in (accessor._read_strided_to_buffer, accessor._write_strided_from_buffer):
         result = call("w", 0, 4, (4,), (4,), bytearray(16))
         assert type(result) is Err and "meta tensor" in result.value.msg
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.int64, torch.bfloat16, torch.float16, torch.uint8]
+)
+@pytest.mark.parametrize("route", ["megatron", "range", "tile"])
+def test_singleton_strided_view_roundtrip(tmp_path, dtype, route):
+    import ctypes
+    from types import SimpleNamespace
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok
+
+    src = torch.arange(8, dtype=dtype)
+    dst = torch.full_like(src, 53)
+    source, target = src[2:3:2], dst[2:3:2]
+    assert source.is_contiguous() and source.stride() == (2,)
+    expected = dst.clone()
+    expected[2] = src[2]
+    size = src.element_size()
+    if route == "megatron":
+        models = [torch.nn.Module(), torch.nn.Module()]
+        for model, view in zip(models, (source, target), strict=True):
+            model.register_buffer("buf", view)
+        gdcp.MegatronCheckpointer.save(tmp_path, {"model": models[0]})
+        gdcp.MegatronCheckpointer.load(tmp_path, {"model": models[1]})
+    else:
+        reader, writer = (TorchAccessor({"x": v}, {}) for v in (source, target))
+        packed = bytearray(size)
+        if route == "range":
+            rng = SimpleNamespace(
+                global_tensor_id="x", global_tensor_offset=0, size=size
+            )
+
+            def read(ptr, n):
+                packed[:] = ctypes.string_at(ptr, n)
+                return Ok(None)
+
+            def write(ptr, n):
+                ctypes.memmove(ptr, bytes(packed), n)
+                return Ok(None)
+
+            assert reader.read_to_buffer(rng, read) == Ok(None)
+            assert writer.write_from_buffer(rng, write) == Ok(None)
+        else:
+            assert reader._read_strided_to_buffer(
+                "x", 0, 1, (size,), (1,), packed
+            ) == Ok(None)
+            assert writer._write_strided_from_buffer(
+                "x", 0, 1, (size,), (1,), packed
+            ) == Ok(None)
+        reader.finish()
+        writer.finish()
+        assert packed == src[2:3].view(torch.uint8).numpy().tobytes()
+    assert (
+        dst.view(torch.uint8).numpy().tobytes()
+        == expected.view(torch.uint8).numpy().tobytes()
+    )

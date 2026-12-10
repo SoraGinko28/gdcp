@@ -1359,6 +1359,23 @@ def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
     assert digest_a != digest_b
 
 
+@pytest.mark.parametrize("value", [0x0B, 0x16])
+def test_owned_digest_rejects_missing_tile_result(value):
+    from gdcp.adapters.access_checks import owned_digest
+
+    class BrokenTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return None
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=BrokenTile(bytearray([value, value]), []),
+        data_request=SimpleNamespace(ownership={"k": [(0, 1), (1, 2)]}),
+    )
+    with pytest.raises(ValueError, match="not a Result"):
+        owned_digest(component, "k")
+
+
 def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
     torch = pytest.importorskip("torch")
     from gdcp.adapters import _megatron_optimizer as adapter

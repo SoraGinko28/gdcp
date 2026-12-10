@@ -121,6 +121,13 @@ def _pack_stripes(base, width, counts, strides, spans):
     return base, strides
 
 
+def _flat_bytes(host):
+    # Staging guarantees contiguous logical elements. Singleton (and empty)
+    # axes may still have arbitrary strides. Preserve the storage offset while
+    # giving dtype reinterpretation the unit element stride it requires.
+    return host.as_strided((host.numel(),), (1,)).view(torch.uint8)
+
+
 def _byte_view(flat, base, width, counts, strides):
     if _tile_end(base, width, counts, strides) > flat.numel():
         raise ValueError("tile is outside the local tensor")
@@ -254,7 +261,7 @@ class TorchAccessor(DTensorDataAccessor):
         )
         self._stage(rng.global_tensor_id, mode)
         assert self._host is not None
-        data = self._host.reshape(-1).view(torch.uint8)
+        data = _flat_bytes(self._host)
         if offset < 0 or offset + rng.size > data.numel():
             raise ValueError(
                 f"{rng.global_tensor_id}: range is outside the local tensor"
@@ -293,7 +300,7 @@ class TorchAccessor(DTensorDataAccessor):
         packed = _packed_array(buffer, width, counts, loading)
         self._stage(key, "write" if loading else "read")
         assert self._host is not None
-        flat = self._host.reshape(-1).view(torch.uint8)
+        flat = _flat_bytes(self._host)
         view = _byte_view(flat, local[0], width, counts, local[1])
         _copy_bytes(view, packed, loading)
         if loading:
