@@ -2,6 +2,7 @@
 
 import os
 import sys
+from abc import abstractmethod
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -13,11 +14,12 @@ from math import isfinite, prod
 from tempfile import TemporaryFile
 from typing import Any, BinaryIO
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
-from gdtensor.access import DTensorDataAccessor
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to
 from gdtensor.builder import (
     Err,
     InvalidArgumentError,
@@ -30,6 +32,7 @@ from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 from ..access import DataAccessorRequest
 from ..state import CheckpointState, Component, RankContext
 from . import _torch_runtime as runtime
+from .torch_access import _byte_view, _packed_array, _copy_bytes, _tile_result
 
 
 _SCHEMA = "_gdcp_megatron_optimizer"
@@ -1552,7 +1555,45 @@ def _unpack_local_rounds(rounds, window, next_round, read_input, unpack_fn, cano
             unpack_fn(item, read_input(item, canonical), canonical)
 
 
-class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
+class _OptimizerAccessor(DTensorDataAccessor):
+    request: DataAccessorRequest
+    loading: bool
+    _state: _StreamState
+
+    @abstractmethod
+    def _access(self, global_range, callback, /, *, loading): ...
+
+    @abstractmethod
+    def _field_tile(self, key, local, width, counts, packed): ...
+
+    def read_to_buffer(self, global_range, read_to_buffer):
+        return self._access(global_range, read_to_buffer, loading=False)
+
+    def write_from_buffer(self, global_range, write_from_buffer):
+        return self._access(global_range, write_from_buffer, loading=True)
+
+    @_bind_strided_to(read_to_buffer)
+    def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+        return self._tile(key, base, width, counts, strides, buffer, False)
+
+    @_bind_strided_to(write_from_buffer)
+    def _write_strided_from_buffer(self, key, base, width, counts, strides, buffer):
+        return self._tile(key, base, width, counts, strides, buffer, True)
+
+    @_tile_result
+    def _tile(self, key, base, width, counts, strides, buffer, loading):
+        if self._state is not _StreamState.ARMED or self.loading != loading:
+            raise RuntimeError("invalid Megatron optimizer access mode")
+        if self.request.local_tile is None:
+            return NotImplemented
+        local = self.request.local_tile(key, base, width, counts, strides)
+        if local is None:
+            return NotImplemented
+        packed = _packed_array(buffer, width, counts, loading)
+        return self._field_tile(key, local, width, counts, packed)
+
+
+class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
     """Exchange one canonical DP window at a time around ordered storage I/O.
 
     The adapter holds O(window budget + largest canonical shard) payload bytes.
@@ -1885,30 +1926,33 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         _read_all_bytes(legacy, data, "restoring legacy Megatron optimizer window")
         return canonical
 
-    def _buffer(self, rng):
+    def _field_bytes(self, key):
         if self._aborted:
             raise RuntimeError("another rank aborted Megatron optimizer streaming")
         if self._state is not _StreamState.ARMED:
             raise RuntimeError("Megatron optimizer accessor is not armed")
-        key = rng.global_tensor_id
         index, start = self.locations[key]
         if index < self._current:
             raise ValueError(f"{key}: optimizer window was already flushed")
-        offset = self.request.local_offset(key, rng.global_tensor_offset, rng.size)
-        width = self.fields[key].dtype.itemsize
-        if offset < 0 or offset + rng.size > self.fields[key].local_size * width:
-            raise ValueError(f"{key}: range is outside the canonical optimizer shard")
+        field = self.fields[key]
         self._advance(index)
         assert self._canonical is not None
-        return self._canonical.view(torch.uint8).narrow(
-            0, start * width + offset, rng.size
-        )
+        return self._canonical.narrow(0, start, field.local_size).view(torch.uint8)
 
-    def read_to_buffer(self, global_range, read_to_buffer):
-        return self._access(global_range, read_to_buffer, loading=False)
+    def _buffer(self, rng):
+        key = rng.global_tensor_id
+        offset = self.request.local_offset(key, rng.global_tensor_offset, rng.size)
+        size = self.fields[key].local_size * self.fields[key].dtype.itemsize
+        if offset < 0 or offset + rng.size > size:
+            raise ValueError(f"{key}: range is outside the canonical optimizer shard")
+        return self._field_bytes(key).narrow(0, offset, rng.size)
 
-    def write_from_buffer(self, global_range, write_from_buffer):
-        return self._access(global_range, write_from_buffer, loading=True)
+    def _field_tile(self, key, local, width, counts, packed):
+        # Each field is wholly within one canonical window. Narrow to that
+        # field first so a tile can never address a neighbour in the window.
+        view = _byte_view(self._field_bytes(key), local[0], width, counts, local[1])
+        _copy_bytes(view, packed, self.loading)
+        return Ok(None)
 
     def _access(self, global_range, callback, *, loading):
         if self.loading != loading:
@@ -2056,7 +2100,7 @@ class StreamingMegatronOptimizerAccessor(DTensorDataAccessor):
         )
 
 
-class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
+class ReplicatedMegatronOptimizerAccessor(_OptimizerAccessor):
     """Serve local FP32 ranges and validate all aliases before mutable writes."""
 
     def __init__(self, optimizer, fields, request, *, global_fields):
@@ -2216,12 +2260,6 @@ class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
                 f"{field.name}: checkpoint FP32 model and optimizer main_param disagree"
             )
 
-    def read_to_buffer(self, global_range, read_to_buffer):
-        return self._access(global_range, read_to_buffer, loading=False)
-
-    def write_from_buffer(self, global_range, write_from_buffer):
-        return self._access(global_range, write_from_buffer, loading=True)
-
     def _access_staged_chunk(self, key, pos, size, callback):
         host = torch.empty(size, dtype=torch.uint8, device="cpu")
         result = callback(host.data_ptr(), size)
@@ -2250,6 +2288,27 @@ class ReplicatedMegatronOptimizerAccessor(DTensorDataAccessor):
         elif loading and data.device.type != "cpu":
             data.copy_(host)
         return None
+
+    def _field_tile(self, key, local, width, counts, packed):
+        field = self.fields[key]
+        alias = self.loading and self.optimizer.is_alias(field)
+        if packed.size > self._chunk_bytes:
+            return NotImplemented
+        pending = self.loading and not alias and self._verify_event is not None
+        # The legacy spool records single local ranges before the alias vote.
+        if pending and self._legacy_order:
+            return NotImplemented
+        if pending:
+            self._verify()
+        flat = self._bytes(field).narrow(0, 0, field.local_size * field.dtype.itemsize)
+        view = _byte_view(flat, local[0], width, counts, local[1])
+        if not alias:
+            _copy_bytes(view, packed, self.loading)
+        elif self._mismatch is None and not np.array_equal(view.cpu().numpy(), packed):
+            self._mismatch = ValueError(
+                f"{field.name}: checkpoint FP32 model and optimizer main_param disagree"
+            )
+        return Ok(None)
 
     def _access_impl(self, rng, callback, loading):
         if self._state is not _StreamState.ARMED or self.loading != loading:

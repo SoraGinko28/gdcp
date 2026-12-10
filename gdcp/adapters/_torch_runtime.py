@@ -275,6 +275,7 @@ def build_component(
         MappingProxyType(tensors),
         MappingProxyType(ownership),
         mapping.local_offset,
+        mapping.local_tile,
     )
     accessor = _prepare_accessor(request, mapping, data_accessor)
     component = Component(

@@ -456,3 +456,95 @@ def test_compact_save_reports_replicated_storage_overlap_coordinates(tmp_path):
         "compute w: overlap [4, 8] / [4, 8] from replicated storage" in result.value.msg
     )
     assert not list(tmp_path.iterdir())
+
+
+def _optimizer_tile_accessor(kind, mapping, raw, loading):
+    import torch
+    from gdcp import DataAccessorRequest
+    from gdcp.adapters import _megatron_optimizer as opt
+    from gdcp.state import RankContext
+
+    tensor = raw.view(torch.float32)
+    n = tensor.numel()
+    fields = {"w": opt.OptimizerField("w", "exp_avg", n, n, n)}
+    owner = SimpleNamespace(
+        ctx=RankContext(0, 1),
+        transports={"dense": (None, torch.device("cpu"))},
+        _coordinates=lambda domain: (0, 0, 1),
+        has_aliased=False,
+        is_alias=lambda field: False,
+        verify_key=lambda key: (),
+        local={"w": SimpleNamespace(fields={"exp_avg": tensor})},
+        transfers=lambda *args: [opt.Transfer("w", 0, 0, 0, 0, n)],
+        target=lambda field: tensor,
+    )
+    request = DataAccessorRequest(
+        "optimizer",
+        "load" if loading else "save",
+        {},
+        {},
+        mapping.local_offset,
+        mapping.local_tile,
+    )
+    cls = getattr(opt, kind + "MegatronOptimizerAccessor")
+    accessor = cls(owner, fields, request, global_fields=fields)
+    accessor._gdcp_prepare_order(["w"])
+    accessor._gdcp_arm()
+    return accessor
+
+
+def _count_tile_calls(accessor, loading, calls, scalar):
+    from unittest.mock import Mock
+
+    fast, slow = (
+        ("_write_strided_from_buffer", "write_from_buffer")
+        if loading
+        else ("_read_strided_to_buffer", "read_to_buffer")
+    )
+    for name in (fast, slow):
+        counter = Mock(wraps=getattr(accessor, name))
+        setattr(accessor, name, counter if not (scalar and name == fast) else None)
+        calls.append(counter)
+
+
+@pytest.mark.parametrize("kind", ["torch", "Replicated", "Streaming"])
+@pytest.mark.parametrize("scalar", [True, False], ids=["ranges", "tiles"])
+def test_column_shard_accessor_roundtrip_counts(tmp_path, kind, scalar):
+    torch = pytest.importorskip("torch")
+    from dataclasses import replace
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok
+
+    rows = 257
+    disk, _, original, _, values = _column_shards(tmp_path, [rows, 8])
+    expected = values["w"]
+    for loading in (False, True):
+        calls, views, local = [], [], []
+        for rank in range(2):
+            data = expected[:, rank * 4 : (rank + 1) * 4].copy().ravel()
+            raw = torch.from_numpy(np.zeros_like(data) if loading else data)
+            owned = [(8 * i + rank * 4, 8 * i + rank * 4 + 4) for i in range(rows)]
+            mapping = TorchAccessor({"w": raw}, {}, {"w": owned})
+            accessor = (
+                mapping
+                if kind == "torch"
+                else _optimizer_tile_accessor(kind, mapping, raw, loading)
+            )
+            _count_tile_calls(accessor, loading, calls, scalar)
+            views.append(replace(original.view(rank), data_accessor=accessor))
+            local.append(raw.numpy().reshape(rows, 4))
+        if loading:
+            assert [
+                gio.rank_load(rank, view, disk) for rank, view in enumerate(views)
+            ] == [Ok(None)] * 2
+        else:
+            _save_both(disk, views)
+        for view in views:
+            view.data_accessor.finish()
+        assert [spy.call_count for spy in calls] == (
+            [0, rows] if scalar else [1, 0]
+        ) * 2
+        np.testing.assert_array_equal(np.concatenate(local, axis=1), expected)
+        np.testing.assert_array_equal(
+            safetensors.numpy.load_file(tmp_path / "model.safetensors")["w"], expected
+        )
