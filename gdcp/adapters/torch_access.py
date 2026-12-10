@@ -162,6 +162,31 @@ def packed_buffer(buffer, counts, width):
     return torch.frombuffer(buffer, dtype=torch.uint8).view(*counts, width)
 
 
+_MAX_PINNED_STAGING_BYTES = 256 << 20
+
+
+def _sync_pinned_write(tensor, host):
+    if tensor is None or tensor.device.type != "cuda":
+        return
+    if host is not None and host.is_pinned():
+        torch.cuda.current_stream(tensor.device).synchronize()
+
+
+def _stage_host(tensor, mode, pinned_view):
+    if tensor.device.type == "cpu" and tensor.is_contiguous():
+        return tensor
+    host = pinned_view(tensor) if tensor.device.type == "cuda" else None
+    if mode != "read":
+        if host is not None:
+            return host
+        return torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+    if host is not None:
+        src = tensor if tensor.is_contiguous() else tensor.contiguous()
+        host.copy_(src)
+        return host
+    return tensor.contiguous().cpu()
+
+
 class TorchAccessor(DTensorDataAccessor):
     """Stage at most one local tensor, independent of its number of I/O ranges.
 
@@ -192,12 +217,24 @@ class TorchAccessor(DTensorDataAccessor):
         self._mode = None
         self._written = 0
         self._finished = set()
+        self._pinned = None
+
+    def _pinned_view(self, tensor):
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes == 0 or nbytes > _MAX_PINNED_STAGING_BYTES:
+            return None
+        if self._pinned is None or self._pinned.numel() < nbytes:
+            self._pinned = torch.empty(
+                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+        return self._pinned[:nbytes].view(tensor.dtype).view(tensor.shape)
 
     def _release(self):
         if self._key is None:
             return
         if self._mode == "write" and self._written:
             _finish_write(self._key, self._tensor, self._host, self._written)
+            _sync_pinned_write(self._tensor, self._host)
         self._finished.add(self._key)
         self._key = self._tensor = self._host = self._mode = None
         self._written = 0
@@ -206,6 +243,7 @@ class TorchAccessor(DTensorDataAccessor):
         """Finish a successful operation and release its last staging tensor."""
         self._release()
         self._finished.clear()
+        self._pinned = None
 
     def _stage(self, key, mode):
         if key == self._key and mode != self._mode:
@@ -216,12 +254,7 @@ class TorchAccessor(DTensorDataAccessor):
         if key in self._finished:
             raise ValueError(f"{key}: tensor ranges must be consecutive")
         tensor = _local_tensor(self.tensors[key])
-        if tensor.device.type == "cpu" and tensor.is_contiguous():
-            host = tensor
-        elif mode == "read":
-            host = tensor.contiguous().cpu()
-        else:
-            host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+        host = _stage_host(tensor, mode, self._pinned_view)
         self._key, self._tensor, self._host, self._mode = key, tensor, host, mode
 
     def local_offset(self, key, offset, size):

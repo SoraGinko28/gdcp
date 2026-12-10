@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # NOTE: this is a deliberate freeze guard for the current review, not a source
 # contract. Any intentional future edit to gdtensor/internal/api.py must bump this
 # constant in lockstep (two-place maintenance) -- otherwise the harness fails.
-FROZEN_API_SHA256 = "682328b6b3d1f8cfe18dc3f75c83e78f089f10ed35a12b579e907b49f32d7eec"
+FROZEN_API_SHA256 = "683ad6cd09c4461326a94b20300bd08c80b08fffdcd8579f774dd343a3d42f91"
 
 
 def _production_manifest(root=ROOT):

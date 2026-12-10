@@ -298,3 +298,123 @@ def test_owned_digests_batched_matches_owned_digest():
     assert batched["k_a"] == owned_digest(comp, "a")
     assert batched["k_b"] == owned_digest(comp, "b")
     assert batched["k_s"] == owned_digest(slow_comp, "a")
+
+
+def _write_zip_record(entries, *, compress=None, comment=b""):
+    import io
+    import zipfile
+
+    compression = zipfile.ZIP_STORED if compress is None else compress
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        for name, data in entries:
+            zf.writestr(name, data)
+        if comment:
+            zf.comment = comment
+    return buf.getvalue()
+
+
+def test_fast_payload_record_matches_zipfile_and_falls_back(tmp_path):
+    pytest.importorskip("torch")
+    import zipfile
+    from gdcp.adapters import dcp
+
+    rec_a = _write_zip_record([("m/data/0", b"0123456789"), ("m/data.pkl", b"p")])
+    many = [(f"m/extra/{i}", b"x") for i in range(90)] + [("m/data/0", b"abcdef")]
+    rec_b = _write_zip_record(many)
+    rec_comment = _write_zip_record([("m/data/0", b"xyz")], comment=b"zip-comment")
+    rec_deflate = _write_zip_record(
+        [("m/data/0", b"compressed-data")], compress=zipfile.ZIP_DEFLATED
+    )
+    blob = b"hdr" + rec_a + rec_b + rec_comment + rec_deflate
+    path = tmp_path / "records.distcp"
+    path.write_bytes(blob)
+
+    off_a = 3
+    off_b = off_a + len(rec_a)
+    off_comment = off_b + len(rec_b)
+    off_deflate = off_comment + len(rec_comment)
+    with open(path, "rb") as handle:
+        fd = handle.fileno()
+        for off, raw in ((off_a, rec_a), (off_b, rec_b)):
+            expected = dcp._payload_record(dcp._Window(handle, off, len(raw)))
+            assert dcp._fast_payload_record(fd, off, len(raw)) == expected
+        assert dcp._fast_payload_record(fd, off_comment, len(rec_comment)) is None
+        assert dcp._fast_payload_record(fd, off_deflate, len(rec_deflate)) is None
+        assert dcp._fast_payload_record(fd, off_a, 10) is None
+
+    rec_c = SimpleNamespace(
+        relative_path="records.distcp", offset=off_comment, length=len(rec_comment)
+    )
+    off = dcp._record_payload(tmp_path, rec_c, 3, "m")
+    with open(path, "rb") as handle:
+        exp_off, _ = dcp._payload_record(
+            dcp._Window(handle, off_comment, len(rec_comment))
+        )
+    assert off == off_comment + exp_off
+
+    rec_d = SimpleNamespace(
+        relative_path="records.distcp", offset=off_deflate, length=len(rec_deflate)
+    )
+    with pytest.raises(ValueError, match="uncompressed storage"):
+        dcp._record_payload(tmp_path, rec_d, 15, "m")
+
+
+def test_dcp_prepare_offsets_and_pinned_view_bounds(tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import dcp
+    from gdcp.adapters.torch_access import TorchAccessor
+
+    rec_a = _write_zip_record([("a/data/0", b"abcdefgh"), ("a/data.pkl", b"p")])
+    rec_b = _write_zip_record([("b/data/0", b"01234567"), ("b/data.pkl", b"q")])
+    (tmp_path / "f0.distcp").write_bytes(rec_a)
+    (tmp_path / "f1.distcp").write_bytes(rec_b)
+    record_a = SimpleNamespace(relative_path="f0.distcp", offset=0, length=len(rec_a))
+    record_b = SimpleNamespace(relative_path="f1.distcp", offset=0, length=len(rec_b))
+    with (
+        open(tmp_path / "f0.distcp", "rb") as ha,
+        open(tmp_path / "f1.distcp", "rb") as hb,
+    ):
+        exp_a = dcp._record_payload_from_handle(ha, record_a, 8, "a")
+        exp_b = dcp._record_payload_from_handle(hb, record_b, 8, "b")
+
+    pos_a = gb.TensorComponentPos("a", 0)
+    pos_b = gb.TensorComponentPos("b", 0)
+    pos_bad = gb.TensorComponentPos("missing_file", 0)
+    slot_a = SimpleNamespace(box=((4,), (0,), (4,)), nbytes=8)
+    slot_b = SimpleNamespace(box=((4,), (0,), (4,)), nbytes=8)
+    slot_bad = SimpleNamespace(box=((4,), (0,), (4,)), nbytes=8)
+    index = SimpleNamespace(
+        named={"a": None, "b": None, "missing_file": None},
+        scalars=set(),
+        chunks={
+            "a": {((0,), (4,))},
+            "b": {((0,), (4,))},
+            "missing_file": {((0,), (4,))},
+        },
+        records={
+            dcp.MetadataIndex("a", torch.Size((0,))): record_a,
+            dcp.MetadataIndex("b", torch.Size((0,))): record_b,
+            dcp.MetadataIndex("missing_file", torch.Size((0,))): SimpleNamespace(
+                relative_path="absent.distcp", offset=0, length=10
+            ),
+        },
+    )
+    by_path = {
+        "f0.distcp": [(pos_a, slot_a)],
+        "f1.distcp": [(pos_b, slot_b)],
+        "absent.distcp": [(pos_bad, slot_bad)],
+    }
+    results = dcp._run_prepare_files(tmp_path, index, by_path)
+    resolved = {}
+    errors = {}
+    for ok_map, err_map in results:
+        resolved.update(ok_map)
+        errors.update(err_map)
+    assert resolved == {pos_a: exp_a, pos_b: exp_b}
+    assert isinstance(errors[pos_bad], FileNotFoundError)
+
+    acc = TorchAccessor({"w": torch.arange(4, dtype=torch.int16)}, {}, {})
+    assert acc._pinned_view(torch.empty(0, dtype=torch.float32)) is None
+    acc.finish()
+    assert acc._pinned is None
