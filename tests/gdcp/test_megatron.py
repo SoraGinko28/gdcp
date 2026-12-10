@@ -110,7 +110,7 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
             unexpected()
 
     monkeypatch.setattr(adapter, "_WINDOW_BUDGET", 4)
-    monkeypatch.setattr(adapter, "all_to_all_single", unexpected)
+    monkeypatch.setattr(adapter.dist, "all_to_all_single", unexpected)
     tensors = {key: torch.zeros(2) for key in ("first", "last")}
     optimizer = SimpleNamespace(
         topology=SimpleNamespace(tp_rank=0, dp_cp_rank=0, dp_cp_size=1),
@@ -1305,8 +1305,10 @@ def test_megatron_rejects_mismatched_vpp_chunk_groups(monkeypatch):
     group_a, group_b = object(), object()
     group_pp = object()
     ranks_map = {group_a: [0, 1], group_b: [1, 0], group_pp: [0, 2]}
-    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: ranks_map[g])
-    monkeypatch.setattr(megatron, "get_world_size", lambda g: len(ranks_map[g]))
+    monkeypatch.setattr(
+        megatron.dist, "get_process_group_ranks", lambda g: ranks_map[g]
+    )
+    monkeypatch.setattr(megatron.dist, "get_world_size", lambda g: len(ranks_map[g]))
 
     chunk0 = torch.nn.Linear(2, 2)
     chunk1 = torch.nn.Linear(2, 2)
@@ -2533,8 +2535,8 @@ def _run_two_rank_schedule_load(
         gate.wait()
         return out
 
-    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: [0, 1])
-    monkeypatch.setattr(megatron, "get_world_size", lambda g: 2)
+    monkeypatch.setattr(megatron.dist, "get_process_group_ranks", lambda g: [0, 1])
+    monkeypatch.setattr(megatron.dist, "get_world_size", lambda g: 2)
     monkeypatch.setattr(megatron, "gather", thread_gather)
     monkeypatch.setattr(
         _megatron_optimizer, "_gather_opt", thread_gather, raising=False
@@ -2649,3 +2651,105 @@ def test_core_save_failure_calls_only_gdcp_abort(monkeypatch):
     result = core._save_one(agreement, compute, storage)
     assert type(result) is Err
     assert calls == ["_gdcp_abort"]
+
+
+def _intercept_group(dist, name, wrapped, seen, public):
+    group = wrapped.group
+    original = getattr(dist, name)
+
+    def call(*args, **kwargs):
+        contains = any(x is wrapped for x in (*args, *kwargs.values()))
+        if contains and not public:
+            raise KeyError(wrapped)
+        if contains:
+            seen.add(name)
+            args = tuple(group if x is wrapped else x for x in args)
+            kwargs = {k: group if v is wrapped else v for k, v in kwargs.items()}
+        return original(*args, **kwargs)
+
+    return call
+
+
+def test_reloadable_process_group_roundtrip(tmp_path):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(_reloadable_roundtrip, args=(tmp_path,), nprocs=2)
+
+
+def _reloadable_roundtrip(rank, tmp_path):
+    torch = pytest.importorskip("torch")
+    import torch.distributed as dist
+    from torch.distributed import distributed_c10d as c10d
+    from tests.gdcp.megatron_worker import _native_state, parallel_groups
+    from gdcp.adapters import _megatron_optimizer, megatron  # import before patching
+
+    class ReloadableProcessGroup(dist.ProcessGroup):
+        def __init__(self, group):
+            super().__init__(dist.get_rank(group), dist.get_world_size(group))
+            self.group = group
+
+        @property
+        def group_name(self):
+            raise RuntimeError("ProcessGroup name not set")
+
+    monkeypatch = pytest.MonkeyPatch()
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        group = dist.group.WORLD
+        groups = parallel_groups(1)
+        source = _native_state(groups, wide=False)
+        target = _native_state(groups, offset=40, lr=0.2, wide=False)
+        wrapped = ReloadableProcessGroup(group)
+        seen = set()
+
+        for name in (
+            "get_process_group_ranks",
+            "get_rank",
+            "get_backend",
+            "get_world_size",
+            "all_gather_object",
+            "all_to_all_single",
+            "all_reduce",
+            "barrier",
+        ):
+            private, public = (
+                _intercept_group(dist, name, wrapped, seen, public)
+                for public in (False, True)
+            )
+            monkeypatch.setattr(c10d, name, private)
+            monkeypatch.setattr(dist, name, public)
+        with pytest.raises(KeyError):
+            c10d.get_process_group_ranks(wrapped)
+        assert _megatron_optimizer._group_name(wrapped) == group.group_name
+        assert megatron.dist is dist
+        groups.dp = wrapped
+        for child in (
+            source["optimizer"].chained_optimizers
+            + target["optimizer"].chained_optimizers
+        ):
+            child.data_parallel_group = child.data_parallel_group_gloo = wrapped
+        MegatronCheckpointer.save(tmp_path / "ckpt", source, process_group=wrapped)
+        MegatronCheckpointer.load(tmp_path / "ckpt", target, process_group=wrapped)
+        assert {
+            "get_process_group_ranks",
+            "get_rank",
+            "get_world_size",
+            "get_backend",
+            "all_gather_object",
+            "all_to_all_single",
+        } <= seen
+        torch.testing.assert_close(
+            target["model"].state_dict(), source["model"].state_dict(), rtol=0, atol=0
+        )
+        for a, b in zip(
+            source["optimizer"].chained_optimizers,
+            target["optimizer"].chained_optimizers,
+            strict=True,
+        ):
+            torch.testing.assert_close(
+                a.optimizer.state_dict(), b.optimizer.state_dict(), rtol=0, atol=0
+            )
+    finally:
+        monkeypatch.undo()
+        dist.destroy_process_group()

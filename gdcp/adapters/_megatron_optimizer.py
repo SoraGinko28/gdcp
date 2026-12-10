@@ -14,13 +14,7 @@ from tempfile import TemporaryFile
 from typing import Any, BinaryIO
 
 import torch
-from torch.distributed.distributed_c10d import (
-    all_to_all_single,
-    get_backend,
-    get_process_group_ranks,
-    group as default_group,
-    is_initialized,
-)
+import torch.distributed as dist
 from torch import Tensor
 
 from gdtensor.access import DTensorDataAccessor
@@ -259,13 +253,24 @@ def _transfer_piece(transfer, offset, count):
     )
 
 
+def _group_name(group):
+    try:
+        return getattr(group, "group", group).group_name
+    except (AttributeError, RuntimeError):
+        return None
+
+
 def _transport(group):
-    backends = get_backend(group).split(",")
+    backends = dist.get_backend(group).split(",")
     if "gloo" in backends or "cpu:gloo" in backends:
         return group, torch.device("cpu")
     if "nccl" in backends or "cuda:nccl" in backends:
-        selected = default_group.WORLD if group is None else group
-        bound = selected.bound_device_id if selected is not None else None
+        selected = dist.group.WORLD if group is None else group
+        bound = (
+            getattr(selected, "group", selected).bound_device_id
+            if selected is not None
+            else None
+        )
         return group, bound or torch.device("cuda", torch.cuda.current_device())
     raise NotImplementedError("Megatron optimizer exchange requires Gloo or NCCL")
 
@@ -429,7 +434,7 @@ def _child_instances(child, topology):
 
 def _child_transport(child, topology, settings, instances):
     group = child.data_parallel_group
-    if not is_initialized():
+    if not dist.is_initialized():
         if group is not None:
             raise ValueError(
                 "Megatron optimizer DP group requires initialized torch.distributed"
@@ -437,7 +442,9 @@ def _child_transport(child, topology, settings, instances):
         members = (topology.global_rank,)
     else:
         members = tuple(
-            get_process_group_ranks(group if group is not None else default_group.WORLD)
+            dist.get_process_group_ranks(
+                group if group is not None else dist.group.WORLD
+            )
         )
     if topology.global_rank not in members:
         raise ValueError("Megatron optimizer exchange group excludes the current rank")
@@ -463,7 +470,7 @@ def _child_transport(child, topology, settings, instances):
             f"its {domain} domain (DP_CP or expert DP) or optimizer instances; "
             "expected a complete, ordered, contiguous intra-instance group"
         )
-    return domain, _transport(group) if is_initialized() else (
+    return domain, _transport(group) if dist.is_initialized() else (
         None,
         torch.device("cpu"),
     )
@@ -1310,7 +1317,7 @@ def _pack_exchange(transport, batch, source, send, receive):
 
 def _exchange_packed(transport, packed):
     payload, _, receive, send_sizes, receive_sizes, _ = packed
-    all_to_all_single(
+    dist.all_to_all_single(
         receive, payload, receive_sizes, send_sizes, group=transport.group
     )
 
@@ -3262,7 +3269,7 @@ class OptimizerState:
             for name, shard in local.items()
         }
         transport_ids = {
-            domain: (getattr(group, "group_name", None), device.type)
+            domain: (_group_name(group), device.type)
             for domain, (group, device) in transports.items()
         }
         return (

@@ -8,17 +8,7 @@ from types import MappingProxyType
 from typing import TypeVar, cast
 
 import torch
-from torch.distributed import (
-    GroupMember,
-    ProcessGroup,
-    all_gather_object,
-    get_backend,
-    get_process_group_ranks,
-    get_rank,
-    get_world_size,
-    is_initialized,
-)
-from torch.distributed.distributed_c10d import group
+import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
 from gdtensor.access import DTensorDataAccessor
@@ -62,20 +52,24 @@ _DTYPES = {
 
 
 def _context(process_group=None) -> RankContext:
-    if process_group == GroupMember.NON_GROUP_MEMBER:
+    if process_group == dist.GroupMember.NON_GROUP_MEMBER:
         raise ValueError("current rank is not a member of process_group")
-    if process_group is not None and not isinstance(process_group, ProcessGroup):
+    if process_group is not None and not isinstance(process_group, dist.ProcessGroup):
         raise TypeError("process_group must be a torch.distributed.ProcessGroup")
-    if not is_initialized():
+    if not dist.is_initialized():
         if process_group is not None:
             raise ValueError("process_group requires initialized torch.distributed")
         return RankContext(0, 1)
-    backends = get_backend(process_group).lower().split(",")
+    backends = dist.get_backend(process_group).lower().split(",")
     if "gloo" in backends or "cpu:gloo" in backends:
         coordinator = GlooCoordinator(process_group)
     elif "nccl" in backends or "cuda:nccl" in backends:
-        selected = group.WORLD if process_group is None else process_group
-        bound = selected.bound_device_id if selected is not None else None
+        selected = dist.group.WORLD if process_group is None else process_group
+        bound = (
+            getattr(selected, "group", selected).bound_device_id
+            if selected is not None
+            else None
+        )
         device = bound.index if bound is not None else None
         coordinator = NcclCoordinator(
             torch.cuda.current_device() if device is None else device, process_group
@@ -83,10 +77,15 @@ def _context(process_group=None) -> RankContext:
     else:
         raise NotImplementedError("process group must provide CPU Gloo or CUDA NCCL")
     members = (
-        None if process_group is None else tuple(get_process_group_ranks(process_group))
+        None
+        if process_group is None
+        else tuple(dist.get_process_group_ranks(process_group))
     )
     return RankContext(
-        get_rank(process_group), get_world_size(process_group), coordinator, members
+        dist.get_rank(process_group),
+        dist.get_world_size(process_group),
+        coordinator,
+        members,
     )
 
 
@@ -192,7 +191,7 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
     )
     with device:
         memberships = [{} for _ in range(ctx.world_size)]
-        all_gather_object(memberships, local, group=coordinator.group)
+        dist.all_gather_object(memberships, local, group=coordinator.group)
         if any(report.keys() != local.keys() for report in memberships):
             raise ValueError("ranks disagree on parameter mesh checkpoint keys")
         competing = {
@@ -208,7 +207,7 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
                     if ctx.rank in local[key]
                 },
             )
-            all_gather_object(digests, local_digests, group=coordinator.group)
+            dist.all_gather_object(digests, local_digests, group=coordinator.group)
     reports = [
         {key: (ranks, digest.get(key)) for key, ranks in report.items()}
         for report, digest in zip(memberships, digests, strict=True)

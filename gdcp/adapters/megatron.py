@@ -23,11 +23,7 @@ from types import SimpleNamespace
 from typing import TypeVar, Any, cast
 
 import torch
-from torch.distributed.distributed_c10d import (
-    all_gather_object,
-    get_process_group_ranks,
-    get_world_size,
-)
+import torch.distributed as dist
 from torch import Tensor, nn
 
 from gdtensor.builder import (
@@ -247,7 +243,7 @@ def gather(ctx: RankContext, value: T) -> list[T]:
     )
     reports = [value] * ctx.world_size
     with device:
-        all_gather_object(reports, value, group=coordinator.group)
+        dist.all_gather_object(reports, value, group=coordinator.group)
     return reports
 
 
@@ -337,7 +333,9 @@ def _find_group(axis, sources, collections, mpu):
 
 
 def _group_members(group, global_rank):
-    members = (global_rank,) if group is None else tuple(get_process_group_ranks(group))
+    members = (
+        (global_rank,) if group is None else tuple(dist.get_process_group_ranks(group))
+    )
     if global_rank not in members:
         raise ValueError("Megatron process group excludes the current checkpoint rank")
     return members
@@ -369,7 +367,7 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
             ),
             "pos_embd": ("pos_embd_size",),
         }[axis]
-        if any(get_world_size(g) > 1 for g in all_groups) or any(
+        if any(dist.get_world_size(g) > 1 for g in all_groups) or any(
             (getattr(obj, attr, None) or 1) > 1
             for source in sources
             for obj in (source, getattr(source, "config", None))
@@ -412,7 +410,9 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
     )
     if dp_cp is None and mpu is not None:
         dp_cp = mpu.get_data_parallel_group(with_context_parallel=True)
-    if dp_cp is None and (groups["cp"] is None or get_world_size(groups["cp"]) == 1):
+    if dp_cp is None and (
+        groups["cp"] is None or dist.get_world_size(groups["cp"]) == 1
+    ):
         dp_cp = groups["dp"]
     if dp_cp is None:
         dp_cp = getattr(optimizer, "data_parallel_group", None)

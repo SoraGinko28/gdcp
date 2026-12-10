@@ -61,7 +61,7 @@ def _placement(placement):
 
 def make_gd_tensor(d_tensor):
     from torch.distributed.tensor import DTensor
-    from torch.distributed import get_world_size
+    import torch.distributed as dist
 
     if not isinstance(d_tensor, DTensor):
         raise ValueError("d_tensor is not a torch.DTensor")
@@ -73,7 +73,9 @@ def make_gd_tensor(d_tensor):
     return NaiveDTensor(
         GlobalTensorMeta(list(d_tensor.shape), dtype, d_tensor.element_size()),
         [_placement(pl) for pl in d_tensor.placements],
-        ReshapedMesh(LiteralMesh(ranks, WorldSize(get_world_size())), list(mesh.shape)),
+        ReshapedMesh(
+            LiteralMesh(ranks, WorldSize(dist.get_world_size())), list(mesh.shape)
+        ),
         torch_d_tensor=d_tensor,
     )
 

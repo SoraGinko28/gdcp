@@ -288,7 +288,7 @@ def _independent_subgroup_format(path, mesh, state_mesh):
     target = model_for(mesh, 10)
     loaded = torch.optim.SGD(target.parameters(), lr=0.5)
     with patch.object(
-        optimizer_state, "new_group", wraps=optimizer_state.new_group
+        optimizer_state.dist, "new_group", wraps=optimizer_state.dist.new_group
     ) as create_group:
         FSDP2Checkpointer.load(
             path, {"model": target, "optimizer": loaded}, process_group=checkpoint_group

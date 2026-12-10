@@ -831,7 +831,9 @@ def run_meta(root, groups):
             )
         factory, requests = _meta_provider(reference)
         with patch.object(
-            adapter, "all_to_all_single", side_effect=AssertionError("meta exchange")
+            adapter.dist,
+            "all_to_all_single",
+            side_effect=AssertionError("meta exchange"),
         ):
             MegatronCheckpointer.save(
                 path, state, checkpoint_format=fmt, data_accessor=factory
