@@ -173,10 +173,128 @@ def test_packed_digest_equals_interval_digest():
     fast = SimpleNamespace(
         source_accessor=accessor, accessor=accessor, data_request=request
     )
-    slow_accessor = type(accessor)(accessor.tensors, {}, accessor.intervals)
-    slow_accessor.packed_digest = lambda *_args: False
+
+    class _IntervalOnlyAccessor(type(accessor)):
+        def packed_digest(self, key, digest, nbytes):
+            return False
+
+    slow_accessor = _IntervalOnlyAccessor(accessor.tensors, {}, accessor.intervals)
     slow = SimpleNamespace(
         source_accessor=slow_accessor, accessor=slow_accessor, data_request=request
     )
     expected = sha256(local.contiguous().view(torch.uint8).numpy().tobytes()).digest()
     assert owned_digest(fast, "w") == owned_digest(slow, "w") == expected
+
+
+def test_lazy_ownership_matches_materialized_intervals():
+    pytest.importorskip("torch")
+    from gdcp.adapters._torch_runtime import _LazyOwnership, _ownership_entry
+
+    dense = NamedDTensor(
+        "col",
+        NaiveDTensor(
+            GlobalTensorMeta([6, 8], "I16", 2),
+            [gb.Shard(1)],
+            ArrangedMesh(WorldSize(2)),
+        ),
+    )
+    strided = NamedDTensor(
+        "glu",
+        NaiveDTensor(
+            GlobalTensorMeta([8, 4], "I16", 2),
+            [StridedShard(0, 2)],
+            ArrangedMesh(WorldSize(2)),
+        ),
+    )
+    empty = NamedDTensor(
+        "off",
+        NaiveDTensor(
+            GlobalTensorMeta([8, 4], "I16", 2),
+            [gb.Shard(0)],
+            gb.LiteralMesh([0], WorldSize(2)),
+        ),
+    )
+    table = [dense, strided, empty]
+    entries = {}
+    for named in table:
+        _, axes_key, nbytes = _ownership_entry(named, 1)
+        entries[named.global_tensor_id] = (
+            named,
+            named.d_tensor.global_tensor_meta.itemsize,
+            axes_key,
+            nbytes,
+        )
+    lazy = _LazyOwnership(entries, 1)
+    assert set(lazy) == {"col", "glu", "off"}
+    assert len(lazy) == 3
+    assert "col" in lazy and "missing" not in lazy
+    assert lazy.has_owned("col") and lazy.has_owned("glu") and not lazy.has_owned("off")
+    assert lazy.nbytes("col") == 6 * 4 * 2
+    assert lazy.nbytes("glu") == 4 * 4 * 2
+    assert lazy.nbytes("off") == 0
+    for named in table:
+        tid = named.global_tensor_id
+        iv = owned_intervals(named, "compute", 1)
+        isz = named.d_tensor.global_tensor_meta.itemsize
+        expected = tuple((int(a) * isz, int(b) * isz) for a, b in iv)
+        assert lazy[tid] == expected
+
+
+def test_torch_accessor_plain_tensor_box_round_trip():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.torch_access import TorchAccessor
+
+    full = torch.arange(48, dtype=torch.int16).reshape(6, 8)
+    local = full[:, 2:6].contiguous()
+    accessor = TorchAccessor({"w": local}, {"w": ((6, 8), (0, 2), (6, 6))}, {})
+    assert accessor.local_offset("w", (2 * 8 + 3) * 2, 2) == (2 * 4 + 1) * 2
+    buf = memoryview(bytearray(6 * 4 * 2))
+    assert type(accessor._read_strided_to_buffer("w", 4, 8, (6,), (16,), buf)) is gb.Ok
+    got = torch.frombuffer(buf, dtype=torch.int16).reshape(6, 4)
+    assert torch.equal(got, full[:, 2:6])
+    accessor.finish()
+
+    local.zero_()
+    assert (
+        type(accessor._write_strided_from_buffer("w", 4, 8, (6,), (16,), buf)) is gb.Ok
+    )
+    accessor.finish()
+    assert torch.equal(local, full[:, 2:6])
+
+    with pytest.raises(ValueError, match="planned shard shape"):
+        TorchAccessor({"w": local[:-1]}, {"w": ((6, 8), (0, 2), (6, 6))}, {})
+
+
+def test_owned_digests_batched_matches_owned_digest():
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters.access_checks import owned_digest, owned_digests_batched
+    from gdcp.adapters.torch_access import TorchAccessor
+
+    a = torch.arange(24, dtype=torch.int16).reshape(6, 4)
+    b = torch.arange(32, dtype=torch.float32).reshape(8, 4).t()
+    acc = TorchAccessor({"a": a, "b": b}, {}, {})
+    req = SimpleNamespace(
+        ownership={
+            "a": ((0, a.numel() * 2),),
+            "b": ((0, b.numel() * 4),),
+        }
+    )
+    comp = SimpleNamespace(source_accessor=acc, accessor=acc, data_request=req)
+
+    class _Slow(TorchAccessor):
+        def packed_digest(self, key, digest, nbytes):
+            return False
+
+    slow_acc = _Slow({"a": a}, {}, {"a": ((0, a.numel()),)})
+    slow_comp = SimpleNamespace(
+        source_accessor=slow_acc, accessor=slow_acc, data_request=req
+    )
+    items = [
+        ("k_a", comp, "a", a.numel() * 2),
+        ("k_b", comp, "b", b.numel() * 4),
+        ("k_s", slow_comp, "a", a.numel() * 2),
+    ]
+    batched = owned_digests_batched(items)
+    assert batched["k_a"] == owned_digest(comp, "a")
+    assert batched["k_b"] == owned_digest(comp, "b")
+    assert batched["k_s"] == owned_digest(slow_comp, "a")

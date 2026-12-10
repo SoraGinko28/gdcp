@@ -456,3 +456,26 @@ def test_compact_save_reports_replicated_storage_overlap_coordinates(tmp_path):
         "compute w: overlap [4, 8] / [4, 8] from replicated storage" in result.value.msg
     )
     assert not list(tmp_path.iterdir())
+
+
+def test_file_io_coalesced_pread_and_short_read(tmp_path):
+    io = FileIO()
+    path = str(tmp_path / "coalesced")
+    raw = bytearray(range(96))
+    with open(path, "wb") as handle:
+        handle.write(raw)
+    out = memoryview(bytearray(32))
+    # 8 rows x 4 bytes starting at offset 2, row stride 12 -> span 88 bytes (ratio 2.75x).
+    io._pread_strided(0, path, 2, 4, (8,), (12,), out)
+    expected = b"".join(raw[2 + i * 12 : 6 + i * 12] for i in range(8))
+    assert out.tobytes() == expected
+    assert io.tracer.counters == {"pread_bytes": 32}
+    assert io.tracer.op_counts == {"pread": 8}
+
+    # Short read when trailing row exceeds EOF still raises exact short read.
+    with pytest.raises(OSError, match="short read .*: 10 of 12 bytes"):
+        io._pread_strided(0, path, 6, 12, (8,), (16,), memoryview(bytearray(96)))
+    # Contiguous preadv short read reports total bytes read up to EOF.
+    with pytest.raises(OSError, match="short read .*: 90 of 96 bytes"):
+        io._pread_strided(0, path, 6, 12, (8,), (12,), memoryview(bytearray(96)))
+    io.close_rank(0)

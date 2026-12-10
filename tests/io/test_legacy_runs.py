@@ -54,27 +54,30 @@ class Counting(Memory):
         return gb.Ok(None)
 
 
-def _meta():
-    return gb.GlobalTensorMeta([ROWS, COLS], "I16", 2)
+def _meta(rows=ROWS, cols=COLS):
+    return gb.GlobalTensorMeta([rows, cols], "I16", 2)
 
 
 def _compute(memory):
-    # split_factor=1 owns the same column block as Shard(1), but the
-    # StridedShard placement selects the interval planner (one range per row).
+    # split_factor=1 owns the same column block as Shard(1); we pass it on
+    # storage below so the legacy interval planner runs.
     tensor = gb.NaiveDTensor(
-        _meta(), [gb.StridedShard(1, 1)], gb.ArrangedMesh(gt.WorldSize(2))
+        _meta(ROWS, COLS), [gb.StridedShard(1, 1)], gb.ArrangedMesh(gt.WorldSize(2))
     )
     return gb.ComputeDTensorsView(
         ["w"], gb.DTensorTable([gb.NamedDTensor("w", tensor)]), memory
     )
 
 
-def _storage(memory, slots):
+def _storage(memory, slots, *, storage_placement=None, rows=ROWS, cols=COLS):
     # One file whose payload holds `slots` row-sharded slots back to back.
+    # Passing StridedShard(0, 1) keeps the same storage slots while selecting
+    # legacy interval planning for test_legacy_runs coverage.
     mesh = gb.SlotOuterProductMesh(
         gb.ArrangedMesh(gt.ConstantOne(1)), gb.ArrangedMesh(gt.WorldSize(slots))
     )
-    tensor = gb.NaiveDTensor(_meta(), [gb.Replicate(), gb.Shard(0)], mesh)
+    place = gb.StridedShard(0, 1) if storage_placement is None else storage_placement
+    tensor = gb.NaiveDTensor(_meta(rows, cols), [gb.Replicate(), place], mesh)
     group = gb.DisjointStorageMeshList(
         [
             gb.SlotOuterProductMesh(
@@ -91,15 +94,15 @@ def _storage(memory, slots):
     return gb.StorageDTensorsView(
         ["w"],
         gb.DTensorTable([gb.NamedDTensor("w", tensor)]),
-        Memory([0] * ROWS * COLS * 2),
+        Memory([0] * rows * cols * 2),
         layout,
         lambda view, rank: gb.Ok(Save(memory, events)),
         lambda view, rank: gb.Ok(Load(memory, events)),
     )
 
 
-def _global_bytes():
-    return np.arange(ROWS * COLS * 2, dtype=np.uint8)
+def _global_bytes(rows=ROWS, cols=COLS):
+    return np.arange(rows * cols * 2, dtype=np.uint8)
 
 
 @pytest.mark.parametrize("slots", [1, 2])
@@ -148,3 +151,83 @@ def test_column_rows_load_round_trip(strided):
             :, block
         ]
         np.testing.assert_array_equal(target.data, expected)
+
+
+def _custom_compute(memory, placement, rows, cols):
+    tensor = gb.NaiveDTensor(
+        _meta(rows, cols), [placement], gb.ArrangedMesh(gt.WorldSize(2))
+    )
+    return gb.ComputeDTensorsView(
+        ["w"], gb.DTensorTable([gb.NamedDTensor("w", tensor)]), memory
+    )
+
+
+@pytest.mark.parametrize("slots", [1, 2, 4])
+@pytest.mark.parametrize(
+    ("placement", "rows", "cols", "tiles_per_slot", "mask_rows"),
+    [
+        (gb.StridedShard(0, 2), 8, 4, 2, True),
+        (gb.StridedShard(1, 2), 6, 8, 2, False),
+    ],
+)
+def test_compact_strided_shard_round_trip(
+    slots, placement, rows, cols, tiles_per_slot, mask_rows
+):
+    nbytes = rows * cols * 2
+    source_rank0 = Counting(_global_bytes(rows, cols), True)
+    source_rank1 = Counting(_global_bytes(rows, cols), True)
+    target = Counting([0xA5] * nbytes, True)
+    sv = _storage(target, slots, storage_placement=gb.Shard(0), rows=rows, cols=cols)
+    assert (
+        type(gio.rank_save(0, _custom_compute(source_rank0, placement, rows, cols), sv))
+        is gb.Ok
+    )
+    assert (
+        type(gio.rank_save(1, _custom_compute(source_rank1, placement, rows, cols), sv))
+        is gb.Ok
+    )
+    np.testing.assert_array_equal(target.data, _global_bytes(rows, cols))
+    assert source_rank0.ranges == 0 and target.ranges == 0
+    assert len(source_rank0.tiles) + len(source_rank1.tiles) >= tiles_per_slot * 2
+
+    loaded = Counting([0xA5] * nbytes, True)
+    assert (
+        type(gio.rank_load(0, _custom_compute(loaded, placement, rows, cols), sv))
+        is gb.Ok
+    )
+    assert loaded.ranges == 0
+    expected = np.full(nbytes, 0xA5, dtype=np.uint8)
+    raw = _global_bytes(rows, cols).reshape(rows, cols * 2)
+    out = expected.reshape(rows, cols * 2)
+    slices = (slice(0, 2), slice(4, 6)) if mask_rows else (slice(0, 4), slice(8, 12))
+    for sl in slices:
+        if mask_rows:
+            out[sl, :] = raw[sl, :]
+        else:
+            out[:, sl] = raw[:, sl]
+    np.testing.assert_array_equal(loaded.data, expected)
+
+
+def test_compute_strided_exceeding_box_cap_falls_back_to_legacy():
+    rows, cols = 160, 4
+    nbytes = rows * cols * 2
+    placement = gb.StridedShard(0, 80)
+    target = Counting([0xA5] * nbytes, True)
+    sv = _storage(target, 2, storage_placement=gb.Shard(0), rows=rows, cols=cols)
+    s0 = Counting(_global_bytes(rows, cols), True)
+    s1 = Counting(_global_bytes(rows, cols), True)
+    assert (
+        type(gio.rank_save(0, _custom_compute(s0, placement, rows, cols), sv)) is gb.Ok
+    )
+    assert (
+        type(gio.rank_save(1, _custom_compute(s1, placement, rows, cols), sv)) is gb.Ok
+    )
+    np.testing.assert_array_equal(target.data, _global_bytes(rows, cols))
+    loaded = Counting([0xA5] * nbytes, True)
+    assert (
+        type(gio.rank_load(0, _custom_compute(loaded, placement, rows, cols), sv))
+        is gb.Ok
+    )
+    raw = _global_bytes(rows, cols).reshape(rows, cols * 2)
+    got = loaded.data.reshape(rows, cols * 2)
+    np.testing.assert_array_equal(got[0::2], raw[0::2])

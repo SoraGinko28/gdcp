@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from itertools import product
 from types import GenericAlias
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -643,6 +644,35 @@ def owned_geometry(nd: NamedDTensor, side: str, participant: int) -> Optional[Bo
     lo, hi = bounds
     return Box(
         tuple(naive_of(nd).global_tensor_meta.global_shape), tuple(lo), tuple(hi)
+    )
+
+
+MAX_COMPACT_BOXES = 64
+
+
+def owned_boxes(
+    nd: NamedDTensor, side: str, participant: int
+) -> Optional[Tuple[Box, ...]]:
+    """Owned rectangular boxes, () if empty, or None when strided runs exceed cap."""
+    if not has_strided(nd):
+        box = owned_geometry(nd, side, participant)
+        return () if box is None or not box.numel else (box,)
+    naive = naive_of(nd)
+    shape = normalized_shape(naive.global_tensor_meta.global_shape)
+    cells = resolve_mesh(nd, side)
+    coords = mesh_coords(cells, participant)
+    if coords is None:
+        return ()
+    axes = axis_runs_of(naive, cells.shape, coords)
+    if not shape:
+        return (Box((), (), ()),)
+    if any(not runs for runs in axes):
+        return ()
+    if math.prod(len(runs) for runs in axes) > MAX_COMPACT_BOXES:
+        return None
+    return tuple(
+        Box(shape, tuple(lo for lo, _ in combo), tuple(hi for _, hi in combo))
+        for combo in product(*axes)
     )
 
 

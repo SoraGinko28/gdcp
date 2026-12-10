@@ -31,7 +31,7 @@ from gdtensor.io import (
     rank_save,
 )
 from gdtensor.session import StorageSaveSession
-from gdtensor_conn._geometry import _mesh, naive_of, owned_intervals
+from gdtensor_conn._geometry import _mesh, naive_of, owned_axes, owned_intervals
 
 from . import _hdfs, desc
 from ._storage_spec import layout_paths
@@ -1066,20 +1066,50 @@ def _load_positions(compute, storage, session, rank, filenames):
     names = {}
     for named in compute.d_tensor_table.named_d_tensors:
         names.setdefault(named.global_tensor_id, named)
-    ownership, positions = {}, []
+    axes_cache, iv_cache, positions = {}, {}, []
     for pos, (path, slot) in index.slots.items():
         if path not in needed:
             continue
-        if pos.tensor_id not in names:
+        named = names.get(pos.tensor_id)
+        if named is None:
             raise ValueError(f"{pos.tensor_id}: saved slot has no target tensor")
-        if pos.tensor_id not in ownership:
-            ownership[pos.tensor_id] = owned_intervals(
-                names[pos.tensor_id], "compute", rank
-            )
-        local = ownership[pos.tensor_id]
-        if _slot_intersects(local, slot.intervals):
+        if _tensor_slot_intersects(named, rank, slot, axes_cache, iv_cache):
             positions.append(pos)
     return positions
+
+
+def _slot_box_parts(box):
+    if isinstance(box, tuple):
+        return box
+    return box.shape, box.lo, box.hi
+
+
+def _axes_intersect_box(axes, lo, hi):
+    return all(
+        any(a < b_hi and b_lo < b for a, b in runs)
+        for runs, b_lo, b_hi in zip(axes, lo, hi)
+    )
+
+
+def _tensor_slot_intersects(named, rank, slot, axes_cache, iv_cache):
+    tid = named.global_tensor_id
+    entry = axes_cache.get(tid)
+    if entry is None:
+        axes = owned_axes(named, "compute", rank)
+        shape = tuple(naive_of(named).global_tensor_meta.global_shape)
+        empty = axes is None or any(not runs for runs in axes)
+        entry = axes_cache[tid] = (shape, None if empty else axes)
+    shape, axes = entry
+    if axes is None:
+        return False
+    if slot.box is not None:
+        box_shape, lo, hi = _slot_box_parts(slot.box)
+        if box_shape == shape:
+            return _axes_intersect_box(axes, lo, hi)
+    local = iv_cache.get(tid)
+    if local is None:
+        local = iv_cache[tid] = owned_intervals(named, "compute", rank)
+    return _slot_intersects(local, slot.intervals)
 
 
 def _slot_intersects(local, intervals):

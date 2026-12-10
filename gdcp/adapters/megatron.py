@@ -53,7 +53,9 @@ from ._megatron_optimizer import (
     ReplicatedMegatronOptimizerAccessor,
     StreamingMegatronOptimizerAccessor,
 )
-from .access_checks import owned_digest
+from .access_checks import owned_digest, owned_digests_batched
+
+_DEFAULT_OWNED_DIGEST = owned_digest
 
 
 _ABSENT = object()
@@ -1969,15 +1971,26 @@ def _replica_factor(layout):
     )
 
 
+def _replica_owner_key(ownership, key):
+    replica_key_fn = getattr(ownership, "replica_key", None)
+    if replica_key_fn is not None:
+        nbytes, axes_key = replica_key_fn(key)
+        return (key, nbytes, axes_key) if nbytes else None
+    intervals = ownership[key]
+    if not intervals:
+        return None
+    nbytes = sum(end - start for start, end in intervals)
+    return (key, nbytes, intervals)
+
+
 def _component_replicas(component):
     request = component.data_request
     assert request is not None
     for named in component.table.named_d_tensors:
         key = named.global_tensor_id
-        intervals = request.ownership[key]
-        layout = runtime.naive_of(named)
-        if intervals and _replica_factor(layout) > 1:
-            yield component, key, intervals, request.tensors[key]
+        owner_key = _replica_owner_key(request.ownership, key)
+        if owner_key is not None and _replica_factor(runtime.naive_of(named)) > 1:
+            yield component, key, owner_key, request.tensors[key]
 
 
 def _verify_replicas(components, ctx: RankContext, name: str):
@@ -2010,13 +2023,22 @@ def _verify_replicas(components, ctx: RankContext, name: str):
         return
 
     def report():
+        if owned_digest is _DEFAULT_OWNED_DIGEST and len(candidates) > 1:
+            digests = owned_digests_batched(
+                (owner_key, component, key, owner_key[1])
+                for component, key, owner_key, _ in candidates
+            )
+            return {
+                owner_key: (tuple(tensor.shape), tensor.dtype, digests[owner_key])
+                for _, _, owner_key, tensor in candidates
+            }
         return {
-            (key, intervals): (
+            owner_key: (
                 tuple(tensor.shape),
                 tensor.dtype,
                 owned_digest(component, key),
             )
-            for component, key, intervals, tensor in candidates
+            for component, key, owner_key, tensor in candidates
         }
 
     reports = gather(
@@ -2038,12 +2060,12 @@ def _check_accessor_replica_counts(component, counts):
         for named in component.table.named_d_tensors
     }
     covered = Counter()
-    for (key, intervals), count in counts.items():
+    for (key, nbytes, _), count in counts.items():
         if count != factors[key]:
             raise ValueError(
                 f"Megatron optimizer replica participant count differs for {key}"
             )
-        covered[key] += sum(end - start for start, end in intervals)
+        covered[key] += nbytes
     for named in component.table.named_d_tensors:
         key = named.global_tensor_id
         meta = named.d_tensor.global_tensor_meta

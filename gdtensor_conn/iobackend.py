@@ -18,6 +18,8 @@ from math import prod
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol, Tuple, TypeVar
 
+import numpy as np
+
 from .file_cache import pwrite_all
 
 MiB = 1 << 20
@@ -172,6 +174,59 @@ def _pread_all(fd, offset, size):
             break
         out += chunk
     return bytes(out)
+
+
+_POSIX_PREAD_ALL = _pread_all
+_MAX_COALESCED_READ_SPAN = 32 << 20
+_MAX_COALESCED_READ_RATIO = 8
+
+
+def _preadv_into(preadv, fd, offset, buffer):
+    mv = memoryview(buffer).cast("B")
+    got = 0
+    while got < len(mv):
+        try:
+            n = preadv(fd, [mv[got:]], offset + got)
+        except InterruptedError:
+            continue
+        if n <= 0:
+            break
+        got += n
+    return got
+
+
+def _can_coalesce_read(width, counts, strides):
+    if (
+        not counts
+        or width <= 0
+        or any(c <= 0 for c in counts)
+        or any(s < 0 for s in strides)
+    ):
+        return None
+    total = width * prod(counts)
+    span = width + sum((c - 1) * s for c, s in zip(counts, strides))
+    if span <= _MAX_COALESCED_READ_SPAN and span <= total * _MAX_COALESCED_READ_RATIO:
+        return span
+    return None
+
+
+def _try_coalesced_read(tracer, fd, path, base, width, counts, strides, buffer):
+    span = _can_coalesce_read(width, counts, strides)
+    if span is None:
+        return False
+    raw = _POSIX_PREAD_ALL(fd, base, span)
+    if len(raw) != span:
+        return False
+    src = np.ndarray(
+        (*counts, width),
+        dtype=np.uint8,
+        buffer=memoryview(raw),
+        strides=(*strides, 1),
+    )
+    dst = np.frombuffer(buffer, dtype=np.uint8).reshape(*counts, width)
+    np.copyto(dst, src)
+    tracer._count("pread", width * prod(counts), prod(counts))
+    return True
 
 
 def _strided_offsets(base, counts, strides):
@@ -356,6 +411,18 @@ def _write_fd_tile(tracer, fd, rank, path, base, width, counts, strides, data):
 
 
 def _read_fd_tile(tracer, fd, rank, path, base, width, counts, strides, buffer):
+    preadv = getattr(os, "preadv", None)
+    if not counts and _pread_all is _POSIX_PREAD_ALL and preadv is not None:
+        got = _preadv_into(preadv, fd, base, buffer)
+        if tracer.record_events:
+            tracer._track(rank, "pread", path, base, got)
+        else:
+            tracer._count("pread", got, 1)
+        _check_read_size(path, base, width, got)
+        return
+    if counts and not tracer.record_events and _pread_all is _POSIX_PREAD_ALL:
+        if _try_coalesced_read(tracer, fd, path, base, width, counts, strides, buffer):
+            return
     event = tracer._track if tracer.record_events else None
     packed, operations = 0, 0
     try:

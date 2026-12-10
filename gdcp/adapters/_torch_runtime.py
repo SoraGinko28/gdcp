@@ -1,9 +1,10 @@
 """Shared PyTorch checkpoint preparation and dispatch."""
 
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
 from functools import cache, partial
+from math import prod
 from types import MappingProxyType
 from typing import TypeVar, cast
 
@@ -32,7 +33,7 @@ from gdtensor.builder import (
     ReshapedMesh,
 )
 from gdtensor.tag import WorldSize
-from gdtensor_conn._geometry import _mesh, naive_of, owned_intervals
+from gdtensor_conn._geometry import _mesh, naive_of, owned_axes, owned_intervals
 from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
 from .. import _hdfs, core, desc, hf
@@ -222,6 +223,59 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
         )
 
 
+class _LazyOwnership(Mapping[str, tuple[tuple[int, int], ...]]):
+    """Materialize global byte interval tuples only when callers index a key."""
+
+    def __init__(self, entries, rank: int):
+        self._entries = entries
+        self._rank = rank
+        self._cache: dict[str, tuple[tuple[int, int], ...]] = {}
+
+    def __getitem__(self, key: str) -> tuple[tuple[int, int], ...]:
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        named, width, _, nbytes = self._entries[key]
+        if nbytes == 0:
+            out: tuple[tuple[int, int], ...] = ()
+        else:
+            owned = owned_intervals(named, "compute", self._rank)
+            out = tuple((int(start) * width, int(end) * width) for start, end in owned)
+        self._cache[key] = out
+        return out
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+    def has_owned(self, key: str) -> bool:
+        return self._entries[key][3] > 0
+
+    def nbytes(self, key: str) -> int:
+        return self._entries[key][3]
+
+    def replica_key(self, key: str):
+        _, _, axes_key, nbytes = self._entries[key]
+        return nbytes, axes_key
+
+
+def _ownership_entry(named, rank):
+    axes = owned_axes(named, "compute", rank)
+    width = named.d_tensor.global_tensor_meta.itemsize
+    if axes is None or any(not runs for runs in axes):
+        return axes, None, 0
+    axes_key = tuple(tuple(runs) for runs in axes)
+    nbytes = (
+        prod(sum(stop - start for start, stop in runs) for runs in axes_key) * width
+    )
+    return axes, axes_key, nbytes
+
+
 def build_component(
     name,
     tensors,
@@ -250,31 +304,37 @@ def build_component(
     ]
     logical_shapes = {key: [] for key, tensor in tensors.items() if tensor.ndim == 0}
     tensors = dict(tensors)
-    ownership = {}
+    ownership_entries = {}
+    boxes = {}
     intervals = {}
     for named in entries:
         key = named.global_tensor_id
-        owned = owned_intervals(named, "compute", ctx.rank)
         tensor = tensors[key]
-        outside_mesh = (
-            global_inventory
-            and not len(owned)
-            and ctx.rank not in _mesh(named.d_tensor.mesh)
-        )
+        axes, axes_key, nbytes = _ownership_entry(named, ctx.rank)
+        width = named.d_tensor.global_tensor_meta.itemsize
+        ownership_entries[key] = (named, width, axes_key, nbytes)
+        outside_mesh = global_inventory and nbytes == 0 and axes is None
         if outside_mesh:
             tensors[key] = torch.empty((0,), dtype=tensor.dtype, device="meta")
-        if outside_mesh or needs_intervals(named, tensor):
-            intervals[key] = owned
-        width = named.d_tensor.global_tensor_meta.itemsize
-        ownership[key] = tuple(
-            (int(start) * width, int(end) * width) for start, end in owned
+        _add_accessor_mapping(
+            key,
+            named,
+            tensor,
+            axes,
+            nbytes,
+            outside_mesh,
+            needs_intervals,
+            ctx.rank,
+            boxes,
+            intervals,
         )
-    mapping = TorchAccessor(tensors, {}, intervals)
+    ownership = _LazyOwnership(ownership_entries, ctx.rank)
+    mapping = TorchAccessor(tensors, boxes, intervals)
     request = DataAccessorRequest(
         name,
         "load" if loading else "save",
         MappingProxyType(tensors),
-        MappingProxyType(ownership),
+        ownership,
         mapping.local_offset,
     )
     accessor = _prepare_accessor(request, mapping, data_accessor)
@@ -291,6 +351,37 @@ def build_component(
     return component
 
 
+def _add_accessor_mapping(
+    key,
+    named,
+    tensor,
+    axes,
+    nbytes,
+    outside_mesh,
+    needs_intervals,
+    rank,
+    boxes,
+    intervals,
+):
+    if outside_mesh:
+        intervals[key] = owned_intervals(named, "compute", rank)
+        return
+    if not needs_intervals(named, tensor):
+        return
+    if (
+        axes is not None
+        and nbytes > 0
+        and all(len(runs) == 1 for runs in axes)
+        and not isinstance(tensor, DTensor)
+    ):
+        shape = tuple(naive_of(named).global_tensor_meta.global_shape)
+        lo = tuple(runs[0][0] for runs in axes)
+        hi = tuple(runs[0][1] for runs in axes)
+        boxes[key] = (shape, lo, hi)
+        return
+    intervals[key] = owned_intervals(named, "compute", rank)
+
+
 def _prepare_accessor(request, mapping, factory):
     if factory is None:
         _require_readable_storage(request.tensors, request.ownership)
@@ -301,9 +392,14 @@ def _prepare_accessor(request, mapping, factory):
     return accessor
 
 
+def _has_owned(ownership, key):
+    checker = getattr(ownership, "has_owned", None)
+    return checker(key) if checker is not None else bool(ownership[key])
+
+
 def _require_readable_storage(tensors, ownership):
     for key, tensor in tensors.items():
-        if ownership[key] and tensor.device.type == "meta":
+        if _has_owned(ownership, key) and tensor.device.type == "meta":
             raise ValueError(
                 f"{key}: tensor has no readable storage; a data_accessor is required"
             )

@@ -18,22 +18,36 @@ def _local_tensor(tensor):
     )
 
 
+def _compute_spans(shape, lo, hi, width):
+    spans = []
+    for dim, (length, start, end) in enumerate(zip(shape, lo, hi, strict=True)):
+        if end - start != length:
+            stride = prod(shape[dim + 1 :]) * width
+            spans.append((length * stride, start * stride, (end - start) * stride))
+    return tuple(spans)
+
+
 def _shard_spans(tensor, box):
     """Byte stripes, outermost first, for a packed local rectangular shard."""
-    if box is None or tensor.ndim == 0:
+    if box is None:
+        return ()
+    if len(box) == 3:
+        shape, lo, hi = box
+        local = _local_tensor(tensor)
+        if (
+            prod(end - start for start, end in zip(lo, hi, strict=True))
+            != local.numel()
+        ):
+            raise ValueError("planned shard shape differs from the local tensor")
+        return _compute_spans(shape, lo, hi, local.element_size())
+    if tensor.ndim == 0:
         return ()
     lo, hi = box
-    shape = tensor.shape
     if tuple(end - start for start, end in zip(lo, hi, strict=True)) != tuple(
         tensor.to_local().shape
     ):
         raise ValueError("planned shard shape differs from the local DTensor")
-    spans = []
-    for dim, (length, start, end) in enumerate(zip(shape, lo, hi, strict=True)):
-        if end - start != length:
-            stride = prod(shape[dim + 1 :]) * tensor.element_size()
-            spans.append((length * stride, start * stride, (end - start) * stride))
-    return tuple(spans)
+    return _compute_spans(tensor.shape, lo, hi, tensor.element_size())
 
 
 def _local_offset(spans, offset, size):
@@ -163,7 +177,7 @@ class TorchAccessor(DTensorDataAccessor):
         self.intervals = intervals or {}
         self.spans = {
             key: _shard_spans(value, boxes[key])
-            if isinstance(value, DTensor) and key in boxes
+            if key in boxes and (isinstance(value, DTensor) or len(boxes[key]) == 3)
             else ()
             for key, value in tensors.items()
         }
@@ -223,15 +237,30 @@ class TorchAccessor(DTensorDataAccessor):
         this equals hashing every owned interval in order through
         ``read_to_buffer``, without one callback per interval.
         """
+        view = self._host_view(key, nbytes)
+        if view is None:
+            return False
+        digest.update(view)
+        return True
+
+    def packed_bytes(self, key, nbytes):
+        """Host uint8 memoryview of ``key`` for parallel hashing, or None."""
+        if (
+            type(self).packed_digest is not TorchAccessor.packed_digest
+            or "packed_digest" in self.__dict__
+        ):
+            return None
+        return self._host_view(key, nbytes)
+
+    def _host_view(self, key, nbytes):
         tensor = _local_tensor(self.tensors[key])
         if (
             tensor.device.type == "meta"
             or tensor.numel() * tensor.element_size() != nbytes
         ):
-            return False
+            return None
         host = tensor.contiguous().cpu().reshape(-1).view(torch.uint8)
-        digest.update(memoryview(host.numpy()))
-        return True
+        return memoryview(host.numpy())
 
     def local_offsets(self, key, offsets, size):
         """Vectorized ``local_offset`` for an int64 array of global offsets."""

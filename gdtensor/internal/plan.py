@@ -24,7 +24,7 @@ from typing import Dict, Iterable, List, Tuple
 import numpy as np
 
 from ._metadata import MetadataSnapshot
-from ._strided import COPY_BATCH_BYTES, Box, Tile, normalized_shape
+from ._strided import COPY_BATCH_BYTES, Tile, _strides, normalized_shape
 from .dtensor import (
     EMPTY,
     DTensorTable,
@@ -41,7 +41,7 @@ from .dtensor import (
     naive_of,
     named_of,
     nbytes_of,
-    owned_geometry,
+    owned_boxes,
     owned_intervals,
     participants_of,
 )
@@ -489,23 +489,22 @@ def _compatible_rows(view, rows):
     )
 
 
-def _compute_box(rank, order, nd, saving):
+def _compute_boxes(rank, order, nd, saving):
     designated = not saving or is_designated_writer(nd, rank, order)
     # Interpret ownership even for a non-writer, as the interval validator does.
-    box = owned_geometry(nd, "compute", rank)
-    if designated and box is not None and box.numel:
-        return box
-    return None
+    boxes = owned_boxes(nd, "compute", rank)
+    if boxes is None:
+        return None
+    return boxes if designated and boxes else ()
 
 
 def _needs_intervals(compute, storage, c_rows, s_rows):
     if not (_compatible_rows(compute, c_rows) and _compatible_rows(storage, s_rows)):
         return True
     # Interval callbacks retain their existing behavior when logical shapes
-    # have different physical axes, use StridedShard, or exceed the byte budget.
+    # have different physical axes, use storage StridedShard, or exceed the byte budget.
     return any(
         not 0 < itemsize_of(global_tensor_meta_of(nd)) <= COPY_BATCH_BYTES
-        or has_strided(nd)
         or has_strided(s_rows[tid][1])
         or naive_of(nd).global_tensor_meta.global_shape
         != naive_of(s_rows[tid][1]).global_tensor_meta.global_shape
@@ -513,22 +512,30 @@ def _needs_intervals(compute, storage, c_rows, s_rows):
     )
 
 
+def _fallback_legacy(rank, compute_view, storage_view, saving):
+    planner = d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
+    legacy = must_ok(planner(rank, compute_view, storage_view))
+    return _CopyPlan(payload_index_of(storage_view), legacy=legacy)
+
+
 def _plan_compact(rank, compute_view, storage_view, saving):
     _check_tensor_ids(compute_view, storage_view)
     c_rows = _tensor_rows(compute_view.d_tensor_table)
     s_rows = _tensor_rows(storage_view.d_tensor_table)
     if _needs_intervals(compute_view, storage_view, c_rows, s_rows):
-        planner = (
-            d_tensors_view_rank_save_plan if saving else d_tensors_view_rank_load_plan
-        )
-        legacy = must_ok(planner(rank, compute_view, storage_view))
-        return _CopyPlan(payload_index_of(storage_view), legacy=legacy)
+        return _fallback_legacy(rank, compute_view, storage_view, saving)
     _check_same_tensors(compute_view, storage_view, c_rows, s_rows)
-    plan = _CopyPlan(payload_index_of(storage_view))
+    planned = []
     for tid in compute_view.tensor_ids:
         order, nd = c_rows[tid]
-        box = _compute_box(rank, order, nd, saving)
-        if box is not None:
+        boxes = _compute_boxes(rank, order, nd, saving)
+        if boxes is None:
+            return _fallback_legacy(rank, compute_view, storage_view, saving)
+        if boxes:
+            planned.append((tid, boxes))
+    plan = _CopyPlan(payload_index_of(storage_view))
+    for tid, boxes in planned:
+        for box in boxes:
             positions = _slot_positions(plan.index, rank, tid, box)
             _plan_rectangular(plan, tid, box, positions, saving)
     return plan
@@ -547,41 +554,72 @@ def _validate_tiles(rank, compute_view, plan, saving):
     for copy in plan.transfers:
         copies.setdefault(copy.pos.tensor_id, []).append(copy)
     for tid, (order, nd) in _tensor_rows(compute_view.d_tensor_table).items():
-        box = _compute_box(rank, order, nd, saving)
-        if box is None:
+        boxes = _compute_boxes(rank, order, nd, saving)
+        if boxes is None:
+            raise check_failed(
+                CHECK, f"compute {tid}: non-compact strided ownership in tile plan"
+            )
+        if not boxes:
             continue
-        positions = _slot_positions(plan.index, rank, tid, box)
         _validate_tensor_tiles(
-            plan.index, box, positions, copies.pop(tid, ()), tid, saving
+            plan.index, rank, boxes, copies.pop(tid, ()), tid, saving
         )
     if copies:
         raise check_failed(CHECK, f"compute tile on unowned tensor {sorted(copies)}")
 
 
-def _validate_tensor_tiles(index, box: Box, positions, copies, tid, saving):
+def _allowed_tensor_tiles(index, rank, tid, boxes):
+    allowed = {}
+    for box in boxes:
+        positions = _slot_positions(index, rank, tid, box)
+        for pos, path, slot, piece in _intersections(index, box, positions):
+            allowed.setdefault(pos, []).append((path, slot, piece))
+    return allowed
+
+
+def _match_candidate(candidates, compute_base):
+    g_strides = _strides(candidates[0][2].shape, candidates[0][1].itemsize)
+    for item in candidates:
+        piece = item[2]
+        if sum(a * step for a, step in zip(piece.lo, g_strides)) == compute_base:
+            return item
+    return candidates[0]
+
+
+def _check_slot_tile_bounds(index, path, slot, copy):
+    limit = min(
+        slot.contiguous_payload_offset + slot.nbytes,
+        index.files[path].payload_size,
+    )
+    if copy.storage.base < slot.contiguous_payload_offset or copy.storage.end > limit:
+        raise check_failed(CHECK, f"storage {path}: tile outside its payload slot")
+
+
+def _drop_saved_tile(allowed, pos, item):
+    candidates = allowed[pos]
+    candidates.remove(item)
+    if not candidates:
+        del allowed[pos]
+
+
+def _validate_tensor_tiles(index, rank, boxes, copies, tid, saving):
     # Shard placements recursively partition axis runs. Rectangular slots
     # therefore have disjoint boxes, except identical boxes from replication.
     # Each canonical intersection fits its own packed slot, and index slots
     # partition each file payload by construction.
-    allowed = {
-        pos: (path, slot, piece)
-        for pos, path, slot, piece in _intersections(index, box, positions)
-    }
+    allowed = _allowed_tensor_tiles(index, rank, tid, boxes)
     seen, covered = set(), 0
     for copy in copies:
-        hit = allowed.get(copy.pos)
-        if hit is None:
+        candidates = allowed.get(copy.pos)
+        if not candidates:
             raise check_failed(CHECK, f"compute {tid}: unexpected or overlapping tile")
-        path, slot, piece = hit
-        limit = min(
-            slot.contiguous_payload_offset + slot.nbytes,
-            index.files[path].payload_size,
+        item = (
+            candidates[0]
+            if len(candidates) == 1
+            else _match_candidate(candidates, copy.compute.base)
         )
-        if (
-            copy.storage.base < slot.contiguous_payload_offset
-            or copy.storage.end > limit
-        ):
-            raise check_failed(CHECK, f"storage {path}: tile outside its payload slot")
+        path, slot, piece = item
+        _check_slot_tile_bounds(index, path, slot, copy)
         if copy != _tile_copy(copy.pos, path, slot, piece):
             raise check_failed(
                 CHECK, f"compute {tid}: tile differs from owned intersection"
@@ -593,12 +631,13 @@ def _validate_tensor_tiles(index, box: Box, positions, copies, tid, saving):
                 f"compute {tid}: overlap {first_row} / {first_row} from replicated storage",
             )
         if saving:
-            del allowed[copy.pos]
+            _drop_saved_tile(allowed, copy.pos, item)
         seen.add(piece)
         covered += piece.numel
-    if (saving and allowed) or covered != box.numel:
+    expected = sum(box.numel for box in boxes)
+    if (saving and allowed) or covered != expected:
         raise check_failed(
-            CHECK, f"compute {tid}: plan covers {covered} of {box.numel} elements"
+            CHECK, f"compute {tid}: plan covers {covered} of {expected} elements"
         )
 
 
