@@ -225,10 +225,10 @@ def _compute_view(component, tensor_ids=None):
     return ComputeDTensorsView(tensor_ids, table, component.accessor)
 
 
-def _save_compute_view(component, framework, ctx, agreement):
+def _save_compute_view(component, balance_writers, ctx):
     compute = _compute_view(component)
     _require(compute.check_constraints())
-    if framework == "megatron" and not (agreement and agreement.single_writer):
+    if balance_writers:
         projected = balanced_save_view(compute, ctx.world_size)
         if projected is not compute:
             _require(projected.check_constraints())
@@ -242,7 +242,7 @@ def _prepare_save(path, state, agreement, policy, backend):
     backend = SafeTensorsBackend() if backend is None else backend
     prepared = []
     for component in state.components:
-        compute = _save_compute_view(component, state.framework, ctx, agreement)
+        compute = _save_compute_view(component, agreement.balance_writers, ctx)
         table, layout = policy.plan(component, ctx.world_size)
         agreement.observe()
         storage = backend.open(
@@ -618,8 +618,9 @@ def _prepare_save_agreement(path, state, ctx, format_options):
     (snapshot, _, _), fields = _save_request(
         path, ctx, components, rank_state, format_options
     )
-    fields["ordered tensor schema"] = _tensor_schema(state)
-    return (snapshot, rank_state, components), fields
+    agreement = _SaveAgreement(path, state, ctx, snapshot, rank_state, components)
+    fields.update(agreement.writer_fields())
+    return agreement, fields
 
 
 def _validate_rank_state_inventory(path, inventory):
@@ -633,6 +634,7 @@ class _SaveAgreement:
             isinstance(_hdfs.checkpoint_path(path), _hdfs.HdfsPath)
             and ctx.world_size > 1
         )
+        self.balance_writers = state.framework == "megatron" and not self.single_writer
         self.state = state
         self.context = context
         self.ctx = ctx
@@ -641,6 +643,12 @@ class _SaveAgreement:
         self.configuration_changed = False
         self.keys_changed = False
         self.components_changed = False
+
+    def writer_fields(self):
+        return {
+            "balanced writer policy": self.balance_writers,
+            "ordered tensor schema": _tensor_schema(self.state),
+        }
 
     def check_file_writers(self, compute, storage):
         if not self.single_writer:
@@ -698,14 +706,9 @@ class _SaveAgreement:
 
 
 def _agree_save(path, state, context, format_options):
-    agreed = _agree(
+    return _agree(
         context, lambda: _prepare_save_agreement(path, state, context, format_options)
     )
-    if type(agreed) is Err:
-        return agreed
-    assert agreed.value is not None
-    ctx, rank_state, components = agreed.value
-    return Ok(_SaveAgreement(path, state, context, ctx, rank_state, components))
 
 
 def _transactional_save(path, agreement, action):

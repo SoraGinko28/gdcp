@@ -400,6 +400,7 @@ def save_checkpoint(
     def options():
         return {
             **_save_agreement_options(route, max_shard_size, hf_dtype),
+            "framework": framework,
             "custom data accessor": data_accessor is not None,
             "allow_divergent_model_replicas": allow_divergent_model_replicas,
         }
@@ -462,10 +463,7 @@ def save_checkpoint(
         _unwrap(
             core._agree(
                 snapshot,
-                lambda: (
-                    None,
-                    {"ordered tensor schema": core._tensor_schema(agreement.state)},
-                ),
+                lambda: (None, agreement.writer_fields()),
             )
         )
     if route == "safetensors":

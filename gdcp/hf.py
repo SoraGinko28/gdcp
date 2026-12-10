@@ -452,7 +452,10 @@ def _save_prepare(path, state, ctx, max_shard_size, *, agreement=None):
             )
     table, _layout = PerRankPolicy().plan(combined, ctx.world_size)
     combined, table = _group_storage_rows(combined, table)
-    compute = core._save_compute_view(combined, state.framework, ctx, agreement)
+    balance_writers = (
+        agreement.balance_writers if agreement else state.framework == "megatron"
+    )
+    compute = core._save_compute_view(combined, balance_writers, ctx)
     assignment = _file_assignment(table, max_shard_size)
     layout = build_layout(
         table,
