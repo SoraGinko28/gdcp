@@ -2952,3 +2952,16 @@ def test_large_replica_snapshot_streams_packed_noncontiguous_bytes(monkeypatch):
     snapshots.close()
     assert snapshots.spool is None
     assert snapshots.digests["x"] == sha256(expected).digest()
+
+
+def test_megatron_optimizer_shard_digest_handles_singleton_nonunit_stride():
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from gdcp.adapters._megatron_optimizer import _shard_digest
+
+    storage = torch.tensor([3.0, 5.0, 7.0], dtype=torch.float32)
+    moment = storage.as_strided((1, 1), (2, 2), 1)
+    expected = sha256(
+        torch.tensor([5.0], dtype=torch.float32).view(torch.uint8).numpy()
+    ).digest()
+    assert _shard_digest(moment) == expected

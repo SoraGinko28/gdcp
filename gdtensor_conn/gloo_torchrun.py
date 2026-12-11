@@ -26,7 +26,7 @@ def main() -> None:
         _check(coordinator.agree_digest(bytes(range(8))), "equal digests disagreed")
         if world_size > 1:
             _check(
-                not coordinator.agree_digest(bytes([rank]) + bytes(7)),
+                not coordinator.agree_digest(rank.to_bytes(4, "big") + bytes(4)),
                 "distinct digests agreed",
             )
         for failed_rank in range(world_size):

@@ -4,9 +4,10 @@ from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from hashlib import sha256
-from tempfile import TemporaryFile
 from itertools import accumulate
 from math import prod
+import sys
+from tempfile import TemporaryFile
 
 import numpy as np
 import torch
@@ -140,6 +141,25 @@ def affine_strides(local, counts):
 
 
 _MAX_PINNED_STAGING_BYTES = 256 << 20
+
+
+def _wait_slot(slot):
+    try:
+        slot.wait()
+        return None
+    except BaseException as exc:
+        return exc
+
+
+def _drain_pinned(slots):
+    retained = []
+    first_error = None
+    for slot in slots or ():
+        err = _wait_slot(slot)
+        if err is not None:
+            retained.append(slot)
+            first_error = first_error or err
+    return tuple(retained) or None, first_error
 
 
 class _PinnedSlot:
@@ -445,15 +465,20 @@ class TorchAccessor(DTensorDataAccessor):
         finally:
             self._gdcp_abort()
 
-    def _gdcp_abort(self):
-        # On short reads the active tensor can be incomplete. Only previously
-        # enqueued uploads are drained; the partial host buffer is discarded.
-        for slot in self._pinned or ():
-            slot.wait()
-        self._pinned = None
+    def _drain_slots(self):
+        self._pinned, error = _drain_pinned(self._pinned)
         self._next_slot = 0
         self._finished.clear()
         self._reset_active()
+        return error
+
+    def _gdcp_abort(self):
+        # On short reads the active tensor can be incomplete. Drain every
+        # previously enqueued upload, keep any unconfirmed slot alive, and
+        # do not mask an in-flight exception during abort cleanup.
+        error = self._drain_slots()
+        if error is not None and sys.exc_info()[0] is None:
+            raise error
 
     def _stage(self, key, mode):
         if key == self._key and mode != self._mode:

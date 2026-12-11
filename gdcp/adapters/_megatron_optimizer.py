@@ -2860,7 +2860,7 @@ def _shard_digest(tensor):
     width = max(1, _WINDOW_BUDGET // tensor.element_size())
     for start in range(0, flat.numel(), width):
         host = flat[start : start + width].to("cpu")
-        digest.update(host.view(torch.uint8).numpy())
+        digest.update(_flat_bytes(host).numpy())
     return digest.digest()
 
 

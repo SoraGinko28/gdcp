@@ -1886,3 +1886,67 @@ def test_oversize_and_strided_uploads_use_synchronous_fallback(dma):
     assert tensors["big"].data.tolist() == list(range(16))
     assert base[::2].tolist() == list(range(8)) and not base[1::2].any()
     assert not allocations and not stream.waits
+
+
+def test_abort_and_finish_drain_remaining_slot_when_first_fence_fails(dma, monkeypatch):
+    stream, _ = dma
+    a, b = [
+        _SimulatedCudaTensor(torch.zeros(8, dtype=torch.uint8), stream)
+        for _ in range(2)
+    ]
+    accessor = TorchAccessor({"a": a, "b": b}, {})
+    _write(accessor, "a", 0, b"11111111")
+    _write(accessor, "b", 0, b"22222222")
+    accessor._release()
+    assert accessor._pinned is not None
+    slot0, slot1 = accessor._pinned
+    assert slot0.pending is not None and slot1.pending is not None
+    orig_sync = slot0.pending.synchronize
+
+    def fail_first():
+        orig_sync()
+        raise RuntimeError("slot0 sync failed")
+
+    monkeypatch.setattr(slot0.pending, "synchronize", fail_first)
+    with pytest.raises(OSError, match="io boom"):
+        try:
+            raise OSError("io boom")
+        except OSError:
+            accessor._gdcp_abort()
+            raise
+    assert len(stream.waits) == 2
+    assert accessor._pinned == (slot0,)
+    assert slot0.buffer is not None and slot0.target is a
+    assert slot1.pending is None and slot1.target is None
+    with pytest.raises(RuntimeError, match="slot0 sync failed"):
+        accessor.finish()
+    assert accessor._pinned == (slot0,)
+    assert bytes(b.data.tolist()) == b"22222222"
+
+
+def test_finish_drains_remaining_slot_when_first_fence_fails(dma, monkeypatch):
+    stream, _ = dma
+    a, b = [
+        _SimulatedCudaTensor(torch.zeros(8, dtype=torch.uint8), stream)
+        for _ in range(2)
+    ]
+    accessor = TorchAccessor({"a": a, "b": b}, {})
+    _write(accessor, "a", 0, b"11111111")
+    _write(accessor, "b", 0, b"22222222")
+    assert accessor._pinned is not None
+    slot0, slot1 = accessor._pinned
+    assert slot0.pending is not None
+    orig_sync = slot0.pending.synchronize
+
+    def fail_first():
+        orig_sync()
+        raise RuntimeError("slot0 sync failed")
+
+    monkeypatch.setattr(slot0.pending, "synchronize", fail_first)
+    with pytest.raises(RuntimeError, match="slot0 sync failed"):
+        accessor.finish()
+    assert len(stream.waits) == 2
+    assert accessor._pinned == (slot0,)
+    assert slot0.buffer is not None and slot0.target is a
+    assert slot1.pending is None and slot1.target is None
+    assert bytes(b.data.tolist()) == b"22222222"
