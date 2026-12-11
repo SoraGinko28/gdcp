@@ -288,3 +288,22 @@ def test_extra_only_core_roundtrip(tmp_path):
     assert inspected.value.storage_view == {}
     assert inspected.value.rank_state["extra_state"]["ranks"] == [0, 1]
     assert not list(tmp_path.rglob("*.safetensors"))
+
+
+@pytest.mark.parametrize("megatron_rank", [0, 1])
+def test_save_agrees_on_writer_policy_before_io(tmp_path, monkeypatch, megatron_rank):
+    import gdcp
+
+    source = numpy_checkpoint(2, initialized=True)
+    rows = {nd.global_tensor_id: nd for nd in source.table.named_d_tensors}
+    source.table.named_d_tensors[:] = [rows["step"], rows["buffer"]]
+    for replica in source.fabrics["model"].buffers.values():
+        assert replica["step"].view(np.float32).tolist() == [600]
+        assert replica["buffer"].view(np.int64).tolist() == [500, 501, 502, 503]
+    source.states[megatron_rank].framework = "megatron"
+    monkeypatch.setattr(
+        core, "_transactional_save", lambda *a: pytest.fail("began I/O")
+    )
+    results = collective(gdcp.save, tmp_path / "ckpt", source)
+    assert all(type(r) is gb.Err and "writer policy" in r.value.msg for r in results)
+    assert not list(tmp_path.iterdir())

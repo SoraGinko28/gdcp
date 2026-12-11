@@ -831,7 +831,9 @@ def run_meta(root, groups):
             )
         factory, requests = _meta_provider(reference)
         with patch.object(
-            adapter, "all_to_all_single", side_effect=AssertionError("meta exchange")
+            adapter.dist,
+            "all_to_all_single",
+            side_effect=AssertionError("meta exchange"),
         ):
             MegatronCheckpointer.save(
                 path, state, checkpoint_format=fmt, data_accessor=factory
@@ -1101,8 +1103,10 @@ def _storage_fault(root, path, fmt, groups, *, loading, ranged):
         file = self.index.files[file_path]
         index = bisect_right(file.starts, start) - 1
         key = file.slots[index].pos.tensor_id
-        selected = (
-            get_rank() == 0 and key.removeprefix("optimizer.") == "state.row.main_param"
+        # Fault after one successful optimizer transfer even when an entire
+        # column shard now fits into a single tile.
+        selected = get_rank() == 0 and key.removeprefix("optimizer.").startswith(
+            "state."
         )
         hits += int(selected)
         if selected and hits == fire_at:

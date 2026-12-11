@@ -954,10 +954,10 @@ def test_incomplete_load_rejected_before_staging_writeback():
     "backend", ["gloo", "cuda:nccl,cpu:gloo", "cpu:gloo,cuda:nccl"]
 )
 def test_context_accepts_cpu_gloo_in_composite_group(monkeypatch, backend):
-    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
-    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: backend)
-    monkeypatch.setattr(_torch_runtime, "get_rank", lambda group=None: 1)
-    monkeypatch.setattr(_torch_runtime, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(_torch_runtime.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime.dist, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(_torch_runtime.dist, "get_rank", lambda group=None: 1)
+    monkeypatch.setattr(_torch_runtime.dist, "get_world_size", lambda group=None: 4)
     ctx = _torch_runtime._context()
     assert (ctx.rank, ctx.world_size) == (1, 4)
     assert isinstance(ctx.coordinator, GlooCoordinator)
@@ -966,12 +966,12 @@ def test_context_accepts_cpu_gloo_in_composite_group(monkeypatch, backend):
 @pytest.mark.parametrize("backend", ["nccl", "cuda:nccl"])
 @pytest.mark.parametrize("bound_device", [None, torch.device("cuda:2")])
 def test_context_accepts_cuda_nccl(monkeypatch, backend, bound_device):
-    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
-    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: backend)
-    monkeypatch.setattr(_torch_runtime, "get_rank", lambda group=None: 5)
-    monkeypatch.setattr(_torch_runtime, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(_torch_runtime.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime.dist, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(_torch_runtime.dist, "get_rank", lambda group=None: 5)
+    monkeypatch.setattr(_torch_runtime.dist, "get_world_size", lambda group=None: 8)
     monkeypatch.setattr(
-        _torch_runtime,
+        _torch_runtime.dist,
         "group",
         SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=bound_device)),
     )
@@ -982,8 +982,8 @@ def test_context_accepts_cuda_nccl(monkeypatch, backend, bound_device):
 
 
 def test_context_rejects_unsupported_backend(monkeypatch):
-    monkeypatch.setattr(_torch_runtime, "is_initialized", lambda: True)
-    monkeypatch.setattr(_torch_runtime, "get_backend", lambda group=None: "mpi")
+    monkeypatch.setattr(_torch_runtime.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(_torch_runtime.dist, "get_backend", lambda group=None: "mpi")
     with pytest.raises(NotImplementedError, match="CPU Gloo or CUDA NCCL"):
         _torch_runtime._context()
 

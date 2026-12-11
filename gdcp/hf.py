@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from types import SimpleNamespace
 
-from gdtensor.access import DTensorDataAccessor
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to, _strided_method
 from gdtensor.builder import (
     DTensorTable,
     Err,
@@ -164,12 +164,15 @@ class _CombinedAccessor(DTensorDataAccessor):
         if self._observe is not None:
             self._observe()
 
-    def _call(self, method, rng, callback):
-        accessor, key = self.routes[rng.global_tensor_id]
+    def _activate(self, accessor):
         if self._active is not accessor:
             self._pause_active()
             self._active = accessor
         self._finished = False
+
+    def _call(self, method, rng, callback):
+        accessor, key = self.routes[rng.global_tensor_id]
+        self._activate(accessor)
         return getattr(accessor, method)(replace(rng, global_tensor_id=key), callback)
 
     def read_to_buffer(self, global_range, read_to_buffer):
@@ -178,6 +181,23 @@ class _CombinedAccessor(DTensorDataAccessor):
     def write_from_buffer(self, global_range, write_from_buffer):
         self._writing = True
         return self._call("write_from_buffer", global_range, write_from_buffer)
+
+    def _tile(self, combined_key, fast, standard, args):
+        accessor, key = self.routes[combined_key]
+        method = _strided_method(accessor, fast, standard)
+        if method is None:
+            return NotImplemented
+        self._activate(accessor)
+        return method(key, *args)
+
+    @_bind_strided_to(read_to_buffer)
+    def _read_strided_to_buffer(self, key, *args):
+        return self._tile(key, "_read_strided_to_buffer", "read_to_buffer", args)
+
+    @_bind_strided_to(write_from_buffer)
+    def _write_strided_from_buffer(self, key, *args):
+        self._writing = True
+        return self._tile(key, "_write_strided_from_buffer", "write_from_buffer", args)
 
     def _gdcp_needs_arm(self):
         return any(hasattr(accessor, "_gdcp_arm") for accessor in self._children)
@@ -432,8 +452,10 @@ def _save_prepare(path, state, ctx, max_shard_size, *, agreement=None):
             )
     table, _layout = PerRankPolicy().plan(combined, ctx.world_size)
     combined, table = _group_storage_rows(combined, table)
-    compute = core._compute_view(combined)
-    core._require(compute.check_constraints())
+    balance_writers = (
+        agreement.balance_writers if agreement else state.framework == "megatron"
+    )
+    compute = core._save_compute_view(combined, balance_writers, ctx)
     assignment = _file_assignment(table, max_shard_size)
     layout = build_layout(
         table,
