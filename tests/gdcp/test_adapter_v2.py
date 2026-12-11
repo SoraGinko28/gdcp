@@ -1741,3 +1741,148 @@ def test_hf_weights_only_export_loads_tied_model_without_alias_sidecar(mesh, tmp
     FSDP2Checkpointer.load(tmp_path, {"model": target})
     assert _values(target) == _values(source)
     assert target.alias is target.a
+
+
+class _SimulatedCudaTensor:
+    device = SimpleNamespace(type="cuda")
+    is_meta = False
+
+    def __init__(self, data, stream):
+        self.data, self.stream = data, stream
+        self.shape, self.dtype = data.shape, data.dtype
+
+    def detach(self):
+        return self
+
+    def is_contiguous(self):
+        return self.data.is_contiguous()
+
+    def element_size(self):
+        return self.data.element_size()
+
+    def numel(self):
+        return self.data.numel()
+
+    def data_ptr(self):
+        return self.data.data_ptr()
+
+    def copy_(self, host, *, non_blocking=False):
+        if non_blocking:
+            self.stream.queued.append((self.data, host))
+        else:
+            self.data.copy_(host)
+
+
+class _FakeStream:
+    def __init__(self):
+        self.queued = []
+        self.waits = []
+
+    def synchronize(self):
+        self.waits.append("stream")
+        for dst, host in self.queued:
+            dst.copy_(host)
+        self.queued.clear()
+
+
+class _FakeEvent:
+    def record(self, stream):
+        self.stream = stream
+        self.copy = stream.queued.pop()
+
+    def synchronize(self):
+        dst, host = self.copy
+        self.stream.waits.append(host.data_ptr())
+        dst.copy_(host)
+
+
+@pytest.fixture
+def dma(monkeypatch):
+    stream = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    original = torch.empty
+    allocations = []
+
+    def allocate(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            allocations.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(torch_access, "_MAX_PINNED_STAGING_BYTES", 16)
+    return stream, allocations
+
+
+def test_ping_pong_stages_wait_only_before_reuse_and_finish(dma):
+    stream, allocations = dma
+    tensors = {
+        key: _SimulatedCudaTensor(torch.zeros(8, dtype=torch.uint8), stream)
+        for key in "abcd"
+    }
+    accessor = TorchAccessor(tensors, {})
+    pointers = []
+    for index, key in enumerate(tensors):
+        _write(accessor, key, 0, bytes([index + 1]) * 8)
+        assert accessor._host is not None
+        pointers.append(accessor._host.data_ptr())
+        assert stream.waits == pointers[: max(0, index - 1)]
+    assert pointers[0] != pointers[1] and pointers[:2] == pointers[2:]
+    assert allocations == [8, 8]
+    assert tensors["c"].data.tolist() == [0] * 8
+    accessor.finish()
+    assert stream.waits == pointers and accessor._pinned is None
+    assert [v.data.tolist() for v in tensors.values()] == [[i] * 8 for i in range(1, 5)]
+
+
+@pytest.mark.parametrize("end", ["finish", "abort"])
+def test_partial_read_drains_prior_upload_and_discards_partial(dma, end):
+    stream, _ = dma
+    a, b = [
+        _SimulatedCudaTensor(torch.zeros(8, dtype=torch.uint8), stream)
+        for _ in range(2)
+    ]
+    accessor = TorchAccessor({"a": a, "b": b}, {})
+    _write(accessor, "a", 0, b"abcdefgh")
+    _write(accessor, "b", 0, b"xy")
+    assert not stream.waits
+    if end == "finish":
+        with pytest.raises(ValueError, match="incomplete"):
+            accessor.finish()
+    else:
+        accessor._gdcp_abort()
+    assert accessor._pinned is None and len(stream.waits) == 1
+    assert bytes(a.data.tolist()) == b"abcdefgh"
+    assert not b.data.any()
+
+
+def test_event_record_failure_fences_stream_before_free(dma, monkeypatch):
+    stream, _ = dma
+    value = _SimulatedCudaTensor(torch.zeros(8, dtype=torch.uint8), stream)
+    accessor = TorchAccessor({"a": value}, {})
+
+    def fail(_event, _stream):
+        raise RuntimeError("record failed")
+
+    monkeypatch.setattr(_FakeEvent, "record", fail)
+    _write(accessor, "a", 0, b"abcdefgh")
+    with pytest.raises(RuntimeError, match="record failed"):
+        accessor.finish()
+    assert stream.waits == ["stream"] and accessor._pinned is None
+    assert bytes(value.data.tolist()) == b"abcdefgh"
+
+
+def test_oversize_and_strided_uploads_use_synchronous_fallback(dma):
+    stream, allocations = dma
+    base = torch.zeros(16, dtype=torch.uint8)
+    tensors = {
+        "big": _SimulatedCudaTensor(base.clone(), stream),
+        "stride": _SimulatedCudaTensor(base[::2], stream),
+    }
+    accessor = TorchAccessor(tensors, {})
+    _write(accessor, "big", 0, bytes(range(16)))
+    _write(accessor, "stride", 0, bytes(range(8)))
+    accessor.finish()
+    assert tensors["big"].data.tolist() == list(range(16))
+    assert base[::2].tolist() == list(range(8)) and not base[1::2].any()
+    assert not allocations and not stream.waits

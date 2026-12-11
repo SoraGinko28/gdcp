@@ -64,10 +64,12 @@ def _local_offset(spans, offset, size):
     return offset
 
 
-def _finish_write(key, tensor, host, written):
+def _finish_write(key, tensor, host, written, slot=None):
     if written != tensor.numel() * tensor.element_size():
         raise ValueError(f"{key}: incomplete local tensor load")
-    if host.data_ptr() != tensor.data_ptr():
+    if slot is not None:
+        slot.upload(tensor, host)
+    elif host.data_ptr() != tensor.data_ptr():
         with torch.no_grad():
             tensor.copy_(host)
 
@@ -140,11 +142,39 @@ def affine_strides(local, counts):
 _MAX_PINNED_STAGING_BYTES = 256 << 20
 
 
-def _sync_pinned_write(tensor, host):
-    if tensor is None or tensor.device.type != "cuda":
-        return
-    if host is not None and host.is_pinned():
-        torch.cuda.current_stream(tensor.device).synchronize()
+class _PinnedSlot:
+    """Keep both DMA endpoints alive until this particular upload completes."""
+
+    def __init__(self):
+        self.buffer = None
+        self.pending = None
+        self.target = None
+
+    def wait(self):
+        if self.pending is not None:
+            self.pending.synchronize()
+            self.pending = self.target = None
+
+    def view(self, tensor, nbytes):
+        self.wait()
+        if self.buffer is None or self.buffer.numel() < nbytes:
+            # Release the old allocation before growing within the slot budget.
+            self.buffer = None
+            self.buffer = torch.empty(
+                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+        return self.buffer[:nbytes].view(tensor.dtype).view(tensor.shape)
+
+    def upload(self, tensor, host):
+        stream = torch.cuda.current_stream(tensor.device)
+        event = torch.cuda.Event()
+        # If enqueue or record raises after CUDA accepted any work, cleanup
+        # still has the stream to fence before releasing either endpoint.
+        self.pending, self.target = stream, tensor
+        with torch.no_grad():
+            tensor.copy_(host, non_blocking=True)
+        event.record(stream)
+        self.pending = event
 
 
 def _stage_host(tensor, mode, pinned_view):
@@ -348,13 +378,7 @@ def _copy_bytes(view, packed, loading):
 
 
 class TorchAccessor(DTensorDataAccessor):
-    """Stage at most one local tensor, independent of its number of I/O ranges.
-
-    GDTensor's rank plans visit each compute tensor consecutively. On save we
-    take one host snapshot; on load a fresh host buffer receives all ranges and
-    is copied back once. ``finish`` ends that operation and releases the final
-    staging buffer. CPU contiguous tensors need no staging allocation at all.
-    """
+    """Stage consecutive tensor ranges, overlapping pinned uploads with the next read."""
 
     def __init__(self, tensors, boxes, intervals=None):
         self.tensors = tensors
@@ -380,35 +404,56 @@ class TorchAccessor(DTensorDataAccessor):
         self._written = 0
         self._finished = set()
         self.replica_snapshots: ReplicaSnapshots | None = None
-        self._pinned = None
+        self._pinned: tuple[_PinnedSlot, _PinnedSlot] | None = None
+        self._next_slot = 0
+        self._slot = None
 
     def _pinned_view(self, tensor):
         nbytes = tensor.numel() * tensor.element_size()
-        if nbytes == 0 or nbytes > _MAX_PINNED_STAGING_BYTES:
+        if (
+            tensor.device.type != "cuda"
+            or not tensor.is_contiguous()
+            or not 0 < nbytes <= _MAX_PINNED_STAGING_BYTES // 2
+        ):
             return None
-        if self._pinned is None or self._pinned.numel() < nbytes:
-            self._pinned = torch.empty(
-                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
-            )
-        return self._pinned[:nbytes].view(tensor.dtype).view(tensor.shape)
+        if self._pinned is None:
+            self._pinned = _PinnedSlot(), _PinnedSlot()
+        self._slot = self._pinned[self._next_slot]
+        self._next_slot ^= 1
+        return self._slot.view(tensor, nbytes)
 
     def _release(self):
         if self._key is None:
             return
         if self._mode == "write" and self._written:
-            _finish_write(self._key, self._tensor, self._host, self._written)
-            _sync_pinned_write(self._tensor, self._host)
+            _finish_write(
+                self._key, self._tensor, self._host, self._written, self._slot
+            )
         if self.replica_snapshots is not None:
             self.replica_snapshots.release()
         self._finished.add(self._key)
-        self._key = self._tensor = self._host = self._mode = None
+        self._reset_active()
+
+    def _reset_active(self):
+        self._key = self._tensor = self._host = self._mode = self._slot = None
         self._written = 0
 
     def finish(self):
-        """Finish a successful operation and release its last staging tensor."""
-        self._release()
-        self._finished.clear()
+        """Flush the last complete tensor and wait for every outstanding upload."""
+        try:
+            self._release()
+        finally:
+            self._gdcp_abort()
+
+    def _gdcp_abort(self):
+        # On short reads the active tensor can be incomplete. Only previously
+        # enqueued uploads are drained; the partial host buffer is discarded.
+        for slot in self._pinned or ():
+            slot.wait()
         self._pinned = None
+        self._next_slot = 0
+        self._finished.clear()
+        self._reset_active()
 
     def _stage(self, key, mode):
         if key == self._key and mode != self._mode:

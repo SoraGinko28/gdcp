@@ -2011,6 +2011,7 @@ class _ModelReplicaGate:
 
     def _report(self):
         self.component.accessor.finish()
+        self.snapshots.release()
         report = {}
         for _, key, owner, tensor in self.candidates:
             self._finish_digest(key, tensor)
