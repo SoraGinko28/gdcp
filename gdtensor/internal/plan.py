@@ -29,7 +29,6 @@ from ._strided import COPY_BATCH_BYTES, Tile, _strides, normalized_shape
 from .dtensor import (
     EMPTY,
     DTensorTable,
-    ReshapedDTensor,
     _TensorIndex,
     global_tensor_meta_of,
     has_strided,
@@ -511,8 +510,6 @@ def _compute_boxes(rank, order, nd, saving):
 def _needs_intervals(nd, stored):
     return (
         not 0 < itemsize_of(global_tensor_meta_of(nd)) <= COPY_BATCH_BYTES
-        or isinstance(nd.d_tensor, ReshapedDTensor)
-        or isinstance(stored.d_tensor, ReshapedDTensor)
         or has_strided(stored)
         or naive_of(nd).global_tensor_meta.global_shape
         != naive_of(stored).global_tensor_meta.global_shape

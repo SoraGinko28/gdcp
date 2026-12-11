@@ -142,14 +142,37 @@ def _envelope(shape, dtype):
 
 def _payload_record(stream):
     with zipfile.ZipFile(cast(IO[bytes], stream)) as archive:
-        records = [entry for entry in archive.infolist() if "/data/" in entry.filename]
+        entries = archive.infolist()
+        records = [entry for entry in entries if "/data/" in entry.filename]
+        directory = archive.start_dir
     if len(records) != 1 or records[0].compress_type != zipfile.ZIP_STORED:
         raise ValueError("DCP tensor record must have one uncompressed storage")
     entry = records[0]
+    limit = min(
+        (e.header_offset for e in entries if e.header_offset > entry.header_offset),
+        default=directory,
+    )
     stream.seek(entry.header_offset)
-    header = stream.read(30)
-    name_len, extra_len = struct.unpack("<HH", header[26:30])
-    return entry.header_offset + 30 + name_len + extra_len, entry.file_size
+    header = stream.read(_ZIP_LOCAL.size)
+    payload = _local_payload(
+        header, entry.header_offset, entry.file_size, min(limit, directory)
+    )
+    if payload is None or entry.compress_size != entry.file_size:
+        raise ValueError("invalid DCP local header or payload bounds")
+    name = stream.read(int.from_bytes(header[26:28], "little"))
+    if name != entry.orig_filename.encode(
+        "utf-8" if entry.flag_bits & 0x800 else "cp437"
+    ):
+        raise ValueError("DCP local filename differs from directory")
+    return payload, entry.file_size
+
+
+def _local_payload(header, offset, nbytes, limit):
+    if offset < 0 or len(header) < _ZIP_LOCAL.size or header[:4] != b"PK\x03\x04":
+        return None
+    nlen, xlen = struct.unpack_from("<HH", header, 26)
+    start = offset + _ZIP_LOCAL.size + nlen + xlen
+    return start if start + nbytes <= limit else None
 
 
 _ZIP_EOCD_TAIL = 4096
@@ -216,10 +239,11 @@ def _read_central_dir(fd, start, tail, length, cd_size, cd_offset):
     return cd if len(cd) == cd_size else None
 
 
-def _scan_central_dir(cd, entries_total):
+def _scan_central_dir(cd, entries_total, cd_offset):
     cursor = 0
     total_len = len(cd)
     matched = None
+    offsets = []
     for _ in range(entries_total):
         if cursor + _ZIP_CD_FMT.size > total_len:
             return None
@@ -239,13 +263,17 @@ def _scan_central_dir(cd, entries_total):
             or _ZIP_U32_MAX in (csize, lho)
         ):
             return None
+        offsets.append(lho)
         name = bytes(cd[name_start : name_start + nlen])
         if b"/data/" in name and matched is not None:
             return None
         if b"/data/" in name:
             matched = (lho, name, flags, crc, fsize)
         cursor = next_cursor
-    return matched if cursor == total_len else None
+    if matched is None or cursor != total_len:
+        return None
+    limit = min((pos for pos in offsets if pos > matched[0]), default=cd_offset)
+    return *matched, min(limit, cd_offset)
 
 
 def _fast_payload_record(fd, start, length):
@@ -263,32 +291,32 @@ def _fast_payload_record(fd, start, length):
     cd = _read_central_dir(fd, start, tail, length, cd_size, cd_offset)
     if cd is None:
         return None
-    match = _scan_central_dir(cd, entries_total)
+    match = _scan_central_dir(cd, entries_total, cd_offset)
     if match is None:
         return None
-    header_offset, name, flags, crc, file_size = match
+    header_offset, name, flags, crc, file_size, limit = match
     if header_offset + _ZIP_LOCAL.size + len(name) > cd_offset:
         return None
     local = os.pread(fd, _ZIP_LOCAL.size + len(name), start + header_offset)
     if len(local) != _ZIP_LOCAL.size + len(name) or local[_ZIP_LOCAL.size :] != name:
         return None
-    sig, local_flags, method, local_crc, packed, size, nlen, xlen = (
-        _ZIP_LOCAL.unpack_from(local)
+    _, local_flags, method, local_crc, packed, size, nlen, _ = _ZIP_LOCAL.unpack_from(
+        local
     )
-    if sig != b"PK\x03\x04" or local_flags != flags or method or nlen != len(name):
+    if local_flags != flags or method or nlen != len(name):
         return None
     sizes = local_crc, packed, size
     if sizes != (crc, file_size, file_size) and not (flags & 8 and sizes == (0, 0, 0)):
         return None
-    payload_offset = header_offset + _ZIP_LOCAL.size + nlen + xlen
-    end = payload_offset + file_size
-    if end > cd_offset:
+    payload_offset = _local_payload(local, header_offset, file_size, limit)
+    if payload_offset is None:
         return None
+    end = payload_offset + file_size
     if flags & 8:
         # PyTorch writes a signed, 32-bit data descriptor for its stored entry.
         descriptor = struct.pack("<4s3I", b"PK\x07\x08", crc, file_size, file_size)
         if (
-            end + len(descriptor) > cd_offset
+            end + len(descriptor) > limit
             or os.pread(fd, len(descriptor), start + end) != descriptor
         ):
             return None

@@ -257,3 +257,39 @@ def test_session_callback_cannot_change_validated_copy_order(op):
     assert result == gb.Ok(None)
     assert sum(written) == 16
     assert target.tobytes() == source.tobytes()
+
+
+@pytest.mark.parametrize("logical", [(2048, 16), (512, 64)])
+def test_identity_reshape_strided_tiles_match_flat_bytes(logical):
+    trace = _TileProbe()
+    shape = (2048, 16)
+    cv, sv = _views(shape, (2,), [gb.StridedShard(1, 2)], [gb.Shard(0)], trace)
+    for view in (cv, sv):
+        row = view.d_tensor_table.named_d_tensors[0]
+        row.d_tensor = gb.ReshapedDTensor(row.d_tensor, list(logical))
+    for rank in range(2):
+        expected = _expected_bytes(cv, sv, rank, 2)
+        for operation in (gio.rank_save, gio.rank_load):
+            assert operation(rank, cv, sv) == gb.Ok(None)
+            _check_tile_byte_mapping(trace, expected, operation is gio.rank_save)
+            trace.tiles.clear()
+
+
+def _tile_addresses(tile):
+    key, base, width, counts, strides = tile
+    offsets = (
+        base + sum(i * s for i, s in zip(index, strides))
+        for index in np.ndindex(*counts)
+    )
+    return (address for start in offsets for address in range(start, start + width))
+
+
+def _check_tile_byte_mapping(trace, expected, saving):
+    assert not trace.ranges
+    assert len(trace.tiles) == 8  # Four transfers, one callback per endpoint.
+    mapped = {}
+    for a, b in zip(trace.tiles[::2], trace.tiles[1::2], strict=True):
+        compute, storage = (a, b) if saving else (b, a)
+        offsets = zip(_tile_addresses(compute), _tile_addresses(storage), strict=True)
+        mapped.update((src, (storage[0], dst)) for src, dst in offsets)
+    assert mapped == expected

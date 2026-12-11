@@ -94,9 +94,8 @@ PyTorch 在 `flatten`、`view`、`reshape`、`transpose`、`permute` 等操作�
 对 `DTensorTable` 中第 `j` 个张量 `T_j`（`j` 从 0 开始，按表顺序）：
 
 - 若 `Φ(T_j)` 的所有分片方式都是 `Replicate()`：存储视图为 `[Replicate()]`，mesh 只含组内 rank `j mod N`。
-- 否则：存储视图为 `[Shard(0)]`，mesh 为 `ArrangedMesh(N)`。
-
-`Σ` 只依赖 `S`、`d`、`j`、`N` 以及“是否有分片轴”，与 `M` 的形状、rank 排列和具体分片方式无关。safetensors 和 DCP 格式按这个逻辑布局每个组内 rank 写一个文件；HF 格式使用同一逻辑布局，再按 `max_shard_size` 组织文件。
+- DCP 和 per-rank SafeTensors 在所有非复制 placement 都是同轴普通 `Shard(k)` 时，沿该轴存为 `[Shard(k)]`。遇到多个分片轴或 `StridedShard` 时，沿第 0 轴存储。两种布局均使用 `ArrangedMesh(N)`。
+- HF 的分片张量始终沿第 0 轴组织，再按 `max_shard_size` 将完整张量分配到文件。
 
 同一个存档键出现在多个互不相交的参数子 mesh 上时，GDCP 先通过访问器的 `read_to_buffer` 读取持有区间，比对各子 mesh 对应位置的分片内容（SHA-256），一致后选定其中一个子 mesh 作为写入方（`_select_submesh_writers`）。
 

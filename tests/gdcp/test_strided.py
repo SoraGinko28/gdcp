@@ -577,3 +577,25 @@ def test_real_torch_save_zip64_records_and_corrupt_tails(tmp_path):
         path.write_bytes(bad)
         with path.open("rb") as stream:
             assert dcp._fast_payload_record(stream.fileno(), 0, len(bad)) is None
+
+
+@pytest.mark.parametrize("invalid", ["signature", "next_member", "next_archive"])
+def test_dcp_rejects_invalid_local_payload(tmp_path, invalid):
+    pytest.importorskip("torch")
+    from gdcp.adapters import dcp
+
+    record = bytearray(
+        _write_zip_record([("a/data/0", b"1234"), ("a/other", b"x" * 120)])
+    )
+    if invalid == "signature":
+        record[:4] = b"BAD!"
+    else:
+        record[28:30] = (40 if invalid == "next_member" else len(record)).to_bytes(
+            2, "little"
+        )
+    path = tmp_path / "records.distcp"
+    path.write_bytes(record * 2)
+    with path.open("rb") as stream:
+        assert dcp._fast_payload_record(stream.fileno(), 0, len(record)) is None
+        with pytest.raises(ValueError, match="local|payload"):
+            dcp._payload_record(dcp._Window(stream, 0, len(record)))

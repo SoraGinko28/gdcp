@@ -33,7 +33,13 @@ from ..access import DataAccessorRequest
 from ..state import CheckpointState, Component, RankContext
 from . import _torch_runtime as runtime
 from ._process_groups import unwrap_group
-from .torch_access import _byte_view, _packed_array, _copy_bytes, _tile_result
+from .torch_access import (
+    _flat_bytes,
+    _byte_view,
+    _packed_array,
+    _copy_bytes,
+    _tile_result,
+)
 
 
 _SCHEMA = "_gdcp_megatron_optimizer"
@@ -2215,7 +2221,7 @@ class ReplicatedMegatronOptimizerAccessor(_OptimizerAccessor):
             raise ValueError(
                 f"{field.name}.{field.field}: non-contiguous optimizer tensor"
             )
-        return tensor.detach().view(-1).view(torch.uint8)
+        return _flat_bytes(tensor.detach())
 
     def _spool(self, key, offset, host):
         if self._legacy is None:

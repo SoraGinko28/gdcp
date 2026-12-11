@@ -2911,3 +2911,23 @@ def _check_exchange_group(rank, path, dist, mp, anonymous, timeout):
         torch.testing.assert_close(
             a.optimizer.state_dict(), b.optimizer.state_dict(), rtol=0, atol=0
         )
+
+
+@pytest.mark.parametrize("fmt", ["dcp", "safetensors", "hf"])
+def test_megatron_adam_singleton_stride_roundtrip(tmp_path, fmt):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(1, 1, bias=False)
+    optimizer = torch.optim.Adam(model.parameters())
+    storage = torch.tensor([3.0, 5.0, 7.0])
+    moment = storage.as_strided((1, 1), (2, 2), 1)
+    optimizer.state[model.weight] = {
+        "step": torch.tensor(1.0),
+        "exp_avg": moment,
+        "exp_avg_sq": torch.full_like(moment, 9),
+    }
+    state = {"model": model, "optimizer": SimpleNamespace(optimizer=optimizer)}
+    MegatronCheckpointer.save(tmp_path, state, checkpoint_format=fmt)
+    moment.zero_()
+    MegatronCheckpointer.load(tmp_path, state)
+    assert optimizer.state[model.weight]["exp_avg"].data_ptr() == moment.data_ptr()
+    assert storage.tolist() == [3.0, 5.0, 7.0]
