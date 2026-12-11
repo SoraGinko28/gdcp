@@ -213,10 +213,8 @@ def test_mixed_tensor_plans_keep_column_shards_compact():
             assert (gio.rank_save if saving else gio.rank_load)(rank, cv, sv) == gb.Ok(
                 None
             )
-            from gdtensor.internal.plan import _plan_compact
-
-            plan = _plan_compact(rank, cv, sv, saving)
-            assert plan.legacy is None and set(plan.intervals) == {"reshape", "many"}
+            ranged = {r[1] for r in trace.ranges if r[0] == "compute"}
+            assert "reshape" in ranged and ranged <= {"reshape", "many"}
             assert any(key == "fc1" for key, *_ in trace.tiles)
             assert sum(key == "x" for key, *_ in trace.tiles) == 2
             trace.tiles.clear()

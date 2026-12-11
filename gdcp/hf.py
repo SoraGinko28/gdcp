@@ -46,7 +46,7 @@ from .backend import (
     _raise_io_interrupt,
 )
 from ._transaction import PREFLIGHT
-from .policy import PerRankPolicy, storage_mesh
+from .policy import _storage_table, storage_mesh
 from .state import Component
 
 _SAFETENSORS_DTYPE_BITS = {
@@ -450,7 +450,8 @@ def _save_prepare(path, state, ctx, max_shard_size, *, agreement=None):
                 f"optimizer.{named.global_tensor_id}"
                 for named in component.table.named_d_tensors
             )
-    table, _layout = PerRankPolicy().plan(combined, ctx.world_size)
+    # HF concatenates rank chunks into one dense row-major tensor entry.
+    table = _storage_table(combined, ctx.world_size, row_major=True)
     combined, table = _group_storage_rows(combined, table)
     balance_writers = (
         agreement.balance_writers if agreement else state.framework == "megatron"

@@ -381,15 +381,15 @@ class TorchAccessor(DTensorDataAccessor):
         if runs is None:
             return _pack_stripes(base, width, counts, strides, self.spans[key])
         starts, ends, _ = runs
-        if regular := self._regular[key]:
+        regular = self._regular[key]
+        mapped = None
+        if regular:
             period, length = regular
             mapped = _pack_stripes(
                 base - starts[0], width, counts, strides, [(period, 0, length)]
             )
-            if mapped is None:
-                return None
-        else:
-            mapped = None
+        if regular and mapped is None:
+            return None
         if not ends or base < starts[0] or end > ends[-1]:
             raise ValueError("tile is outside the local shard")
         if mapped is not None:

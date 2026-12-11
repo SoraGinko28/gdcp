@@ -10,7 +10,9 @@ from gdtensor.tag import WorldSize
 from gdtensor_conn._geometry import _mesh, naive_of
 from gdtensor_conn._runs import axis_runs_of
 
-# Charge one page of work per expected row-sharded storage tile. This keeps
+from .policy import storage_placement
+
+# Charge one page of work per expected storage tile. This keeps
 # many short transfers from looking free alongside large sequential writes.
 _TRANSFER_COST = 4096
 
@@ -21,9 +23,13 @@ def _cost(tensor, shape, coordinate, world_size):
     if not elements:
         return 0
     meta = tensor.global_tensor_meta
-    rows = max(1, -(-meta.global_shape[0] // world_size)) if axes else 1
-    tiles = sum((b - 1) // rows - a // rows + 1 for a, b in axes[0]) if axes else 1
-    tiles *= prod(len(runs) for runs in axes[1:])
+    disk = storage_placement(tensor.placements)
+    tiles = 1
+    if type(disk) is not Replicate:
+        axis = disk.axis
+        chunk = max(1, -(-meta.global_shape[axis] // world_size))
+        tiles = sum((b - 1) // chunk - a // chunk + 1 for a, b in axes[axis])
+        tiles *= prod(len(runs) for i, runs in enumerate(axes) if i != axis)
     return elements * meta.itemsize + tiles * _TRANSFER_COST
 
 

@@ -498,8 +498,9 @@ def test_eight_rank_writer_agreement_and_byte_balance():
     rotated = _rank_transfer_counts(original, disk)
     balanced = _rank_transfer_counts(balanced_save_view(original, 8), disk)
     assert sum(rotated) == sum(balanced)
-    assert max(rotated) / min(rotated) > 3
-    assert max(balanced) / min(balanced) <= 1.1
+    # Column-aligned disk chunks keep each TP shard's transfer count small.
+    assert max(balanced) <= max(rotated)
+    assert max(balanced) - min(balanced) <= 2
 
 
 def test_executor_rejects_non_none_ok_from_strided_accessor():

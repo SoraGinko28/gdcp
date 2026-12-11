@@ -275,7 +275,7 @@ def _torch_write_shards(root, dense, world, *, view=None):
     return metadata.state_dict_metadata["weight"].chunks
 
 
-def _weight_checkpoint(world, values, *, initialized):
+def _weight_checkpoint(world, values, *, initialized, axis=0, dp=1):
     from gdtensor.builder import (
         ArrangedMesh,
         DTensorTable,
@@ -283,19 +283,24 @@ def _weight_checkpoint(world, values, *, initialized):
         NaiveDTensor,
         NamedDTensor,
         Shard,
+        Replicate,
+        ReshapedMesh,
     )
     from gdtensor.tag import WorldSize
     from gdcp.state import CheckpointState, Component
 
     meta = GlobalTensorMeta(list(values.shape), "F32", values.itemsize)
-    dtensor = NaiveDTensor(meta, [Shard(0)], ArrangedMesh(WorldSize(world)))
+    tp = world // dp
+    mesh = ReshapedMesh(ArrangedMesh(WorldSize(world)), [dp, tp])
+    dtensor = NaiveDTensor(meta, [Replicate(), Shard(axis)], mesh)
     table = DTensorTable([NamedDTensor("weight", dtensor)])
-    width = -(-len(values) // world)
+    width = -(-values.shape[axis] // tp)
     indices = np.arange(values.size).reshape(values.shape)
-    points = {
-        rank: {"weight": indices[rank * width : (rank + 1) * width].ravel()}
-        for rank in range(world)
-    }
+    points = {}
+    for rank in range(world):
+        start = (rank % tp) * width
+        shard = indices.swapaxes(0, axis)[start : start + width].swapaxes(0, axis)
+        points[rank] = {"weight": shard.ravel()}
     expected = {"weight": values}
     fabric = ArrayFabric(table, points, expected if initialized else None)
     states = [
@@ -307,6 +312,45 @@ def _weight_checkpoint(world, values, *, initialized):
     return SimpleNamespace(
         states=states, fabrics={"model": fabric}, values={"model": expected}
     )
+
+
+@pytest.mark.parametrize("fmt", ["dcp", "safetensors"])
+@pytest.mark.parametrize("legacy_rows", [False, True])
+def test_tp_columns_native_and_elastic_load(tmp_path, monkeypatch, fmt, legacy_rows):
+    import torch
+    from torch.distributed.checkpoint import FileSystemReader, load
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+    from gdcp import policy
+    from gdcp.adapters.dcp import DcpBackend
+    from gdtensor.builder import Shard
+
+    # Uneven last disk chunk, with a different value at every byte position.
+    values = np.arange(7 * 23, dtype=np.uint32).reshape(7, 23).view(np.float32)
+    original = _weight_checkpoint(8, values, initialized=True, axis=1, dp=2)
+    with monkeypatch.context() as patch:
+        if legacy_rows:
+            patch.setattr(policy, "storage_placement", lambda placements: Shard(0))
+        if fmt == "dcp":
+            assert_ok(_dcp_save(tmp_path, original))
+        else:
+            assert_ok(collective(core.save, tmp_path, original))
+    if fmt == "dcp":
+        reader = FileSystemReader(tmp_path / "model")
+        metadata = reader.read_metadata().state_dict_metadata["weight"]
+        assert isinstance(metadata, TensorStorageMetadata)
+        chunks = metadata.chunks
+        if not legacy_rows:
+            assert [(tuple(c.offsets), tuple(c.sizes)) for c in chunks] == [
+                ((0, i), (7, min(3, 23 - i))) for i in range(0, 23, 3)
+            ]
+        restored = torch.empty(values.shape, dtype=torch.float32)
+        load({"weight": restored}, storage_reader=reader, no_dist=True)
+        assert restored.numpy().tobytes() == values.tobytes()
+    for tp, dp in [(4, 2), (4, 1), (2, 2), (8, 1)]:
+        target = _weight_checkpoint(tp * dp, values, initialized=False, axis=1, dp=dp)
+        backend = DcpBackend() if fmt == "dcp" else None
+        assert_ok(collective(core.load, tmp_path, target, backend=backend))
+        assert_values(target, original)
 
 
 def _check_native_shard_load(root, values, world):

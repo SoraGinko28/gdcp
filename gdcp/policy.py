@@ -32,20 +32,26 @@ def storage_mesh(world_size, ranks):
     return SlicedMesh(base, [Slice(ranks[0], ranks[0] + 1)])
 
 
-def _stored_tensor(named, order, world_size):
+def storage_placement(placements):
+    """Store one logical copy, aligned with a single ordinary shard axis."""
+    shards = [p for p in placements if type(p) is not Replicate]
+    if not shards:
+        return Replicate()
+    if any(type(p) not in (Shard, StridedShard) for p in shards):
+        raise ValueError("unsupported compute placement")
+    if all(type(p) is Shard and p.axis == shards[0].axis for p in shards):
+        return Shard(shards[0].axis)
+    return Shard(0)
+
+
+def _stored_tensor(named, order, world_size, row_major):
     tensor = named.d_tensor
     if type(tensor) is not NaiveDTensor or len(tensor.placements) not in (1, 2, 3):
         raise ValueError(
             f"{named.global_tensor_id}: expected a compute layout with one to three mesh axes"
         )
-    # The checkpoint has one logical copy, regardless of the compute replica count.
-    placement = Replicate()
-    for dim in tensor.placements:
-        if type(dim) is Replicate:
-            continue
-        if type(dim) not in (Shard, StridedShard):
-            raise ValueError(f"{named.global_tensor_id}: unsupported compute placement")
-        # Use the existing row-sharded disk format for every compute layout.
+    placement = storage_placement(tensor.placements)
+    if row_major and type(placement) is Shard:
         placement = Shard(0)
     ranks = [order % world_size] if type(placement) is Replicate else range(world_size)
     stored = NaiveDTensor(
@@ -54,12 +60,12 @@ def _stored_tensor(named, order, world_size):
     return NamedDTensor(named.global_tensor_id, stored, named.alias)
 
 
-def _storage_table(component, world_size):
+def _storage_table(component, world_size, *, row_major=False):
     if world_size < 1:
         raise ValueError("world_size must be positive")
     return DTensorTable(
         [
-            _stored_tensor(named, order, world_size)
+            _stored_tensor(named, order, world_size, row_major)
             for order, named in enumerate(component.table.named_d_tensors)
         ]
     )

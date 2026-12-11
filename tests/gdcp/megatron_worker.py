@@ -2552,7 +2552,7 @@ def _phase5_faults(root, overlapping, equal, mixed):
     for fmt in ("safetensors", "hf"):
         _phase5_zero_callback_fault(root, mixed, stream, fmt)
 
-    original_call = hf._CombinedAccessor._call
+    original_activate = hf._CombinedAccessor._activate
     original_rows = hf._group_storage_rows
 
     def interleave_components(combined, table):
@@ -2573,20 +2573,18 @@ def _phase5_faults(root, overlapping, equal, mixed):
 
     fired = False
 
-    def fail_while_paused(self, method, rng, callback):
+    def fail_while_paused(self, accessor):
         nonlocal fired
-        pausing = isinstance(self._active, stream) and not isinstance(
-            self.routes[rng.global_tensor_id][0], stream
-        )
+        pausing = isinstance(self._active, stream) and not isinstance(accessor, stream)
         if get_rank() == 0 and pausing:
             self._pause_active()
             fired = True
             raise OSError("injected Phase 5 paused model I/O")
-        return original_call(self, method, rng, callback)
+        return original_activate(self, accessor)
 
     with (
         patch.object(hf, "_group_storage_rows", interleave_components),
-        patch.object(hf._CombinedAccessor, "_call", fail_while_paused),
+        patch.object(hf._CombinedAccessor, "_activate", fail_while_paused),
         pytest.raises(RuntimeError, match="paused model I/O|another rank"),
     ):
         MegatronCheckpointer.save(

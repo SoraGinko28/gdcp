@@ -1406,9 +1406,8 @@ def test_owned_digest_passes_writable_memoryview_to_tile_accessor():
         def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
             seen_types.append(type(buffer))
             mv = buffer.cast("B")
-            for idx in range(counts[0]):
-                off = base + idx * strides[0]
-                mv[idx * width : (idx + 1) * width] = payload[off : off + width]
+            offsets = (base + idx * strides[0] for idx in range(counts[0]))
+            mv[:] = b"".join(payload[off : off + width] for off in offsets)
             return Ok(None)
 
     component = SimpleNamespace(
