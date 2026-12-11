@@ -531,3 +531,49 @@ def test_executor_rejects_non_none_ok_from_strided_accessor():
     assert rank_save(0, replace(original, data_accessor=DeclineReader()), disk) == Ok(
         None
     )
+
+
+def test_real_torch_save_zip64_records_and_corrupt_tails(tmp_path):
+    import io
+    import struct
+    import torch
+    from gdcp.adapters import dcp
+
+    records = []
+    for n in (1, 8, 63, 4096, 65537):
+        buffer = io.BytesIO()
+        torch.save(torch.arange(n, dtype=torch.int32), buffer)
+        records.append(buffer.getvalue())
+    path = tmp_path / "mixed.distcp"
+    path.write_bytes(b"prefix" + b"".join(records))
+    with path.open("rb") as stream:
+        start = 6
+        for record in records:
+            oracle = dcp._payload_record(dcp._Window(stream, start, len(record)))
+            assert (
+                dcp._fast_payload_record(stream.fileno(), start, len(record)) == oracle
+            )
+            start += len(record)
+
+    record = records[1]
+    end64 = record.index(b"PK\x06\x06")
+    loc = end64 + 56
+    end = loc + 20
+    assert record[loc : loc + 4] == b"PK\x06\x07" and end + 22 == len(record)
+    payload, size = dcp._payload_record(io.BytesIO(record))
+    for offset, replacement in [
+        (end64, b"BAD!"),
+        (end64 + 4, struct.pack("<Q", 45)),
+        (end64 + 24, struct.pack("<Q", 99)),
+        (loc, b"BAD!"),
+        (loc + 8, struct.pack("<Q", end64 + 1)),
+        (loc + 16, struct.pack("<I", 2)),
+        (end + 10, b"\xff\xff"),
+        (end + 16, b"\xff" * 4),
+        (payload + size + 4, b"BAD!"),
+    ]:
+        bad = bytearray(record)
+        bad[offset : offset + len(replacement)] = replacement
+        path.write_bytes(bad)
+        with path.open("rb") as stream:
+            assert dcp._fast_payload_record(stream.fileno(), 0, len(bad)) is None

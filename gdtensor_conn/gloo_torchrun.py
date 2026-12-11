@@ -23,6 +23,11 @@ def main() -> None:
         world_size = dist.get_world_size()
         coordinator = GlooCoordinator()
         _check(coordinator.vote(True), "all-success vote returned False")
+        _check(coordinator.agree_digest(bytes(range(8))), "equal digests disagreed")
+        _check(
+            not coordinator.agree_digest(bytes([rank]) + bytes(7)),
+            "distinct digests agreed",
+        )
         for failed_rank in range(world_size):
             _check(
                 not coordinator.vote(rank != failed_rank),

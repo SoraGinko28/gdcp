@@ -323,3 +323,33 @@ def test_storage_placement_preserves_only_unambiguous_shard_axis(placements, exp
     from gdcp.policy import storage_placement
 
     assert storage_placement(placements) == expected
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_digest_agreement_preserves_vote_only_coordinators(batch):
+    from gdcp.state import RankContext
+
+    class Votes:
+        def __init__(self):
+            self.votes = 0
+
+        def vote(self, ok):
+            self.votes += 1
+            return ok
+
+        def wait(self):
+            raise AssertionError("unexpected barrier")
+
+    class Batch(Votes):
+        def agree_digest(self, digest):
+            assert isinstance(digest, bytes) and len(digest) == 8
+            return False
+
+    coord = Batch() if batch else Votes()
+    result = core._agree(RankContext(0, 1, coord), lambda: (17, {"schema": "a"}))
+    if batch:
+        assert type(result) is gb.Err and "schema" in result.value.msg
+        assert coord.votes == 1
+    else:
+        assert result == gb.Ok(17)
+        assert coord.votes == 66

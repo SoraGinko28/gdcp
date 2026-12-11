@@ -137,11 +137,25 @@ def _component_names(state):
     return tuple(component.name for component in state.components)
 
 
+def _digest_agrees(ctx, coordinator, digest):
+    agree = getattr(coordinator, "agree_digest", None)
+    if agree is not None:
+        return agree(digest)
+    # Vote-only coordinators reconstruct rank zero's digest, then compare.
+    value = int.from_bytes(digest, "big")
+    reference = 0
+    for bit in range(len(digest) * 8):
+        mask = 1 << bit
+        if coordinator.vote(ctx.rank != 0 or bool(value & mask)):
+            reference |= mask
+    return coordinator.vote(value == reference)
+
+
 def _agree(ctx, prepare):
     def describe():
         value, fields = prepare()
         canonical = desc.json_bytes(fields)
-        digest = int.from_bytes(sha256(canonical).digest()[:_DIGEST_BYTES], "big")
+        digest = sha256(canonical).digest()[:_DIGEST_BYTES]
         diagnostic = canonical.decode() if _LOG.isEnabledFor(logging.DEBUG) else None
         return value, tuple(fields), diagnostic, digest
 
@@ -153,12 +167,7 @@ def _agree(ctx, prepare):
     coordinator = ctx.coordinator
     if coordinator is None:
         return Ok(value)
-    reference = 0
-    for bit in range(_DIGEST_BYTES * 8):
-        mask = 1 << bit
-        if coordinator.vote(ctx.rank != 0 or bool(digest & mask)):
-            reference |= mask
-    if coordinator.vote(digest == reference):
+    if _digest_agrees(ctx, coordinator, digest):
         return Ok(value)
     _LOG.debug("Checkpoint agreement rank %s: %s", ctx.rank, diagnostic)
     return _agreement_error(f"ranks disagree on {', '.join(fields)}")

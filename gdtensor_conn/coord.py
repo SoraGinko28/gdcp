@@ -50,6 +50,18 @@ def _torch_vote(ok: bool, device: str, group) -> bool:
     return bool(result.item())
 
 
+def _torch_agree_digest(digest: bytes, device: str, group) -> bool:
+    import torch
+    from ._torch_dist import dist
+
+    # MIN over (x, 255-x) obtains both extrema in one fixed-size collective.
+    data = torch.tensor(
+        [list(digest), [255 - x for x in digest]], dtype=torch.int32, device=device
+    )
+    dist.all_reduce(data, op=dist.ReduceOp.MIN, group=group)
+    return bool((data[0] + data[1] == 255).all().item())
+
+
 class GlooCoordinator:
     """Coordinate on the selected CPU Gloo group."""
 
@@ -58,6 +70,9 @@ class GlooCoordinator:
 
     def vote(self, ok: bool) -> bool:
         return _torch_vote(ok, "cpu", self.group)
+
+    def agree_digest(self, digest: bytes) -> bool:
+        return _torch_agree_digest(digest, "cpu", self.group)
 
     def wait(self) -> None:
         from torch.distributed import barrier
@@ -74,6 +89,9 @@ class NcclCoordinator:
 
     def vote(self, ok: bool) -> bool:
         return _torch_vote(ok, f"cuda:{self.device_index}", self.group)
+
+    def agree_digest(self, digest: bytes) -> bool:
+        return _torch_agree_digest(digest, f"cuda:{self.device_index}", self.group)
 
     def wait(self) -> None:
         from torch.distributed import barrier
