@@ -13,6 +13,7 @@ import struct
 import zipfile
 from bisect import bisect_right
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
 from functools import lru_cache, partial
 from itertools import accumulate
@@ -149,6 +150,98 @@ def _payload_record(stream):
     header = stream.read(30)
     name_len, extra_len = struct.unpack("<HH", header[26:30])
     return entry.header_offset + 30 + name_len + extra_len, entry.file_size
+
+
+_ZIP_EOCD_TAIL = 4096
+_ZIP_EOCD_FMT = struct.Struct("<4s4H2LH")
+_ZIP_CD_FMT = struct.Struct("<4s4x2H8x2I3H8xI")
+_ZIP_LFH_LEN_FMT = struct.Struct("<HH")
+_ZIP_U32_MAX = 0xFFFFFFFF
+
+
+def _parse_eocd(tail, length):
+    (
+        sig,
+        disk,
+        cd_disk,
+        entries_disk,
+        entries_total,
+        cd_size,
+        cd_offset,
+        comment_len,
+    ) = _ZIP_EOCD_FMT.unpack_from(tail, len(tail) - _ZIP_EOCD_FMT.size)
+    if sig != b"PK\x05\x06" or comment_len != 0 or disk != 0 or cd_disk != 0:
+        return None
+    if entries_disk != entries_total or entries_total == 0 or entries_total == 0xFFFF:
+        return None
+    if cd_size == _ZIP_U32_MAX or cd_offset == _ZIP_U32_MAX:
+        return None
+    if cd_offset + cd_size != length - _ZIP_EOCD_FMT.size:
+        return None
+    return entries_total, cd_size, cd_offset
+
+
+def _read_central_dir(fd, start, tail, cd_size, cd_offset):
+    cd_end = len(tail) - _ZIP_EOCD_FMT.size
+    if cd_size <= cd_end:
+        return memoryview(tail)[cd_end - cd_size : cd_end]
+    cd = os.pread(fd, cd_size, start + cd_offset)
+    return cd if len(cd) == cd_size else None
+
+
+def _scan_central_dir(cd, entries_total):
+    cursor = 0
+    total_len = len(cd)
+    matched = None
+    for _ in range(entries_total):
+        if cursor + _ZIP_CD_FMT.size > total_len:
+            return None
+        sig, _, method, csize, fsize, nlen, xlen, klen, lho = _ZIP_CD_FMT.unpack_from(
+            cd, cursor
+        )
+        name_start = cursor + _ZIP_CD_FMT.size
+        next_cursor = name_start + nlen + xlen + klen
+        if sig != b"PK\x01\x02" or next_cursor > total_len:
+            return None
+        if _ZIP_U32_MAX in (csize, fsize, lho):
+            return None
+        if b"/data/" not in bytes(cd[name_start : name_start + nlen]):
+            cursor = next_cursor
+            continue
+        if matched is not None or method != zipfile.ZIP_STORED:
+            return None
+        matched = (lho, fsize)
+        cursor = next_cursor
+    return matched if cursor == total_len else None
+
+
+def _fast_payload_record(fd, start, length):
+    """Parse one uncompressed ``torch.save`` data entry via ``os.pread``, or None."""
+    if length < _ZIP_EOCD_FMT.size:
+        return None
+    tail_len = min(length, _ZIP_EOCD_TAIL)
+    tail = os.pread(fd, tail_len, start + length - tail_len)
+    if len(tail) != tail_len:
+        return None
+    eocd = _parse_eocd(tail, length)
+    if eocd is None:
+        return None
+    entries_total, cd_size, cd_offset = eocd
+    cd = _read_central_dir(fd, start, tail, cd_size, cd_offset)
+    if cd is None:
+        return None
+    match = _scan_central_dir(cd, entries_total)
+    if match is None:
+        return None
+    header_offset, file_size = match
+    local = os.pread(fd, 30, start + header_offset)
+    if len(local) != 30 or local[:4] != b"PK\x03\x04":
+        return None
+    name_len, extra_len = _ZIP_LFH_LEN_FMT.unpack_from(local, 26)
+    payload_offset = header_offset + 30 + name_len + extra_len
+    if payload_offset + file_size > length:
+        return None
+    return payload_offset, file_size
 
 
 class _Window:
@@ -754,11 +847,38 @@ class _LoadSession(_Session, StorageLoadSession):
         super().__init__(*args)
         self.native_ranges = native_ranges
         self._sealed = False
+        self._preflight_handles = {}
+        self._preflight_errors = {}
         self._metadata_index = (
             _LoadMetadataIndex(self.table, read_metadata(self.root))
             if native_ranges is None
             else None
         )
+
+    def _open_preflight_handle(self, path):
+        handle = self._preflight_handles.get(path)
+        if handle is None:
+            handle = open(Path(self.root) / path, "rb")
+            self._preflight_handles[path] = handle
+        return handle
+
+    def _close_preflight_handles(self):
+        for handle in self._preflight_handles.values():
+            handle.close()
+        self._preflight_handles.clear()
+        self._preflight_errors.clear()
+
+    def _prepare_offsets(self, positions):
+        if self.native_ranges is not None or not positions:
+            return
+        by_path = _group_preflight_slots(self.offsets, self.index.slots, positions)
+        if not by_path:
+            return
+        for resolved, errors in _run_prepare_files(
+            self.root, self._metadata_index, by_path
+        ):
+            self.offsets.update(resolved)
+            self._preflight_errors.update(errors)
 
     @catch
     def get_file_offset(self, pos):
@@ -773,22 +893,31 @@ class _LoadSession(_Session, StorageLoadSession):
                 "file_offset",
                 f"{pos.tensor_id}:{pos.rank}: offset was not admitted by preflight",
             )
+        err = self._preflight_errors.pop(pos, None)
+        if err is not None:
+            raise err
         hit = self.index.slots.get(pos)
         if hit is None:
             raise invalid(
                 "file_offset", f"{pos.tensor_id}:{pos.rank}: DCP payload is absent"
             )
         path, slot = hit
-        return (
-            slot.contiguous_payload_offset
-            if self.native_ranges is not None
-            else _find_offset(self.root, self._metadata_index, pos, path, slot)
+        if self.native_ranges is not None:
+            return slot.contiguous_payload_offset
+        handle = (
+            self._open_preflight_handle(path)
+            if _record_payload is _DEFAULT_RECORD_PAYLOAD
+            else None
+        )
+        return _find_offset(
+            self.root, self._metadata_index, pos, path, slot, handle=handle
         )
 
     def _finish_preflight(self, positions):
         self.offsets = {pos: self.offsets[pos] for pos in positions}
         self._metadata_index = None
         self._sealed = True
+        self._close_preflight_handles()
 
     @catch
     def init_data_accessor(self):
@@ -798,16 +927,24 @@ class _LoadSession(_Session, StorageLoadSession):
 
     @catch
     def finish(self):
+        self._close_preflight_handles()
         self.io.close_rank(self.rank, self.root)
         self.state = "finished"
 
 
-def _find_offset(root, index, pos, path, slot):
-    named = index.named[pos.tensor_id]
-    box = owned_box(named, "storage", pos.rank)
+def _slot_box(index, pos, slot):
+    slot_box = getattr(slot, "box", None)
+    if slot_box is not None:
+        _, lo, hi = slot_box
+        return lo, hi
+    box = owned_box(index.named[pos.tensor_id], "storage", pos.rank)
     if box is None:
         raise ValueError("DCP slot is outside its storage mesh")
-    lo, hi = box
+    return box
+
+
+def _find_offset(root, index, pos, path, slot, handle=None):
+    lo, hi = _slot_box(index, pos, slot)
     scalar = pos.tensor_id in index.scalars
     offsets = () if scalar else tuple(lo)
     sizes = () if scalar else tuple(right - left for left, right in zip(lo, hi))
@@ -818,18 +955,87 @@ def _find_offset(root, index, pos, path, slot):
     record = index.records.get(MetadataIndex(pos.tensor_id, torch.Size(offsets)))
     if record is None or record.relative_path != path:
         raise ValueError(f"{pos.tensor_id}: DCP storage record does not match {path}")
-    return _record_payload(root, record, slot.nbytes, pos.tensor_id)
+    if handle is None or _record_payload is not _DEFAULT_RECORD_PAYLOAD:
+        return _record_payload(root, record, slot.nbytes, pos.tensor_id)
+    return _record_payload_from_handle(handle, record, slot.nbytes, pos.tensor_id)
 
 
-def _record_payload(root, record, expected, tensor_id):
-    path = record.relative_path
-    with open(Path(root) / path, "rb") as handle:
-        offset, nbytes = _payload_record(_Window(handle, record.offset, record.length))
+def _group_preflight_slots(offsets, slots, positions):
+    by_path = defaultdict(list)
+    for pos in positions:
+        if pos not in offsets and pos in slots:
+            path, slot = slots[pos]
+            by_path[path].append((pos, slot))
+    return by_path
+
+
+def _prepare_file_slot(root, index, pos, path, slot, handle):
+    try:
+        return True, _find_offset(root, index, pos, path, slot, handle=handle)
+    except Exception as exc:
+        return False, exc
+
+
+def _prepare_file_with_handle(root, index, path, items, handle):
+    resolved, errors = {}, {}
+    for pos, slot in items:
+        ok, value = _prepare_file_slot(root, index, pos, path, slot, handle)
+        (resolved if ok else errors)[pos] = value
+    return resolved, errors
+
+
+def _prepare_file_offsets(root, index, path, items):
+    if _record_payload is not _DEFAULT_RECORD_PAYLOAD:
+        return _prepare_file_with_handle(root, index, path, items, None)
+    try:
+        with open(Path(root) / path, "rb") as handle:
+            return _prepare_file_with_handle(root, index, path, items, handle)
+    except OSError:
+        return _prepare_file_with_handle(root, index, path, items, None)
+
+
+def _run_prepare_files(root, index, by_path):
+    items = list(by_path.items())
+    if len(items) <= 1 or _record_payload is not _DEFAULT_RECORD_PAYLOAD:
+        return [
+            _prepare_file_offsets(root, index, path, slots) for path, slots in items
+        ]
+    workers = min(4, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            pool.submit(_prepare_file_offsets, root, index, path, slots)
+            for path, slots in items
+        ]
+        return [fut.result() for fut in futs]
+
+
+def _record_payload_from_handle(handle, record, expected, tensor_id):
+    parsed = None
+    try:
+        fd = handle.fileno()
+    except (AttributeError, io.UnsupportedOperation):
+        fd = None
+    if fd is not None:
+        parsed = _fast_payload_record(fd, record.offset, record.length)
+    offset, nbytes = (
+        parsed
+        if parsed is not None
+        else _payload_record(_Window(handle, record.offset, record.length))
+    )
     if nbytes != expected:
         raise ValueError(
             f"{tensor_id}: DCP payload has {nbytes} bytes, expected {expected}"
         )
     return record.offset + offset
+
+
+def _record_payload(root, record, expected, tensor_id):
+    path = record.relative_path
+    with open(Path(root) / path, "rb") as handle:
+        return _record_payload_from_handle(handle, record, expected, tensor_id)
+
+
+_DEFAULT_RECORD_PAYLOAD = _record_payload
 
 
 @dataclass(frozen=True)

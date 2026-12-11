@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # NOTE: this is a deliberate freeze guard for the current review, not a source
 # contract. Any intentional future edit to gdtensor/internal/api.py must bump this
 # constant in lockstep (two-place maintenance) -- otherwise the harness fails.
-FROZEN_API_SHA256 = "2763e763e662095df89687d003cb30094b6fc6764af50e0ed5d8d689028e8148"
+FROZEN_API_SHA256 = "683ad6cd09c4461326a94b20300bd08c80b08fffdcd8579f774dd343a3d42f91"
 
 
 def _production_manifest(root=ROOT):
@@ -103,6 +103,15 @@ MUTATIONS = [
         "RangeFromComputeView(tid, int(a) * isz, int(b - a) * isz)",
         "RangeFromComputeView(tid, (int(a) + 256) * isz, int(b - a) * isz)",
         "tests/io/test_plan_behavior.py::test_public_io_plans_discontiguous_bytes_and_empty_ranks",
+        "notorch",
+    ),
+    # Legacy row runs must not span two storage slots: a strided storage
+    # tile is addressed relative to one slot and would cross its boundary.
+    (
+        "gdtensor/internal/api.py",
+        "    return bounds.slot(path, first) == bounds.slot(path, last)",
+        "    return True",
+        "tests/io/test_legacy_runs.py::test_column_rows_group_into_one_run_per_slot",
         "notorch",
     ),
     (

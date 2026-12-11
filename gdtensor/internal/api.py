@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+import bisect
 import ctypes
 import logging
 import os
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from ._strided import COPY_BATCH_BYTES, tile_chunks
+from ._strided import COPY_BATCH_BYTES, Tile, tile_chunks
 from .dtensor import metadata_only_table
 from .plan import (
     PreparedRankLoad,
@@ -131,20 +132,153 @@ def _copy(plan: CopyPlan, src_view, dst_view) -> None:
         _write(dst_view.data_accessor, dst, _read(src_view.data_accessor, src))
 
 
+def _range_key(rng):
+    if type(rng) is RangeFromComputeView:
+        return rng.global_tensor_id, RangeFromComputeView, rng.global_tensor_offset
+    return rng.file_path, RangeFromStorageView, rng.contiguous_payload_offset
+
+
+class _SlotBounds:
+    """Payload slot containing a storage offset, for run boundaries."""
+
+    def __init__(self, index):
+        self.index = index
+        self.starts = {}
+
+    def slot(self, path, offset):
+        starts = self.starts.get(path)
+        if starts is None:
+            starts = self.starts[path] = self._starts(path)
+        return bisect.bisect_right(starts, offset) - 1 if starts else None
+
+    def _starts(self, path):
+        file = self.index.files.get(path)
+        if file is None:
+            return []
+        return [s.contiguous_payload_offset for s in file.slots]
+
+
+def _same_slot(bounds, key, first, last):
+    path, kind, _ = key
+    if kind is not RangeFromStorageView:
+        return True
+    return bounds.slot(path, first) == bounds.slot(path, last)
+
+
+def _extends(run, steps, pair, bounds):
+    """Stride pair if ``pair`` continues ``run`` arithmetically, else None."""
+    (src, dst), (first_src, first_dst), (last_src, last_dst) = pair, run[0], run[-1]
+    a, b = _range_key(src), _range_key(dst)
+    la, lb = _range_key(last_src), _range_key(last_dst)
+    if src.size != first_src.size or a[:2] != la[:2] or b[:2] != lb[:2]:
+        return None
+    step = a[2] - la[2], b[2] - lb[2]
+    if steps is None and min(step) < src.size:
+        return None
+    if steps is not None and step != steps:
+        return None
+    if not _same_slot(bounds, a, _range_key(first_src)[2], a[2]):
+        return None
+    if not _same_slot(bounds, b, _range_key(first_dst)[2], b[2]):
+        return None
+    return step
+
+
+def _legacy_runs(plan, bounds):
+    """Group consecutive plan pairs that form one arithmetic row sequence.
+
+    A column-sharded tensor yields one pair per row. Both sides advance by a
+    fixed byte stride, so a run maps exactly to one strided tile per side.
+    Runs never cross a storage slot, and their order equals the plan order.
+    """
+    run, steps = [], None
+    for src, dst in plan:
+        if src.size != dst.size:
+            raise invalid("copy_plan", f"size mismatch in plan pair {src} -> {dst}")
+        step = _extends(run, steps, (src, dst), bounds) if run else None
+        if step is not None:
+            run.append((src, dst))
+            steps = step
+            continue
+        if run:
+            yield run, steps
+        run, steps = [(src, dst)], None
+    if run:
+        yield run, steps
+
+
+def _copy_chunk_buffer(scratch, src, dst, read, write, src_spec, dst_spec, a, b):
+    src_key, src_range = src_spec
+    dst_key, dst_range = dst_spec
+    size = a.size
+    if size > COPY_BATCH_BYTES:
+        buffer = memoryview(bytearray(size))
+        _read_tile(src, read, src_key, src_range, a, buffer)
+        _write_tile(dst, write, dst_key, dst_range, b, buffer)
+        return scratch
+    if len(scratch) < size:
+        scratch = bytearray(size)
+    buffer = memoryview(scratch)[:size]
+    try:
+        _read_tile(src, read, src_key, src_range, a, buffer)
+        _write_tile(dst, write, dst_key, dst_range, b, buffer)
+    finally:
+        buffer.release()
+    return scratch
+
+
+def _copy_runs(plan: CopyPlan, src_view, dst_view, index) -> None:
+    src_acc, dst_acc = src_view.data_accessor, dst_view.data_accessor
+    read = _strided_method(src_acc, "_read_strided_to_buffer", "read_to_buffer")
+    write = _strided_method(dst_acc, "_write_strided_from_buffer", "write_from_buffer")
+    if read is None and write is None:
+        _copy(plan, src_view, dst_view)
+        return
+    bounds = _SlotBounds(index)
+    scratch = bytearray()
+    for run, steps in _legacy_runs(plan, bounds):
+        src0, dst0 = run[0]
+        if steps is None:
+            _write(dst_acc, dst0, _read(src_acc, src0))
+            continue
+        (src_key, src_range, src_base), (dst_key, dst_range, dst_base) = (
+            _range_key(src0),
+            _range_key(dst0),
+        )
+        width, count = src0.size, len(run)
+        src_tile = Tile(src_base, width, (count,), (steps[0],))
+        dst_tile = Tile(dst_base, width, (count,), (steps[1],))
+        for a, b in tile_chunks(src_tile, dst_tile, COPY_BATCH_BYTES):
+            scratch = _copy_chunk_buffer(
+                scratch,
+                src_acc,
+                dst_acc,
+                read,
+                write,
+                (src_key, src_range),
+                (dst_key, dst_range),
+                a,
+                b,
+            )
+
+
 def _copy_compact(plan, src_view, dst_view, *, saving):
     if plan.legacy is not None:
-        _copy(plan.legacy, src_view, dst_view)
+        _copy_runs(plan.legacy, src_view, dst_view, plan.index)
         return
     src, dst = src_view.data_accessor, dst_view.data_accessor
     read = _strided_method(src, "_read_strided_to_buffer", "read_to_buffer")
     write = _strided_method(dst, "_write_strided_from_buffer", "write_from_buffer")
+    scratch = bytearray()
     for copy in plan.transfers:
         itemsize = plan.index.slots[copy.pos][1].itemsize
         limit = COPY_BATCH_BYTES // itemsize * itemsize
-        _copy_tile(copy, src, dst, read, write, saving, limit)
+        scratch = _copy_tile(copy, src, dst, read, write, saving, limit, scratch)
 
 
-def _copy_tile(copy, src, dst, read, write, saving, limit):
+def _copy_tile(copy, src, dst, read, write, saving, limit, scratch=None):
+    if scratch is None:
+        scratch = bytearray()
     compute = copy.pos.tensor_id, RangeFromComputeView, copy.compute
     storage = copy.file_path, RangeFromStorageView, copy.storage
     (src_key, src_range, src_tile), (dst_key, dst_range, dst_tile) = (
@@ -154,9 +288,18 @@ def _copy_tile(copy, src, dst, read, write, saving, limit):
         if read is None and write is None:
             _copy_rows(src, dst, src_key, dst_key, src_range, dst_range, a, b)
         else:
-            buffer = memoryview(bytearray(a.size))
-            _read_tile(src, read, src_key, src_range, a, buffer)
-            _write_tile(dst, write, dst_key, dst_range, b, buffer)
+            scratch = _copy_chunk_buffer(
+                scratch,
+                src,
+                dst,
+                read,
+                write,
+                (src_key, src_range),
+                (dst_key, dst_range),
+                a,
+                b,
+            )
+    return scratch
 
 
 def _copy_rows(src, dst, src_key, dst_key, src_range, dst_range, a, b):

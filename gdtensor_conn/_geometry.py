@@ -132,6 +132,20 @@ def _box_at(naive, shape, mesh_shape, coords):
     return lo, hi
 
 
+def owned_axes(nd, side, participant):
+    """Owned global axis runs for ``participant``, or None if off-mesh."""
+    naive = naive_of(nd)
+    cells = _mesh(naive.mesh)
+    hit = np.argwhere(cells == participant)
+    if not len(hit):
+        return None
+    if len(hit) != 1:
+        raise invalid(
+            "mesh", "ambiguous rank or placements do not match mesh dimensions"
+        )
+    return axis_runs_of(naive, cells.shape, hit[0])
+
+
 def owned_intervals(nd, side, participant):
     naive = naive_of(nd)
     if any(type(p) is StridedShard for p in naive.placements):

@@ -4,11 +4,12 @@ from bisect import bisect_right
 from itertools import accumulate
 from math import prod
 
+import numpy as np
 import torch
 from torch.distributed.tensor import DTensor
 
-from gdtensor.access import DTensorDataAccessor
-from gdtensor.builder import Err, InvalidArgumentError
+from gdtensor.access import DTensorDataAccessor, _bind_strided_to
+from gdtensor.builder import Err, InvalidArgumentError, Ok
 
 
 def _local_tensor(tensor):
@@ -17,22 +18,36 @@ def _local_tensor(tensor):
     )
 
 
+def _compute_spans(shape, lo, hi, width):
+    spans = []
+    for dim, (length, start, end) in enumerate(zip(shape, lo, hi, strict=True)):
+        if end - start != length:
+            stride = prod(shape[dim + 1 :]) * width
+            spans.append((length * stride, start * stride, (end - start) * stride))
+    return tuple(spans)
+
+
 def _shard_spans(tensor, box):
     """Byte stripes, outermost first, for a packed local rectangular shard."""
-    if box is None or tensor.ndim == 0:
+    if box is None:
+        return ()
+    if len(box) == 3:
+        shape, lo, hi = box
+        local = _local_tensor(tensor)
+        if (
+            prod(end - start for start, end in zip(lo, hi, strict=True))
+            != local.numel()
+        ):
+            raise ValueError("planned shard shape differs from the local tensor")
+        return _compute_spans(shape, lo, hi, local.element_size())
+    if tensor.ndim == 0:
         return ()
     lo, hi = box
-    shape = tensor.shape
     if tuple(end - start for start, end in zip(lo, hi, strict=True)) != tuple(
         tensor.to_local().shape
     ):
         raise ValueError("planned shard shape differs from the local DTensor")
-    spans = []
-    for dim, (length, start, end) in enumerate(zip(shape, lo, hi, strict=True)):
-        if end - start != length:
-            stride = prod(shape[dim + 1 :]) * tensor.element_size()
-            spans.append((length * stride, start * stride, (end - start) * stride))
-    return tuple(spans)
+    return _compute_spans(tensor.shape, lo, hi, tensor.element_size())
 
 
 def _local_offset(spans, offset, size):
@@ -73,6 +88,105 @@ def _run_offset(runs, offset, size):
     return prefix[index] + offset - starts[index]
 
 
+def tile_offsets(base, counts, strides):
+    """Byte offset of every row of a strided tile, in packed (row-major) order."""
+    offsets = np.asarray(base, dtype=np.int64)
+    for count, stride in zip(counts, strides):
+        steps = np.arange(int(count), dtype=np.int64) * int(stride)
+        offsets = offsets[..., None] + steps
+    return offsets.reshape(tuple(int(count) for count in counts))
+
+
+def _vector_run_offsets(runs, offsets, size):
+    starts, ends, prefix = runs
+    index = np.searchsorted(starts, offsets, side="right") - 1
+    if (index < 0).any() or (offsets + size > ends[np.maximum(index, 0)]).any():
+        raise ValueError("range is outside the local shard")
+    return prefix[index] + offsets - starts[index]
+
+
+def _vector_span_offsets(spans, offsets, size):
+    for period, start, width in spans:
+        block, within = np.divmod(offsets, period)
+        relative = within - start
+        if (relative < 0).any() or (relative + size > width).any():
+            raise ValueError("range is outside the local shard")
+        offsets = block * width + relative
+    return offsets
+
+
+def affine_strides(local, counts):
+    """Per-axis local strides if ``local`` is an affine grid, else ``None``."""
+    origin = int(local.flat[0])
+    steps = []
+    for axis, count in enumerate(counts):
+        if count > 1:
+            index = [0] * len(counts)
+            index[axis] = 1
+            steps.append(int(local[tuple(index)]) - origin)
+        else:
+            steps.append(0)
+    if any(step < 0 for step in steps):
+        return None
+    if not np.array_equal(tile_offsets(origin, counts, steps), local):
+        return None
+    return origin, tuple(steps)
+
+
+def local_tile_offsets(local_offset, key, base, width, counts, strides):
+    """Local byte offsets of a strided global tile through ``local_offset``."""
+    offsets = tile_offsets(base, counts, strides)
+    owner = getattr(local_offset, "__self__", None)
+    if isinstance(owner, TorchAccessor):
+        return owner.local_offsets(key, offsets, width)
+    flat = [local_offset(key, int(offset), width) for offset in offsets.flat]
+    return np.asarray(flat, dtype=np.int64).reshape(offsets.shape)
+
+
+def strided_region(data, origin, steps, counts, width):
+    """A ``(*counts, width)`` uint8 view of ``data`` at an affine grid."""
+    return data.as_strided(
+        (*counts, width), (*steps, 1), data.storage_offset() + origin
+    )
+
+
+def _require_within(key, end, size):
+    if end > size:
+        raise ValueError(f"{key}: range is outside the local tensor")
+
+
+def packed_buffer(buffer, counts, width):
+    """A writable uint8 tensor over a caller buffer, shaped like a tile."""
+    if len(buffer) != width * prod(counts) or not len(buffer):
+        return None
+    return torch.frombuffer(buffer, dtype=torch.uint8).view(*counts, width)
+
+
+_MAX_PINNED_STAGING_BYTES = 256 << 20
+
+
+def _sync_pinned_write(tensor, host):
+    if tensor is None or tensor.device.type != "cuda":
+        return
+    if host is not None and host.is_pinned():
+        torch.cuda.current_stream(tensor.device).synchronize()
+
+
+def _stage_host(tensor, mode, pinned_view):
+    if tensor.device.type == "cpu" and tensor.is_contiguous():
+        return tensor
+    host = pinned_view(tensor) if tensor.device.type == "cuda" else None
+    if mode != "read":
+        if host is not None:
+            return host
+        return torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+    if host is not None:
+        src = tensor if tensor.is_contiguous() else tensor.contiguous()
+        host.copy_(src)
+        return host
+    return tensor.contiguous().cpu()
+
+
 class TorchAccessor(DTensorDataAccessor):
     """Stage at most one local tensor, independent of its number of I/O ranges.
 
@@ -88,7 +202,7 @@ class TorchAccessor(DTensorDataAccessor):
         self.intervals = intervals or {}
         self.spans = {
             key: _shard_spans(value, boxes[key])
-            if isinstance(value, DTensor) and key in boxes
+            if key in boxes and (isinstance(value, DTensor) or len(boxes[key]) == 3)
             else ()
             for key, value in tensors.items()
         }
@@ -96,18 +210,31 @@ class TorchAccessor(DTensorDataAccessor):
             key: _byte_runs(key, tensors[key], owned)
             for key, owned in (intervals or {}).items()
         }
+        self._vector_runs = {}
         self._key = None
         self._tensor = None
         self._host = None
         self._mode = None
         self._written = 0
         self._finished = set()
+        self._pinned = None
+
+    def _pinned_view(self, tensor):
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes == 0 or nbytes > _MAX_PINNED_STAGING_BYTES:
+            return None
+        if self._pinned is None or self._pinned.numel() < nbytes:
+            self._pinned = torch.empty(
+                nbytes, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
+        return self._pinned[:nbytes].view(tensor.dtype).view(tensor.shape)
 
     def _release(self):
         if self._key is None:
             return
         if self._mode == "write" and self._written:
             _finish_write(self._key, self._tensor, self._host, self._written)
+            _sync_pinned_write(self._tensor, self._host)
         self._finished.add(self._key)
         self._key = self._tensor = self._host = self._mode = None
         self._written = 0
@@ -116,6 +243,7 @@ class TorchAccessor(DTensorDataAccessor):
         """Finish a successful operation and release its last staging tensor."""
         self._release()
         self._finished.clear()
+        self._pinned = None
 
     def _stage(self, key, mode):
         if key == self._key and mode != self._mode:
@@ -126,12 +254,7 @@ class TorchAccessor(DTensorDataAccessor):
         if key in self._finished:
             raise ValueError(f"{key}: tensor ranges must be consecutive")
         tensor = _local_tensor(self.tensors[key])
-        if tensor.device.type == "cpu" and tensor.is_contiguous():
-            host = tensor
-        elif mode == "read":
-            host = tensor.contiguous().cpu()
-        else:
-            host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+        host = _stage_host(tensor, mode, self._pinned_view)
         self._key, self._tensor, self._host, self._mode = key, tensor, host, mode
 
     def local_offset(self, key, offset, size):
@@ -139,6 +262,49 @@ class TorchAccessor(DTensorDataAccessor):
         if (runs := self.runs.get(key)) is not None:
             return _run_offset(runs, offset, size)
         return _local_offset(self.spans[key], offset, size)
+
+    def packed_digest(self, key, digest, nbytes):
+        """Hash ``key``'s local bytes in packed order, if they are all owned.
+
+        Packed local order is the concatenation of the owned intervals, so
+        this equals hashing every owned interval in order through
+        ``read_to_buffer``, without one callback per interval.
+        """
+        view = self._host_view(key, nbytes)
+        if view is None:
+            return False
+        digest.update(view)
+        return True
+
+    def packed_bytes(self, key, nbytes):
+        """Host uint8 memoryview of ``key`` for parallel hashing, or None."""
+        if (
+            type(self).packed_digest is not TorchAccessor.packed_digest
+            or "packed_digest" in self.__dict__
+        ):
+            return None
+        return self._host_view(key, nbytes)
+
+    def _host_view(self, key, nbytes):
+        tensor = _local_tensor(self.tensors[key])
+        if (
+            tensor.device.type == "meta"
+            or tensor.numel() * tensor.element_size() != nbytes
+        ):
+            return None
+        host = tensor.contiguous().cpu().reshape(-1).view(torch.uint8)
+        return memoryview(host.numpy())
+
+    def local_offsets(self, key, offsets, size):
+        """Vectorized ``local_offset`` for an int64 array of global offsets."""
+        offsets = np.asarray(offsets, dtype=np.int64)
+        if (runs := self.runs.get(key)) is None:
+            return _vector_span_offsets(self.spans[key], offsets, size)
+        if key not in self._vector_runs:
+            self._vector_runs[key] = tuple(
+                np.asarray(part, dtype=np.int64) for part in runs
+            )
+        return _vector_run_offsets(self._vector_runs[key], offsets, size)
 
     def _buffer(self, rng, mode):
         offset = self.local_offset(
@@ -168,3 +334,47 @@ class TorchAccessor(DTensorDataAccessor):
             return result
         except Exception as exc:
             return Err(InvalidArgumentError("global_range", str(exc)))
+
+    def _strided_grid(self, key, base, width, counts, strides):
+        # Decline (None) whenever the tile is not one affine local grid: the
+        # executor then falls back to per-range callbacks, which report the
+        # precise error and leave both sides untouched.
+        try:
+            local = local_tile_offsets(
+                self.local_offset, key, base, width, counts, strides
+            )
+        except ValueError:
+            return None
+        grid = affine_strides(local, counts)
+        if grid is None:
+            return None
+        return grid, int(local.max()) + width
+
+    def _strided(self, key, base, width, counts, strides, buffer, mode):
+        packed = packed_buffer(buffer, counts, width)
+        found = packed is not None and self._strided_grid(
+            key, base, width, counts, strides
+        )
+        if not found:
+            return NotImplemented
+        (origin, steps), end = found
+        try:
+            self._stage(key, mode)
+            assert self._host is not None
+            data = self._host.reshape(-1).view(torch.uint8)
+            _require_within(key, end, data.numel())
+            region = strided_region(data, origin, steps, counts, width)
+            reading = mode == "read"
+            (packed if reading else region).copy_(region if reading else packed)
+            self._written += 0 if reading else packed.numel()
+            return Ok(None)
+        except Exception as exc:
+            return Err(InvalidArgumentError("global_range", str(exc)))
+
+    @_bind_strided_to(read_to_buffer)
+    def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, "read")
+
+    @_bind_strided_to(write_from_buffer)
+    def _write_strided_from_buffer(self, key, base, width, counts, strides, buffer):
+        return self._strided(key, base, width, counts, strides, buffer, "write")
