@@ -2705,13 +2705,12 @@ def test_core_save_failure_calls_only_gdcp_abort(monkeypatch):
             tensor_entries=[object()], container_format="safetensors"
         )
     )
-    monkeypatch.setattr(
-        core, "_rank_save", lambda ctx, c, s: Err(CheckFailedError("disk", "boom"))
-    )
+    failure = Err(CheckFailedError("disk", "boom"))
+    monkeypatch.setattr(core, "_rank_save", lambda ctx, c, s, verify: failure)
     monkeypatch.setattr(core, "_raise_io_interrupt", lambda s: None)
 
     result = core._save_one(agreement, compute, storage)
-    assert type(result) is Err
+    assert result is failure
     assert calls == ["_gdcp_abort"]
 
 
