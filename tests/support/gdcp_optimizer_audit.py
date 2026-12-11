@@ -21,6 +21,7 @@ from torch.distributed.tensor import (
 )
 
 from gdcp import FSDP2Checkpointer
+from tests.support.gdcp_launch import finish_gloo_work
 from tests.support.gdcp_optimizers import FORMATS, model_for
 
 
@@ -196,6 +197,8 @@ def independent_world_worker(rank, world, rendezvous, root, action):
         model = model_for(mesh)
         for fmt in FORMATS:
             _independent_world_format(Path(root) / fmt, model, mesh, action)
+        del model, mesh
+        finish_gloo_work()
         print(
             f"optimizer independent world {world} {action} rank {rank} PASS", flush=True
         )
@@ -288,7 +291,7 @@ def _independent_subgroup_format(path, mesh, state_mesh):
     target = model_for(mesh, 10)
     loaded = torch.optim.SGD(target.parameters(), lr=0.5)
     with patch.object(
-        optimizer_state, "new_group", wraps=optimizer_state.new_group
+        optimizer_state.dist, "new_group", wraps=optimizer_state.dist.new_group
     ) as create_group:
         FSDP2Checkpointer.load(
             path, {"model": target, "optimizer": loaded}, process_group=checkpoint_group

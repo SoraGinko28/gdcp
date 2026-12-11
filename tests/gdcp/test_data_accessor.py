@@ -244,3 +244,128 @@ def test_meta_optimizer_restore_reuses_parameter_mesh(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize(
+    "dtype_name", ["bfloat16", "float16", "float32", "float8_e4m3fn", "uint8"]
+)
+def test_torch_tile_matches_rows_for_raw_bytes(dtype_name):
+    import torch
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok, Err
+
+    dtype = getattr(torch, dtype_name)
+    # A non-contiguous tensor and a nonzero offset in a larger backing store.
+    backing = torch.arange(60, dtype=torch.uint8).to(dtype).reshape(5, 12)
+    source = backing[1:5, 1:11].T
+    raw = source.contiguous().view(torch.uint8).numpy().tobytes()
+    size = len(raw)
+    acc = TorchAccessor({"x": source}, {})
+    packed = bytearray(12)
+    assert acc._read_strided_to_buffer("x", 1, 2, (2, 3), (16, 4), packed) == Ok(None)
+    assert packed == b"".join(raw[pos : pos + 2] for pos in (1, 5, 9, 17, 21, 25))
+    assert isinstance(acc._read_strided_to_buffer("x", 0, 2, (), (), bytes(2)), Err)
+    assert isinstance(
+        acc._read_strided_to_buffer("x", size - 1, 2, (), (), packed[:2]), Err
+    )
+    target = torch.zeros_like(backing)[1:5, 1:11].T
+    out = TorchAccessor({"x": target}, {})
+    # Restore every even and odd byte independently, including unaligned tails.
+    for start in (0, 1):
+        assert out._write_strided_from_buffer(
+            "x", start, 1, (size // 2,), (2,), raw[start::2]
+        ) == Ok(None)
+    out.finish()
+    assert target.contiguous().view(torch.uint8).numpy().tobytes() == raw
+
+
+def test_torch_tile_packs_only_owned_rows():
+    import torch
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok, Err
+
+    owned = [(4 + 12 * i, 8 + 12 * i) for i in range(129)]
+    local = torch.arange(129 * 4).to(torch.uint8)
+    acc = TorchAccessor({"w": local}, {}, {"w": owned})
+    packed = bytearray(129 * 2)
+    assert acc._read_strided_to_buffer("w", 5, 2, (129,), (12,), packed) == Ok(None)
+    assert packed == local.view(-1, 4)[:, 1:3].contiguous().numpy().tobytes()
+    assert (
+        acc._read_strided_to_buffer("w", 7, 2, (2,), (12,), packed[:4])
+        is NotImplemented
+    )
+    assert isinstance(
+        acc._read_strided_to_buffer("w", 5, 2, (130,), (12,), packed), Err
+    )
+
+
+def test_meta_tile_requires_external_storage():
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Err
+
+    accessor = TorchAccessor({"w": torch.empty(4, device="meta")}, {})
+    for call in (accessor._read_strided_to_buffer, accessor._write_strided_from_buffer):
+        result = call("w", 0, 4, (4,), (4,), bytearray(16))
+        assert type(result) is Err and "meta tensor" in result.value.msg
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.int64, torch.bfloat16, torch.float16, torch.uint8]
+)
+@pytest.mark.parametrize("route", ["megatron", "range", "tile"])
+def test_singleton_strided_view_roundtrip(tmp_path, dtype, route):
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok
+
+    src = torch.arange(8, dtype=dtype)
+    dst = torch.full_like(src, 53)
+    source, target = src[2:3:2], dst[2:3:2]
+    assert source.is_contiguous() and source.stride() == (2,)
+    expected = dst.clone()
+    expected[2] = src[2]
+    size = src.element_size()
+    if route == "megatron":
+        models = [torch.nn.Module(), torch.nn.Module()]
+        for model, view in zip(models, (source, target), strict=True):
+            model.register_buffer("buf", view)
+        gdcp.MegatronCheckpointer.save(tmp_path, {"model": models[0]})
+        gdcp.MegatronCheckpointer.load(tmp_path, {"model": models[1]})
+    else:
+        reader, writer = (TorchAccessor({"x": v}, {}) for v in (source, target))
+        packed = bytearray(size)
+        if route == "range":
+            _copy_single_range(reader, writer, packed)
+        else:
+            assert reader._read_strided_to_buffer(
+                "x", 0, 1, (size,), (1,), packed
+            ) == Ok(None)
+            assert writer._write_strided_from_buffer(
+                "x", 0, 1, (size,), (1,), packed
+            ) == Ok(None)
+        reader.finish()
+        writer.finish()
+        assert packed == src[2:3].view(torch.uint8).numpy().tobytes()
+    assert (
+        dst.view(torch.uint8).numpy().tobytes()
+        == expected.view(torch.uint8).numpy().tobytes()
+    )
+
+
+def _copy_single_range(reader, writer, packed):
+    import ctypes
+    from types import SimpleNamespace
+    from gdtensor.builder import Ok
+
+    size = len(packed)
+    rng = SimpleNamespace(global_tensor_id="x", global_tensor_offset=0, size=size)
+
+    def read(ptr, n):
+        packed[:] = ctypes.string_at(ptr, n)
+        return Ok(None)
+
+    def write(ptr, n):
+        ctypes.memmove(ptr, bytes(packed), n)
+        return Ok(None)
+
+    assert reader.read_to_buffer(rng, read) == Ok(None)
+    assert writer.write_from_buffer(rng, write) == Ok(None)

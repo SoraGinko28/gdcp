@@ -418,3 +418,184 @@ def test_dcp_prepare_offsets_and_pinned_view_bounds(tmp_path):
     assert acc._pinned_view(torch.empty(0, dtype=torch.float32)) is None
     acc.finish()
     assert acc._pinned is None
+
+
+def _writer_model():
+    import gdtensor.builder as gb
+    from tests.support.setup_plans import Trace, compute_view
+
+    cells = gb.ReshapedMesh(gb.ArrangedMesh(WorldSize(8)), [2, 4])
+    layouts = [
+        ("q_proj", (256, 64), gb.Shard(0)),
+        ("o_proj", (256, 64), gb.Shard(1)),
+        ("linear_fc1", (512, 64), gb.StridedShard(0, 2)),
+        ("linear_fc2", (256, 64), gb.Shard(1)),
+    ]
+    tensors = [
+        (f"layer.{i}.{name}", shape, placement)
+        for i in range(4)
+        for name, shape, placement in layouts
+    ]
+    tensors += [("embedding", (117, 64), gb.Shard(0)), ("norm", (64,), gb.Replicate())]
+    rows = [
+        gb.NamedDTensor(
+            key,
+            gb.NaiveDTensor(
+                gb.GlobalTensorMeta(list(shape), "F32", 4),
+                [gb.Replicate(), placement],
+                cells,
+            ),
+        )
+        for key, shape, placement in tensors
+    ]
+    return compute_view(gb.DTensorTable(rows), Trace())
+
+
+def _rank_transfer_counts(view, disk):
+    from dataclasses import replace
+    from gdtensor.builder import Ok
+    from gdtensor.io import rank_save
+    from tests.support.setup_plans import Trace
+
+    class Counter(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            self.ranges.append((key, len(buffer)))
+            return Ok(None)
+
+    counts = []
+    for rank in range(8):
+        counter = Counter()
+        assert rank_save(rank, replace(view, data_accessor=counter), disk) == Ok(None)
+        counts.append(len(counter.ranges))
+    return counts
+
+
+def test_eight_rank_writer_agreement_and_byte_balance():
+    from gdcp._megatron_writers import balanced_save_view
+    from gdtensor_conn._geometry import participants_of
+
+    tables = [balanced_save_view(_writer_model(), 8).d_tensor_table for _ in range(8)]
+    assert all(t == tables[0] for t in tables)
+    loads = [0] * 8
+    for row in tables[0].named_d_tensors:
+        ranks = participants_of(row, "compute")
+        if row.global_tensor_id == "norm":
+            assert len(ranks) == 1
+        else:
+            assert sorted(rank % 4 for rank in ranks) == list(range(4))
+        for rank in ranks:
+            runs = owned_intervals(row, "compute", rank)
+            loads[rank] += int((runs[:, 1] - runs[:, 0]).sum()) * 4
+    assert max(loads) / min(loads) < 1.25
+    from gdcp.policy import PerRankPolicy
+    from tests.support.setup_plans import Trace, storage_view
+
+    original = _writer_model()
+    table, layout = PerRankPolicy().plan(
+        SimpleNamespace(table=original.d_tensor_table), 8
+    )
+    disk = storage_view(table, layout, Trace())
+    rotated = _rank_transfer_counts(original, disk)
+    balanced = _rank_transfer_counts(balanced_save_view(original, 8), disk)
+    assert sum(rotated) == sum(balanced)
+    # Column-aligned disk chunks keep each TP shard's transfer count small.
+    assert max(balanced) <= max(rotated)
+    assert max(balanced) - min(balanced) <= 2
+
+
+def test_executor_rejects_non_none_ok_from_strided_accessor():
+    from dataclasses import replace
+    from gdcp.policy import PerRankPolicy
+    from gdtensor.builder import Err, Ok
+    from gdtensor.io import rank_save
+    from tests.support.setup_plans import Trace, storage_view
+
+    original = _writer_model()
+    table, layout = PerRankPolicy().plan(
+        SimpleNamespace(table=original.d_tensor_table), 8
+    )
+    disk = storage_view(table, layout, Trace())
+
+    class BadOkReader(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(False)
+
+    result = rank_save(0, replace(original, data_accessor=BadOkReader()), disk)
+    assert type(result) is Err
+    assert "expected Ok(None)" in result.value.msg
+
+    class DeclineReader(Trace):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(NotImplemented)
+
+    assert rank_save(0, replace(original, data_accessor=DeclineReader()), disk) == Ok(
+        None
+    )
+
+
+def test_real_torch_save_zip64_records_and_corrupt_tails(tmp_path):
+    import io
+    import struct
+    import torch
+    from gdcp.adapters import dcp
+
+    records = []
+    for n in (1, 8, 63, 4096, 65537):
+        buffer = io.BytesIO()
+        torch.save(torch.arange(n, dtype=torch.int32), buffer)
+        records.append(buffer.getvalue())
+    path = tmp_path / "mixed.distcp"
+    path.write_bytes(b"prefix" + b"".join(records))
+    with path.open("rb") as stream:
+        start = 6
+        for record in records:
+            oracle = dcp._payload_record(dcp._Window(stream, start, len(record)))
+            assert (
+                dcp._fast_payload_record(stream.fileno(), start, len(record)) == oracle
+            )
+            start += len(record)
+
+    record = records[1]
+    end64 = record.index(b"PK\x06\x06")
+    loc = end64 + 56
+    end = loc + 20
+    assert record[loc : loc + 4] == b"PK\x06\x07" and end + 22 == len(record)
+    payload, size = dcp._payload_record(io.BytesIO(record))
+    for offset, replacement in [
+        (end64, b"BAD!"),
+        (end64 + 4, struct.pack("<Q", 45)),
+        (end64 + 24, struct.pack("<Q", 99)),
+        (loc, b"BAD!"),
+        (loc + 8, struct.pack("<Q", end64 + 1)),
+        (loc + 16, struct.pack("<I", 2)),
+        (end + 10, b"\xff\xff"),
+        (end + 16, b"\xff" * 4),
+        (payload + size + 4, b"BAD!"),
+    ]:
+        bad = bytearray(record)
+        bad[offset : offset + len(replacement)] = replacement
+        path.write_bytes(bad)
+        with path.open("rb") as stream:
+            assert dcp._fast_payload_record(stream.fileno(), 0, len(bad)) is None
+
+
+@pytest.mark.parametrize("invalid", ["signature", "next_member", "next_archive"])
+def test_dcp_rejects_invalid_local_payload(tmp_path, invalid):
+    pytest.importorskip("torch")
+    from gdcp.adapters import dcp
+
+    record = bytearray(
+        _write_zip_record([("a/data/0", b"1234"), ("a/other", b"x" * 120)])
+    )
+    if invalid == "signature":
+        record[:4] = b"BAD!"
+    else:
+        record[28:30] = (40 if invalid == "next_member" else len(record)).to_bytes(
+            2, "little"
+        )
+    path = tmp_path / "records.distcp"
+    path.write_bytes(record * 2)
+    with path.open("rb") as stream:
+        assert dcp._fast_payload_record(stream.fileno(), 0, len(record)) is None
+        with pytest.raises(ValueError, match="local|payload"):
+            dcp._payload_record(dcp._Window(stream, 0, len(record)))

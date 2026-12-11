@@ -9,17 +9,7 @@ from types import MappingProxyType
 from typing import TypeVar, cast
 
 import torch
-from torch.distributed import (
-    GroupMember,
-    ProcessGroup,
-    all_gather_object,
-    get_backend,
-    get_process_group_ranks,
-    get_rank,
-    get_world_size,
-    is_initialized,
-)
-from torch.distributed.distributed_c10d import group
+from gdtensor_conn._torch_dist import dist
 from torch.distributed.tensor import DTensor
 
 from gdtensor.access import DTensorDataAccessor
@@ -41,6 +31,7 @@ from ..access import DataAccessorRequest
 from ..checkpointer import _save_route
 from ..state import Component, RankContext
 from . import optimizer_state as _optim
+from ._process_groups import unwrap_group
 from .access_checks import owned_digest
 from .torch_access import TorchAccessor
 
@@ -63,20 +54,20 @@ _DTYPES = {
 
 
 def _context(process_group=None) -> RankContext:
-    if process_group == GroupMember.NON_GROUP_MEMBER:
+    if process_group == dist.GroupMember.NON_GROUP_MEMBER:
         raise ValueError("current rank is not a member of process_group")
-    if process_group is not None and not isinstance(process_group, ProcessGroup):
+    if process_group is not None and not isinstance(process_group, dist.ProcessGroup):
         raise TypeError("process_group must be a torch.distributed.ProcessGroup")
-    if not is_initialized():
+    if not dist.is_initialized():
         if process_group is not None:
             raise ValueError("process_group requires initialized torch.distributed")
         return RankContext(0, 1)
-    backends = get_backend(process_group).lower().split(",")
+    backends = dist.get_backend(process_group).lower().split(",")
     if "gloo" in backends or "cpu:gloo" in backends:
         coordinator = GlooCoordinator(process_group)
     elif "nccl" in backends or "cuda:nccl" in backends:
-        selected = group.WORLD if process_group is None else process_group
-        bound = selected.bound_device_id if selected is not None else None
+        selected = dist.group.WORLD if process_group is None else process_group
+        bound = unwrap_group(selected).bound_device_id if selected is not None else None
         device = bound.index if bound is not None else None
         coordinator = NcclCoordinator(
             torch.cuda.current_device() if device is None else device, process_group
@@ -84,10 +75,15 @@ def _context(process_group=None) -> RankContext:
     else:
         raise NotImplementedError("process group must provide CPU Gloo or CUDA NCCL")
     members = (
-        None if process_group is None else tuple(get_process_group_ranks(process_group))
+        None
+        if process_group is None
+        else tuple(dist.get_process_group_ranks(process_group))
     )
     return RankContext(
-        get_rank(process_group), get_world_size(process_group), coordinator, members
+        dist.get_rank(process_group),
+        dist.get_world_size(process_group),
+        coordinator,
+        members,
     )
 
 
@@ -193,7 +189,7 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
     )
     with device:
         memberships = [{} for _ in range(ctx.world_size)]
-        all_gather_object(memberships, local, group=coordinator.group)
+        dist.all_gather_object(memberships, local, group=coordinator.group)
         if any(report.keys() != local.keys() for report in memberships):
             raise ValueError("ranks disagree on parameter mesh checkpoint keys")
         competing = {
@@ -209,7 +205,7 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
                     if ctx.rank in local[key]
                 },
             )
-            all_gather_object(digests, local_digests, group=coordinator.group)
+            dist.all_gather_object(digests, local_digests, group=coordinator.group)
     reports = [
         {key: (ranks, digest.get(key)) for key, ranks in report.items()}
         for report, digest in zip(memberships, digests, strict=True)
@@ -336,6 +332,7 @@ def build_component(
         MappingProxyType(tensors),
         ownership,
         mapping.local_offset,
+        mapping.local_tile,
     )
     accessor = _prepare_accessor(request, mapping, data_accessor)
     component = Component(
@@ -473,6 +470,7 @@ def save_checkpoint(
     prepare_save_state,
     collective_fn=_collective,
     verify_model_replicas,
+    prepare_model_snapshots=None,
     verify_optimizer_replicas,
     select_submesh_writers,
     finish_fn=_finish,
@@ -496,6 +494,7 @@ def save_checkpoint(
     def options():
         return {
             **_save_agreement_options(route, max_shard_size, hf_dtype),
+            "framework": framework,
             "custom data accessor": data_accessor is not None,
             "allow_divergent_model_replicas": allow_divergent_model_replicas,
         }
@@ -545,36 +544,43 @@ def save_checkpoint(
 
     agreement, write_metadata, replaced_model = collective_fn(ctx, materialize)
     verify_optimizer_replicas(agreement.state, snapshot)
+    gate = None
     if (
         not allow_divergent_model_replicas
         and snapshot.coordinator is not None
         and snapshot.world_size > 1
     ):
-        verify_model_replicas(agreement.state.components, snapshot)
+        prepare = verify_model_replicas
+        if (
+            prepare_model_snapshots is not None
+            and data_accessor is None
+            and replaced_model is None
+            and not isinstance(root, _hdfs.HdfsPath)
+        ):
+            prepare = prepare_model_snapshots
+        gate = prepare(agreement.state.components, snapshot)
         if replaced_model is not None:
             verify_model_replicas((replaced_model,), snapshot)
-    if components and snapshot.coordinator is not None:
-        select_submesh_writers(agreement.state, snapshot)
-        _unwrap(
-            core._agree(
-                snapshot,
-                lambda: (
-                    None,
-                    {"ordered tensor schema": core._tensor_schema(agreement.state)},
-                ),
-            )
-        )
-    if route == "safetensors":
-        result = core._save_agreed(root, agreement)
-    elif route == "dcp":
-        from . import dcp
+    with ExitStack() as cleanup:
+        if gate is not None:
+            agreement.verify_model = gate.verify
+            cleanup.callback(gate.close)
+            # Preserve replica error precedence if planning or opening staging fails.
+            cleanup.callback(gate.verify)
+        if components and snapshot.coordinator is not None:
+            select_submesh_writers(agreement.state, snapshot)
+            _unwrap(core._agree(snapshot, lambda: (None, agreement.writer_fields())))
+        if route == "safetensors":
+            result = core._save_agreed(root, agreement)
+        elif route == "dcp":
+            from . import dcp
 
-        result = dcp._save_agreed(root, agreement)
-    else:
-        result = hf._save_agreed(root, agreement, max_shard_size, write_metadata)
-    _unwrap(result)
-    if route != "HF weights":
-        collective_fn(ctx, lambda: finish_fn(agreement.state))
+            result = dcp._save_agreed(root, agreement)
+        else:
+            result = hf._save_agreed(root, agreement, max_shard_size, write_metadata)
+        _unwrap(result)
+        if route != "HF weights":
+            collective_fn(ctx, lambda: finish_fn(agreement.state))
 
 
 def _save_agreement_options(route, max_shard_size, dtype):

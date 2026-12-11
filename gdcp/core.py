@@ -34,6 +34,7 @@ from gdtensor.session import StorageSaveSession
 from gdtensor_conn._geometry import _mesh, naive_of, owned_axes, owned_intervals
 
 from . import _hdfs, desc
+from ._megatron_writers import balanced_save_view
 from ._storage_spec import layout_paths
 from ._transaction import PREFLIGHT, DirectoryTransaction
 from .backend import SafeTensorsBackend, _raise_io_interrupt
@@ -136,11 +137,25 @@ def _component_names(state):
     return tuple(component.name for component in state.components)
 
 
+def _digest_agrees(ctx, coordinator, digest):
+    agree = getattr(coordinator, "agree_digest", None)
+    if agree is not None:
+        return agree(digest)
+    # Vote-only coordinators reconstruct rank zero's digest, then compare.
+    value = int.from_bytes(digest, "big")
+    reference = 0
+    for bit in range(len(digest) * 8):
+        mask = 1 << bit
+        if coordinator.vote(ctx.rank != 0 or bool(value & mask)):
+            reference |= mask
+    return coordinator.vote(value == reference)
+
+
 def _agree(ctx, prepare):
     def describe():
         value, fields = prepare()
         canonical = desc.json_bytes(fields)
-        digest = int.from_bytes(sha256(canonical).digest()[:_DIGEST_BYTES], "big")
+        digest = sha256(canonical).digest()[:_DIGEST_BYTES]
         diagnostic = canonical.decode() if _LOG.isEnabledFor(logging.DEBUG) else None
         return value, tuple(fields), diagnostic, digest
 
@@ -152,12 +167,7 @@ def _agree(ctx, prepare):
     coordinator = ctx.coordinator
     if coordinator is None:
         return Ok(value)
-    reference = 0
-    for bit in range(_DIGEST_BYTES * 8):
-        mask = 1 << bit
-        if coordinator.vote(ctx.rank != 0 or bool(digest & mask)):
-            reference |= mask
-    if coordinator.vote(digest == reference):
+    if _digest_agrees(ctx, coordinator, digest):
         return Ok(value)
     _LOG.debug("Checkpoint agreement rank %s: %s", ctx.rank, diagnostic)
     return _agreement_error(f"ranks disagree on {', '.join(fields)}")
@@ -224,14 +234,24 @@ def _compute_view(component, tensor_ids=None):
     return ComputeDTensorsView(tensor_ids, table, component.accessor)
 
 
+def _save_compute_view(component, balance_writers, ctx):
+    compute = _compute_view(component)
+    _require(compute.check_constraints())
+    if balance_writers:
+        projected = balanced_save_view(compute, ctx.world_size)
+        if projected is not compute:
+            _require(projected.check_constraints())
+        return projected
+    return compute
+
+
 def _prepare_save(path, state, agreement, policy, backend):
     ctx = agreement.ctx
     policy = PerRankPolicy() if policy is None else policy
     backend = SafeTensorsBackend() if backend is None else backend
     prepared = []
     for component in state.components:
-        compute = _compute_view(component)
-        _require(compute.check_constraints())
+        compute = _save_compute_view(component, agreement.balance_writers, ctx)
         table, layout = policy.plan(component, ctx.world_size)
         agreement.observe()
         storage = backend.open(
@@ -271,8 +291,9 @@ def _initialize_directories(root, names):
 
 
 class _AccessorSaveSession(StorageSaveSession):
-    def __init__(self, session, accessor):
+    def __init__(self, session, accessor, verify=None):
         self.session = session
+        self.verify = verify
         self.accessor = accessor
 
     def get_file_offset(self, pos):
@@ -292,7 +313,16 @@ class _AccessorSaveSession(StorageSaveSession):
         except BaseException:
             self._abort_after_drain_failure()
             raise
+        try:
+            self._verify()
+        except BaseException:
+            self.session.abort()
+            raise
         return self.session.commit()
+
+    def _verify(self):
+        if self.verify is not None:
+            self.verify()
 
     def _abort_after_drain_failure(self):
         try:
@@ -303,6 +333,13 @@ class _AccessorSaveSession(StorageSaveSession):
     def abort(self):
         try:
             getattr(self.accessor, "_gdcp_abort", lambda: None)()
+        finally:
+            result = self._abort_storage()
+        return result
+
+    def _abort_storage(self):
+        try:
+            self._verify()
         finally:
             result = self.session.abort()
         return result
@@ -329,7 +366,7 @@ def _admit_arm(ctx, accessor):
     raise RuntimeError("another rank failed to arm checkpoint accessor")
 
 
-def _rank_save(ctx, compute, storage):
+def _rank_save(ctx, compute, storage, verify=None):
     coordinator = ctx.coordinator
     begin_save = storage.begin_save
     accessor = compute.data_accessor
@@ -356,7 +393,7 @@ def _rank_save(ctx, compute, storage):
         except BaseException:
             raw_session.abort()
             raise
-        return Ok(_AccessorSaveSession(raw_session, accessor))
+        return Ok(_AccessorSaveSession(raw_session, accessor, verify))
 
     try:
         assert begin_save is not None
@@ -370,7 +407,7 @@ def _rank_save(ctx, compute, storage):
             coordinator.vote(False)
 
 
-def _save_one(agreement, compute, storage):
+def _save_one(agreement, compute, storage, verify=None):
     ctx = agreement.ctx
     # The connector has no session leader for a completely empty component.
     # Its semantic tensor entries still live in GDCP's manifest.
@@ -389,7 +426,7 @@ def _save_one(agreement, compute, storage):
             assert storage.begin_save is not None
             return _require(storage.begin_save(storage, ctx.rank)).commit()
         return Ok(None)
-    result = _rank_save(ctx, compute, storage)
+    result = _rank_save(ctx, compute, storage, verify)
     if type(result) is Err:
         getattr(compute.data_accessor, "_gdcp_abort", lambda: None)()
     _raise_io_interrupt(storage)
@@ -401,8 +438,10 @@ def _save_one(agreement, compute, storage):
 
 def _save_components(prepared, agreement):
     for component, compute, storage in prepared:
+        verify = agreement.verify_model if component.name == "model" else None
         result = agreement.phase(
-            f"save {component.name}", lambda: _save_one(agreement, compute, storage)
+            f"save {component.name}",
+            lambda: _save_one(agreement, compute, storage, verify),
         )
         if type(result) is Err:
             return result
@@ -607,8 +646,9 @@ def _prepare_save_agreement(path, state, ctx, format_options):
     (snapshot, _, _), fields = _save_request(
         path, ctx, components, rank_state, format_options
     )
-    fields["ordered tensor schema"] = _tensor_schema(state)
-    return (snapshot, rank_state, components), fields
+    agreement = _SaveAgreement(path, state, ctx, snapshot, rank_state, components)
+    fields.update(agreement.writer_fields())
+    return agreement, fields
 
 
 def _validate_rank_state_inventory(path, inventory):
@@ -618,10 +658,12 @@ def _validate_rank_state_inventory(path, inventory):
 
 class _SaveAgreement:
     def __init__(self, path, state, context, ctx, rank_state, components):
+        self.verify_model: Callable[[], None] | None = None
         self.single_writer = (
             isinstance(_hdfs.checkpoint_path(path), _hdfs.HdfsPath)
             and ctx.world_size > 1
         )
+        self.balance_writers = state.framework == "megatron" and not self.single_writer
         self.state = state
         self.context = context
         self.ctx = ctx
@@ -630,6 +672,13 @@ class _SaveAgreement:
         self.configuration_changed = False
         self.keys_changed = False
         self.components_changed = False
+
+    def writer_fields(self):
+        return {
+            "balanced writer policy": self.balance_writers,
+            "framework": self.state.framework,
+            "ordered tensor schema": _tensor_schema(self.state),
+        }
 
     def check_file_writers(self, compute, storage):
         if not self.single_writer:
@@ -687,14 +736,9 @@ class _SaveAgreement:
 
 
 def _agree_save(path, state, context, format_options):
-    agreed = _agree(
+    return _agree(
         context, lambda: _prepare_save_agreement(path, state, context, format_options)
     )
-    if type(agreed) is Err:
-        return agreed
-    assert agreed.value is not None
-    ctx, rank_state, components = agreed.value
-    return Ok(_SaveAgreement(path, state, context, ctx, rank_state, components))
 
 
 def _transactional_save(path, agreement, action):

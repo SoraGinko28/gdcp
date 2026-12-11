@@ -288,3 +288,68 @@ def test_extra_only_core_roundtrip(tmp_path):
     assert inspected.value.storage_view == {}
     assert inspected.value.rank_state["extra_state"]["ranks"] == [0, 1]
     assert not list(tmp_path.rglob("*.safetensors"))
+
+
+@pytest.mark.parametrize("megatron_rank", [0, 1])
+def test_save_agrees_on_writer_policy_before_io(tmp_path, monkeypatch, megatron_rank):
+    import gdcp
+
+    source = numpy_checkpoint(2, initialized=True)
+    rows = {nd.global_tensor_id: nd for nd in source.table.named_d_tensors}
+    source.table.named_d_tensors[:] = [rows["step"], rows["buffer"]]
+    for replica in source.fabrics["model"].buffers.values():
+        assert replica["step"].view(np.float32).tolist() == [600]
+        assert replica["buffer"].view(np.int64).tolist() == [500, 501, 502, 503]
+    source.states[megatron_rank].framework = "megatron"
+    monkeypatch.setattr(
+        core, "_transactional_save", lambda *a: pytest.fail("began I/O")
+    )
+    results = collective(gdcp.save, tmp_path / "ckpt", source)
+    assert all(type(r) is gb.Err and "writer policy" in r.value.msg for r in results)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "placements,expected",
+    [
+        ([gb.Replicate(), gb.Shard(2)], gb.Shard(2)),
+        ([gb.Shard(0)], gb.Shard(0)),
+        ([gb.Replicate()], gb.Replicate()),
+        ([gb.Shard(1), gb.Shard(0)], gb.Shard(0)),
+        ([gb.StridedShard(1, 2), gb.Shard(1)], gb.Shard(0)),
+    ],
+)
+def test_storage_placement_preserves_only_unambiguous_shard_axis(placements, expected):
+    from gdcp.policy import storage_placement
+
+    assert storage_placement(placements) == expected
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_digest_agreement_preserves_vote_only_coordinators(batch):
+    from gdcp.state import RankContext
+
+    class Votes:
+        def __init__(self):
+            self.votes = 0
+
+        def vote(self, ok):
+            self.votes += 1
+            return ok
+
+        def wait(self):
+            raise AssertionError("unexpected barrier")
+
+    class Batch(Votes):
+        def agree_digest(self, digest):
+            assert isinstance(digest, bytes) and len(digest) == 8
+            return False
+
+    coord = Batch() if batch else Votes()
+    result = core._agree(RankContext(0, 1, coord), lambda: (17, {"schema": "a"}))
+    if batch:
+        assert type(result) is gb.Err and "schema" in result.value.msg
+        assert coord.votes == 1
+    else:
+        assert result == gb.Ok(17)
+        assert coord.votes == 66

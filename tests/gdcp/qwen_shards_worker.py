@@ -74,7 +74,7 @@ def inventory(model, optimizer):
     return result
 
 
-def verify_payload(tensor, item, offset, key):
+def verify_payload(tensor, item, offset, key, axis=0):
     target, name, field = item
     assert tensor.dtype == target.dtype, key
     flat = tensor.reshape(-1)
@@ -87,17 +87,35 @@ def verify_payload(tensor, item, offset, key):
     table = reference(name, False)[field].to(target.dtype)
     for i in range(0, flat.numel(), 2**20):
         chunk = flat[i : i + 2**20]
-        expected = table[(torch.arange(chunk.numel()) + offset + i) % 257]
+        indices = torch.arange(chunk.numel()) + i
+        if axis:
+            packed = math.prod(tensor.shape[axis:])
+            stride = math.prod(target.shape[axis:])
+            indices = (indices // packed) * stride + indices % packed
+        expected = table[(indices + offset) % 257]
         assert torch.equal(chunk.view(torch.uint8), expected.view(torch.uint8)), (
             key,
             offset + i,
         )
 
 
-def expected_slots(t, world):
+def storage_axis(t):
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    shards = (
+        [p for p in t.placements if not isinstance(p, Replicate)]
+        if isinstance(t, DTensor)
+        else []
+    )
+    axes = {p.dim for p in shards if type(p) is Shard}
+    return axes.pop() if len(axes) == 1 and all(type(p) is Shard for p in shards) else 0
+
+
+def expected_slots(t, world, axis=None):
     from torch.distributed.tensor import DTensor, Replicate
 
-    rows = t.size(0) if t.ndim else 1
+    axis = storage_axis(t) if axis is None else axis
+    rows = t.size(axis) if t.ndim else 1
     if not isinstance(t, DTensor) or all(
         isinstance(p, Replicate) for p in t.placements
     ):
@@ -300,10 +318,15 @@ def verify_dcp_chunks(
 ):
     from torch.distributed.checkpoint.metadata import MetadataIndex
 
+    axis = storage_axis(target)
     for i, chunk in enumerate(spec.chunks):
-        lo = chunk.offsets[0] if chunk.offsets else 0
-        hi = lo + (chunk.sizes[0] if chunk.sizes else 1)
-        assert tuple(chunk.sizes[1:]) == tuple(target.shape[1:])
+        lo = chunk.offsets[axis] if chunk.offsets else 0
+        hi = lo + (chunk.sizes[axis] if chunk.sizes else 1)
+        assert all(
+            size == target.size(dim) and chunk.offsets[dim] == 0
+            for dim, size in enumerate(chunk.sizes)
+            if dim != axis
+        )
         record = metadata.storage_data[MetadataIndex(name, chunk.offsets)]
         if ranks is not None:
             physical.setdefault(key, []).append(
@@ -313,6 +336,7 @@ def verify_dcp_chunks(
                     component + "/" + record.relative_path,
                     record.offset,
                     record.length,
+                    axis,
                 ]
             )
         owner = i if target.ndim and name != "replica_probe" else owners[key]
@@ -359,7 +383,8 @@ def verify_safetensors_entry(
     if fmt == "safetensors" and file.parent.name == "optimizer":
         key = "optimizer." + key
     t = items[key][0]
-    spans = expected_slots(t, world)
+    axis = 0 if fmt == "hf" else storage_axis(t)
+    spans = expected_slots(t, world, axis)
     if fmt == "safetensors":
         owner = (
             int(slot)
@@ -371,10 +396,12 @@ def verify_safetensors_entry(
         assert file.name == f"__{owner}_0.safetensors", (file, entry)
 
     lo, hi = (
-        spans[int(slot)] if sep and len(spans) > 1 else (0, t.shape[0] if t.ndim else 1)
+        spans[int(slot)]
+        if sep and len(spans) > 1
+        else (0, t.shape[axis] if t.ndim else 1)
     )
     if ranks is not None:
-        width = math.prod(t.shape[1:]) * t.element_size()
+        width = math.prod(t.shape[:axis] + t.shape[axis + 1 :]) * t.element_size()
         for start, end in spans if fmt == "hf" else [(lo, hi)]:
             physical.setdefault(key, []).append(
                 [
@@ -383,16 +410,21 @@ def verify_safetensors_entry(
                     str(file.relative_to(path)),
                     offsets[entry] + (start - lo) * width,
                     (end - start) * width,
+                    axis,
                 ]
             )
     actual = reader.get_tensor(entry)
-    expected_shape = [] if not t.ndim and fmt == "hf" else [hi - lo, *t.shape[1:]]
+    expected_shape = list(t.shape)
+    if t.ndim:
+        expected_shape[axis] = hi - lo
+    elif fmt != "hf":
+        expected_shape = [1]
     assert list(actual.shape) == expected_shape, (
         key,
         actual.shape,
         expected_shape,
     )
-    verify_payload(actual, items[key], lo * math.prod(t.shape[1:]), key)
+    verify_payload(actual, items[key], lo * math.prod(t.shape[axis + 1 :]), key, axis)
     seen[key].append((lo, hi))
 
 
