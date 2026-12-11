@@ -1,7 +1,10 @@
 """Access live local torch tensors as raw bytes, including BF16 and scalars."""
 
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
+from hashlib import sha256
+from tempfile import TemporaryFile
 from itertools import accumulate
 from math import prod
 
@@ -212,6 +215,99 @@ def _flat_bytes(host):
     return host.as_strided((host.numel(),), (1,)).view(torch.uint8)
 
 
+_MAX_SNAPSHOT_BYTES = 256 << 20
+_SPILL_CHUNK_BYTES = 4 << 20
+
+
+def _host_copy(tensor):
+    return tensor.to(device="cpu", memory_format=torch.contiguous_format, copy=True)
+
+
+def _bytes(tensor):
+    return memoryview(_flat_bytes(tensor).numpy())
+
+
+def _hash(view):
+    return sha256(view).digest()
+
+
+def _chunks(tensor, max_elements):
+    if tensor.is_contiguous():
+        yield from tensor.view(-1).split(max_elements)
+    elif tensor.numel() <= max_elements:
+        yield tensor
+    else:
+        rows = max(1, max_elements // (tensor.numel() // tensor.shape[0]))
+        for part in tensor.split(rows):
+            yield from _chunks(
+                part.squeeze(0) if len(part) == 1 else part, max_elements
+            )
+
+
+class ReplicaSnapshots:
+    def __init__(self, sizes):
+        self.sizes = sizes
+        self.digests = {}
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.pending = None
+        self.spool = None
+
+    def release(self):
+        if self.spool is not None:
+            self.spool.close()
+            self.spool = None
+        if self.pending is not None:
+            key, future = self.pending
+            self.digests[key] = future.result()
+            self.pending = None
+
+    def capture(self, key, tensor, *, writer):
+        self.release()
+        size = self.sizes[key]
+        if size != tensor.numel() * tensor.element_size():
+            raise ValueError(f"{key}: replica size differs from packed local tensor")
+        if size > _MAX_SNAPSHOT_BYTES:
+            self._stream(key, tensor, writer)
+            return None
+        host = _host_copy(tensor)
+        self.pending = key, self.pool.submit(_hash, _bytes(host))
+        return host
+
+    def _stream(self, key, tensor, writer):
+        # Unusually large shards still cross the device boundary once. Only a
+        # writer needs random access for tiles; retain its bytes on private disk.
+        digest = sha256()
+        if writer:
+            self.spool = TemporaryFile()
+        step = max(
+            1, min(_SPILL_CHUNK_BYTES, _MAX_SNAPSHOT_BYTES) // tensor.element_size()
+        )
+        for chunk in _chunks(tensor, step):
+            view = _bytes(_host_copy(chunk))
+            digest.update(view)
+            self._spool_chunk(view)
+            del view
+        self.digests[key] = digest.digest()
+
+    def _spool_chunk(self, view):
+        if self.spool is not None and self.spool.write(view) != len(view):
+            raise OSError("short write to replica snapshot")
+
+    def read(self, offset, size):
+        assert self.spool is not None
+        self.spool.seek(offset)
+        host = torch.empty(size, dtype=torch.uint8, device="cpu")
+        if self.spool.readinto(_bytes(host)) != size:
+            raise OSError("short read from replica snapshot")
+        return host
+
+    def close(self):
+        try:
+            self.release()
+        finally:
+            self.pool.shutdown(wait=True)
+
+
 def _byte_view(flat, base, width, counts, strides):
     if _tile_end(base, width, counts, strides) > flat.numel():
         raise ValueError("tile is outside the local tensor")
@@ -283,6 +379,7 @@ class TorchAccessor(DTensorDataAccessor):
         self._mode = None
         self._written = 0
         self._finished = set()
+        self.replica_snapshots: ReplicaSnapshots | None = None
         self._pinned = None
 
     def _pinned_view(self, tensor):
@@ -301,6 +398,8 @@ class TorchAccessor(DTensorDataAccessor):
         if self._mode == "write" and self._written:
             _finish_write(self._key, self._tensor, self._host, self._written)
             _sync_pinned_write(self._tensor, self._host)
+        if self.replica_snapshots is not None:
+            self.replica_snapshots.release()
         self._finished.add(self._key)
         self._key = self._tensor = self._host = self._mode = None
         self._written = 0
@@ -322,7 +421,11 @@ class TorchAccessor(DTensorDataAccessor):
         tensor = _local_tensor(self.tensors[key])
         if tensor.is_meta and tensor.numel():
             raise ValueError(f"{key}: meta tensor requires a data accessor")
-        host = _stage_host(tensor, mode, self._pinned_view)
+        snapshots = self.replica_snapshots
+        if mode == "read" and snapshots is not None and key in snapshots.sizes:
+            host = snapshots.capture(key, tensor, writer=True)
+        else:
+            host = _stage_host(tensor, mode, self._pinned_view)
         self._key, self._tensor, self._host, self._mode = key, tensor, host, mode
 
     def local_offset(self, key, offset, size):
@@ -404,6 +507,8 @@ class TorchAccessor(DTensorDataAccessor):
             rng.global_tensor_id, rng.global_tensor_offset, rng.size
         )
         self._stage(rng.global_tensor_id, mode)
+        if self._host is None and self.replica_snapshots is not None:
+            return self.replica_snapshots.read(offset, rng.size)
         assert self._host is not None
         data = _flat_bytes(self._host)
         if offset < 0 or offset + rng.size > data.numel():
@@ -443,6 +548,8 @@ class TorchAccessor(DTensorDataAccessor):
             return NotImplemented
         packed = _packed_array(buffer, width, counts, loading)
         self._stage(key, "write" if loading else "read")
+        if self._host is None and self.replica_snapshots is not None:
+            return NotImplemented
         assert self._host is not None
         flat = _flat_bytes(self._host)
         view = _byte_view(flat, local[0], width, counts, local[1])

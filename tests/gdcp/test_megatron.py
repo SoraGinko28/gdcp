@@ -2931,3 +2931,25 @@ def test_megatron_adam_singleton_stride_roundtrip(tmp_path, fmt):
     MegatronCheckpointer.load(tmp_path, state)
     assert optimizer.state[model.weight]["exp_avg"].data_ptr() == moment.data_ptr()
     assert storage.tolist() == [3.0, 5.0, 7.0]
+
+
+def test_strict_model_replica_snapshots(tmp_path):
+    pytest.importorskip("torch")
+    _run_worker(tmp_path, "replica-snapshots", world_size=2, timeout=60)
+
+
+def test_large_replica_snapshot_streams_packed_noncontiguous_bytes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from gdcp.adapters import torch_access as snap
+
+    tensor = torch.arange(36, dtype=torch.float32).reshape(6, 6).T
+    expected = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+    monkeypatch.setattr(snap, "_MAX_SNAPSHOT_BYTES", 16)
+    snapshots = snap.ReplicaSnapshots({"x": len(expected)})
+    assert snapshots.capture("x", tensor, writer=True) is None
+    tensor.zero_()
+    assert snapshots.read(8, 16).numpy().tobytes() == expected[8:24]
+    snapshots.close()
+    assert snapshots.spool is None
+    assert snapshots.digests["x"] == sha256(expected).digest()

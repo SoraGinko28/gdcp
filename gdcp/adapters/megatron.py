@@ -46,6 +46,7 @@ from ._megatron_optimizer import (
     ReplicatedMegatronOptimizerAccessor,
     StreamingMegatronOptimizerAccessor,
 )
+from .torch_access import ReplicaSnapshots, TorchAccessor, _local_tensor
 from .access_checks import owned_digest, owned_digests_batched
 
 _DEFAULT_OWNED_DIGEST = owned_digest
@@ -1990,7 +1991,68 @@ def _component_replicas(component):
             yield component, key, owner_key, request.tensors[key]
 
 
-def _verify_replicas(components, ctx: RankContext, name: str):
+def _snapshot_candidate(component, tensor):
+    return (
+        type(component.accessor) is TorchAccessor
+        and component.source_accessor is component.accessor
+        and tensor.device.type == "cuda"
+    )
+
+
+class _ModelReplicaGate:
+    def __init__(self, component, candidates, ctx):
+        self.component, self.candidates, self.ctx = component, candidates, ctx
+        self.snapshots = ReplicaSnapshots(
+            {key: owner[1] for _, key, owner, _ in candidates}
+        )
+        component.accessor.replica_snapshots = self.snapshots
+        self.checked = False
+        self.error = None
+
+    def _report(self):
+        self.component.accessor.finish()
+        report = {}
+        for _, key, owner, tensor in self.candidates:
+            self._finish_digest(key, tensor)
+            report[owner] = (
+                tuple(tensor.shape),
+                tensor.dtype,
+                self.snapshots.digests[key],
+            )
+        return report
+
+    def _finish_digest(self, key, tensor):
+        if key not in self.snapshots.digests:
+            self.snapshots.capture(key, _local_tensor(tensor), writer=False)
+            self.snapshots.release()
+
+    def verify(self):
+        # Both commit and abort enter this collective before the storage
+        # session's first vote. Keep the original exception across Result APIs.
+        if self.checked:
+            self._raise_saved_error()
+            return
+        self.checked = True
+        try:
+            local = runtime._collective(
+                self.ctx, self._report, label="Megatron replica digest"
+            )
+            counts = _compare_replica_reports(gather(self.ctx, local), "model")
+            _check_accessor_replica_counts(self.component, counts)
+        except BaseException as exc:
+            self.error = exc
+            raise
+
+    def _raise_saved_error(self):
+        if self.error is not None:
+            raise self.error
+
+    def close(self):
+        self.component.accessor.replica_snapshots = None
+        self.snapshots.close()
+
+
+def _verify_replicas(components, ctx: RankContext, name: str, *, fuse=False):
     if ctx.world_size == 1:
         return
     optimizer_component = None
@@ -2019,6 +2081,20 @@ def _verify_replicas(components, ctx: RankContext, name: str):
     if ctx.coordinator is not None and ctx.coordinator.vote(not candidates):
         return
 
+    if fuse and ctx.coordinator is not None:
+        component = next((c for c in components if c.name == name), None)
+        eligible = (
+            component is not None
+            and type(component.accessor) is TorchAccessor
+            and all(_snapshot_candidate(c, tensor) for c, _, _, tensor in candidates)
+        )
+        if ctx.coordinator.vote(eligible):
+            return runtime._collective(
+                ctx,
+                lambda: _ModelReplicaGate(component, candidates, ctx),
+                label="Megatron replica snapshots",
+            )
+
     def report():
         if owned_digest is _DEFAULT_OWNED_DIGEST and len(candidates) > 1:
             digests = owned_digests_batched(
@@ -2041,14 +2117,19 @@ def _verify_replicas(components, ctx: RankContext, name: str):
     reports = gather(
         ctx, runtime._collective(ctx, report, label="Megatron replica digest")
     )
+    counts = _compare_replica_reports(reports, name)
+    if optimizer_component is not None:
+        _check_accessor_replica_counts(optimizer_component, counts)
+
+
+def _compare_replica_reports(reports, name):
     first = {}
     counts = Counter()
     for ownership, value in chain.from_iterable(record.items() for record in reports):
         counts[ownership] += 1
         if first.setdefault(ownership, value) != value:
             raise ValueError(f"Megatron {name} replica differs for {ownership[0]}")
-    if optimizer_component is not None:
-        _check_accessor_replica_counts(optimizer_component, counts)
+    return counts
 
 
 def _check_accessor_replica_counts(component, counts):
@@ -2060,7 +2141,7 @@ def _check_accessor_replica_counts(component, counts):
     for (key, nbytes, _), count in counts.items():
         if count != factors[key]:
             raise ValueError(
-                f"Megatron optimizer replica participant count differs for {key}"
+                f"Megatron {component.name} replica participant count differs for {key}"
             )
         covered[key] += nbytes
     for named in component.table.named_d_tensors:
@@ -2068,7 +2149,7 @@ def _check_accessor_replica_counts(component, counts):
         meta = named.d_tensor.global_tensor_meta
         if factors[key] > 1 and covered[key] != prod(meta.global_shape) * meta.itemsize:
             raise ValueError(
-                f"Megatron optimizer replica participant count differs for {key}"
+                f"Megatron {component.name} replica participant count differs for {key}"
             )
 
 
@@ -2801,6 +2882,7 @@ def save_checkpoint(
             _prepare_save_state, unpadded_vocab_size=unpadded_vocab_size
         ),
         verify_model_replicas=partial(_verify_replicas, name="model"),
+        prepare_model_snapshots=partial(_verify_replicas, name="model", fuse=True),
         verify_optimizer_replicas=lambda state, ctx: _verify_replicas(
             state.components, ctx, "optimizer"
         ),

@@ -470,6 +470,7 @@ def save_checkpoint(
     prepare_save_state,
     collective_fn=_collective,
     verify_model_replicas,
+    prepare_model_snapshots=None,
     verify_optimizer_replicas,
     select_submesh_writers,
     finish_fn=_finish,
@@ -543,33 +544,43 @@ def save_checkpoint(
 
     agreement, write_metadata, replaced_model = collective_fn(ctx, materialize)
     verify_optimizer_replicas(agreement.state, snapshot)
+    gate = None
     if (
         not allow_divergent_model_replicas
         and snapshot.coordinator is not None
         and snapshot.world_size > 1
     ):
-        verify_model_replicas(agreement.state.components, snapshot)
+        prepare = verify_model_replicas
+        if (
+            prepare_model_snapshots is not None
+            and data_accessor is None
+            and replaced_model is None
+            and not isinstance(root, _hdfs.HdfsPath)
+        ):
+            prepare = prepare_model_snapshots
+        gate = prepare(agreement.state.components, snapshot)
         if replaced_model is not None:
             verify_model_replicas((replaced_model,), snapshot)
-    if components and snapshot.coordinator is not None:
-        select_submesh_writers(agreement.state, snapshot)
-        _unwrap(
-            core._agree(
-                snapshot,
-                lambda: (None, agreement.writer_fields()),
-            )
-        )
-    if route == "safetensors":
-        result = core._save_agreed(root, agreement)
-    elif route == "dcp":
-        from . import dcp
+    with ExitStack() as cleanup:
+        if gate is not None:
+            agreement.verify_model = gate.verify
+            cleanup.callback(gate.close)
+            # Preserve replica error precedence if planning or opening staging fails.
+            cleanup.callback(gate.verify)
+        if components and snapshot.coordinator is not None:
+            select_submesh_writers(agreement.state, snapshot)
+            _unwrap(core._agree(snapshot, lambda: (None, agreement.writer_fields())))
+        if route == "safetensors":
+            result = core._save_agreed(root, agreement)
+        elif route == "dcp":
+            from . import dcp
 
-        result = dcp._save_agreed(root, agreement)
-    else:
-        result = hf._save_agreed(root, agreement, max_shard_size, write_metadata)
-    _unwrap(result)
-    if route != "HF weights":
-        collective_fn(ctx, lambda: finish_fn(agreement.state))
+            result = dcp._save_agreed(root, agreement)
+        else:
+            result = hf._save_agreed(root, agreement, max_shard_size, write_metadata)
+        _unwrap(result)
+        if route != "HF weights":
+            collective_fn(ctx, lambda: finish_fn(agreement.state))
 
 
 def _save_agreement_options(route, max_shard_size, dtype):

@@ -473,9 +473,9 @@ def _save_prepare(path, state, ctx, max_shard_size, *, agreement=None):
     return combined, objects, compute, storage
 
 
-def _save_io(ctx, combined, compute, storage):
+def _save_io(ctx, combined, compute, storage, verify=None):
     try:
-        result = core._rank_save(ctx, compute, storage)
+        result = core._rank_save(ctx, compute, storage, verify)
         _raise_io_interrupt(storage)
         if type(result) is Err:
             getattr(combined.accessor, "_gdcp_abort", lambda: None)()
@@ -546,7 +546,8 @@ def _save_staged(
     if type(result) is Err:
         return result
     result = agreement.phase(
-        "HF save", lambda: _save_io(ctx, combined, compute, storage)
+        "HF save",
+        lambda: _save_io(ctx, combined, compute, storage, agreement.verify_model),
     )
     if type(result) is Err:
         return result

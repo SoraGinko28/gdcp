@@ -291,8 +291,9 @@ def _initialize_directories(root, names):
 
 
 class _AccessorSaveSession(StorageSaveSession):
-    def __init__(self, session, accessor):
+    def __init__(self, session, accessor, verify=None):
         self.session = session
+        self.verify = verify
         self.accessor = accessor
 
     def get_file_offset(self, pos):
@@ -312,7 +313,16 @@ class _AccessorSaveSession(StorageSaveSession):
         except BaseException:
             self._abort_after_drain_failure()
             raise
+        try:
+            self._verify()
+        except BaseException:
+            self.session.abort()
+            raise
         return self.session.commit()
+
+    def _verify(self):
+        if self.verify is not None:
+            self.verify()
 
     def _abort_after_drain_failure(self):
         try:
@@ -323,6 +333,13 @@ class _AccessorSaveSession(StorageSaveSession):
     def abort(self):
         try:
             getattr(self.accessor, "_gdcp_abort", lambda: None)()
+        finally:
+            result = self._abort_storage()
+        return result
+
+    def _abort_storage(self):
+        try:
+            self._verify()
         finally:
             result = self.session.abort()
         return result
@@ -349,7 +366,7 @@ def _admit_arm(ctx, accessor):
     raise RuntimeError("another rank failed to arm checkpoint accessor")
 
 
-def _rank_save(ctx, compute, storage):
+def _rank_save(ctx, compute, storage, verify=None):
     coordinator = ctx.coordinator
     begin_save = storage.begin_save
     accessor = compute.data_accessor
@@ -376,7 +393,7 @@ def _rank_save(ctx, compute, storage):
         except BaseException:
             raw_session.abort()
             raise
-        return Ok(_AccessorSaveSession(raw_session, accessor))
+        return Ok(_AccessorSaveSession(raw_session, accessor, verify))
 
     try:
         assert begin_save is not None
@@ -390,7 +407,7 @@ def _rank_save(ctx, compute, storage):
             coordinator.vote(False)
 
 
-def _save_one(agreement, compute, storage):
+def _save_one(agreement, compute, storage, verify=None):
     ctx = agreement.ctx
     # The connector has no session leader for a completely empty component.
     # Its semantic tensor entries still live in GDCP's manifest.
@@ -409,7 +426,7 @@ def _save_one(agreement, compute, storage):
             assert storage.begin_save is not None
             return _require(storage.begin_save(storage, ctx.rank)).commit()
         return Ok(None)
-    result = _rank_save(ctx, compute, storage)
+    result = _rank_save(ctx, compute, storage, verify)
     if type(result) is Err:
         getattr(compute.data_accessor, "_gdcp_abort", lambda: None)()
     _raise_io_interrupt(storage)
@@ -421,8 +438,10 @@ def _save_one(agreement, compute, storage):
 
 def _save_components(prepared, agreement):
     for component, compute, storage in prepared:
+        verify = agreement.verify_model if component.name == "model" else None
         result = agreement.phase(
-            f"save {component.name}", lambda: _save_one(agreement, compute, storage)
+            f"save {component.name}",
+            lambda: _save_one(agreement, compute, storage, verify),
         )
         if type(result) is Err:
             return result
@@ -639,6 +658,7 @@ def _validate_rank_state_inventory(path, inventory):
 
 class _SaveAgreement:
     def __init__(self, path, state, context, ctx, rank_state, components):
+        self.verify_model: Callable[[], None] | None = None
         self.single_writer = (
             isinstance(_hdfs.checkpoint_path(path), _hdfs.HdfsPath)
             and ctx.world_size > 1
