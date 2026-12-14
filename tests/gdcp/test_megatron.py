@@ -161,9 +161,14 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
     with pytest.raises(RuntimeError, match="cannot reorder"):
         stream._gdcp_prepare_order(["last", "first"])
     assert type(access(first, callback)) is Ok
+    first_window = stream._canonical
+    assert first_window is not None
     assert type(access(last, callback)) is Ok
+    assert stream._canonical is not None
+    assert stream._canonical.data_ptr() == first_window.data_ptr()
     assert type(access(first, callback)) is Err
     stream._gdcp_drain()
+    assert stream._host is None
     stream.finish()
     stream._gdcp_abort()
     assert type(access(last, callback)) is Err

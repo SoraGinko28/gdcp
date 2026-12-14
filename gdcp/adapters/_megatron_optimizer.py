@@ -1558,11 +1558,34 @@ def _append_alias_digests(field, start, model_offset, round_limit, canonical, ta
         target.append((field.name, model_offset + offset, count, digest))
 
 
-def _unpack_local_rounds(rounds, window, next_round, read_input, unpack_fn, canonical):
-    for batch in rounds:
-        next_round(window)
-        for item in batch:
-            unpack_fn(item, read_input(item, canonical), canonical)
+def _split_transfers(transfers, rank):
+    """Every participant sees the same remote stream, even ranks with no traffic."""
+    local, remote = [], []
+    self_sizes = Counter()
+    for item in transfers:
+        if item.sender != item.receiver:
+            remote.append(item)
+            continue
+        self_sizes[item.sender] += item.count
+        if item.sender == rank:
+            local.append(item)
+    return local, remote, max(self_sizes.values(), default=0)
+
+
+def _peer_batches(window, transfers, rank, limit, local, remote, largest_local):
+    # Preserve the packing and abort boundaries leading up to the global
+    # alias verdict. Mutable payloads can batch local and remote work independently.
+    if window.verifies:
+        for i, batch in enumerate(_batches(transfers, limit), 1):
+            direct, peers, _ = _split_transfers(batch, rank)
+            yield direct, peers, i == window.rounds
+        return
+    # Even an idle participant must reach the same readiness votes.
+    total = max(largest_local, sum(t.count for t in remote))
+    direct = _batches(local, limit)
+    peers = _batches(remote, limit)
+    for offset in range(0, total, limit):
+        yield next(direct, []), next(peers, []), offset + limit >= total
 
 
 class _OptimizerAccessor(DTensorDataAccessor):
@@ -1648,15 +1671,16 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
         self.locations: dict[str, tuple[int, int]] = {}
         self._state = _StreamState.UNARMED
         self._current = -1
+        self._staging_domain = None
+        self._host: Tensor | None = None
         self._canonical: Tensor | None = None
         self._send: Tensor | None = None
         self._receive: Tensor | None = None
         self._legacy: BinaryIO | None = None
         self._legacy_order = False
         self.schedule: list[TransferEvent | WorldVerifyEvent] = []
-        self.event_pos = self.round_pos = 0
+        self.event_pos = 0
         self._aborted = False
-        self._staging_domain = None
         self._world_verify_pending = False
         self._mismatch: ValueError | None = None
         self._validation_error: Exception | None = None
@@ -1758,7 +1782,7 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
             raise RuntimeError(
                 "Megatron optimizer accessor needs an unarmed tensor order"
             )
-        self.event_pos = self.round_pos = 0
+        self.event_pos = 0
         self._state = _StreamState.ARMED
 
     def _gdcp_disarm(self):
@@ -1767,7 +1791,7 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
 
     def _settle(self):
         self._state = _StreamState.SETTLED
-        self._canonical = self._send = self._receive = None
+        self._host = self._canonical = self._send = self._receive = None
         self._alias_digests.clear()
         if self._legacy is not None:
             legacy, self._legacy = self._legacy, None
@@ -1775,12 +1799,6 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
 
     def _next_event(self):
         self.event_pos += 1
-        self.round_pos = 0
-
-    def _next_round(self, window):
-        self.round_pos += 1
-        if self.round_pos == window.rounds + (window.transport == "vocab"):
-            self._next_event()
 
     def _gdcp_abort(self):
         if self._state is not _StreamState.ARMED:
@@ -1908,7 +1926,21 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
             self._exchange(window, self._canonical)
 
     def _window_buffer(self, window):
-        return torch.empty(window.local_size, dtype=window.dtype, device="cpu")
+        # One allocation covers every projected window, including legacy replay
+        # and windows of different dtypes. Empty participants need no padding.
+        if self._host is None:
+            size = max(w.local_size * w.dtype.itemsize for w in self.windows)
+            pin = any(t.device.type == "cuda" for t in self.transports.values()) or any(
+                tensor.is_cuda
+                for shard in self.optimizer.local.values()
+                for tensor in shard.fields.values()
+            )
+            self._host = torch.empty(
+                size, dtype=torch.uint8, device="cpu", pin_memory=pin
+            )
+        return self._host[: window.local_size * window.dtype.itemsize].view(
+            window.dtype
+        )
 
     def _stage_legacy(self, canonical):
         if self._legacy is None:
@@ -1977,40 +2009,27 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
         except Exception as exc:
             return Err(InvalidArgumentError("global_range", str(exc)))
 
-    def _rounds(self, window):
-        transfers = (
-            item
-            for key in window.keys
-            for item in self.optimizer.transfers(
+    def _transfers(self, window):
+        for key in window.keys:
+            yield from self.optimizer.transfers(
                 key, self.global_fields[key], self.loading
             )
-        )
-        return _batches(transfers, max(1, self.round_limit // window.dtype.itemsize))
 
     @torch.no_grad()
     def _exchange(self, window, canonical):
         event = self.schedule[self.event_pos]
         assert isinstance(event, TransferEvent) and event.window is window
         transport = event.transport
-        staging_domain = "vocab" if window.transport == "vocab" else window.domain
-        if self._staging_domain != staging_domain or (
-            self._send is not None and self._send.dtype != window.dtype
-        ):
+        domain = "vocab" if window.transport == "vocab" else window.domain
+        if self._staging_domain != domain:
+            self._staging_domain = domain
             self._send = self._receive = None
-            self._staging_domain = staging_domain
         if window.rounds == 0:
             self._next_event()
             return
         if transport.size == 1:
-            _unpack_local_rounds(
-                self._rounds(window),
-                window,
-                self._next_round,
-                self._input,
-                self._unpack,
-                canonical,
-            )
-            self._finish_vocab_exchange(event)
+            self._next_event()
+            self._exchange_local(window, canonical)
             return
         guard = (
             torch.cuda.device(transport.device)
@@ -2019,54 +2038,73 @@ class StreamingMegatronOptimizerAccessor(_OptimizerAccessor):
         )
         with guard:
             self._exchange_peers(event, canonical)
-            self._finish_vocab_exchange(event)
+        if window.transport == "vocab":
+            self._exchange_vote(transport)
+            self._next_event()
 
-    def _finish_vocab_exchange(self, event):
-        if event.window.transport == "vocab":
-            self._exchange_vote(event.transport)
-            self._next_round(event.window)
+    def _exchange_local(self, window, canonical):
+        limit = max(1, self.round_limit // window.dtype.itemsize)
+        for item in chain.from_iterable(_batches(self._transfers(window), limit)):
+            self._unpack(item, self._input(item, canonical), canonical)
+
+    @staticmethod
+    def _staging_buffer(buffer, size, dtype, device):
+        if (
+            buffer is None
+            or buffer.numel() < size
+            or buffer.dtype != dtype
+            or buffer.device != device
+        ):
+            return torch.empty(size, dtype=dtype, device=device)
+        return buffer
 
     def _exchange_peers(self, event, canonical):
         rank, device = event.transport.rank, event.transport.device
-        dtype = event.window.dtype
-        max_send = max_receive = 0
-        for batch in self._rounds(event.window):
-            max_send = max(
-                max_send, sum(item.count for item in batch if item.sender == rank)
-            )
-            max_receive = max(
-                max_receive, sum(item.count for item in batch if item.receiver == rank)
-            )
-        if (
-            self._send is None
-            or self._send.numel() < max_send
-            or self._send.dtype != dtype
-            or self._send.device != device
+        window = event.window
+        transfers = list(self._transfers(window))
+        local, remote, largest_local = _split_transfers(transfers, rank)
+        limit = max(1, self.round_limit // window.dtype.itemsize)
+        sends = sum(t.count for t in remote if t.sender == rank)
+        receives = sum(t.count for t in remote if t.receiver == rank)
+        self._send = self._staging_buffer(
+            self._send, min(limit, sends), window.dtype, device
+        )
+        self._receive = self._staging_buffer(
+            self._receive, min(limit, receives), window.dtype, device
+        )
+        for direct, peers, last in _peer_batches(
+            window, transfers, rank, limit, local, remote, largest_local
         ):
-            self._send = None
-            self._send = torch.empty(max_send, dtype=dtype, device=device)
-        if (
-            self._receive is None
-            or self._receive.numel() < max_receive
-            or self._receive.dtype != dtype
-            or self._receive.device != device
-        ):
-            self._receive = None
-            self._receive = torch.empty(max_receive, dtype=dtype, device=device)
-        for batch in self._rounds(event.window):
-            self._exchange_round(event, batch, canonical, self._send, self._receive)
+            self._exchange_round(event, peers, canonical, direct, last)
 
-    def _exchange_round(self, event, batch, canonical, send, receive):
+    def _exchange_round(self, event, batch, canonical, local, last):
         transport = event.transport
-        packed = _pack_exchange(
-            transport, batch, lambda item: self._input(item, canonical), send, receive
-        )
+        direct = [(item, self._input(item, canonical)) for item in local]
+        packed = None
+        if batch:
+            packed = _pack_exchange(
+                transport,
+                batch,
+                lambda item: self._input(item, canonical),
+                self._send,
+                self._receive,
+            )
         self._exchange_vote(transport)
-        _exchange_packed(transport, packed)
-        self._next_round(event.window)
-        _unpack_exchange(
-            packed, lambda item, payload: self._unpack(item, payload, canonical)
-        )
+        if packed is not None:
+            _exchange_packed(transport, packed)
+        # Advance before fallible unpacking so an abort votes at the next
+        # rendezvous. Vocabulary events have their own final verdict.
+        self._next_round(event.window, last)
+        for item, payload in direct:
+            self._unpack(item, payload, canonical)
+        if packed is not None:
+            _unpack_exchange(
+                packed, lambda item, payload: self._unpack(item, payload, canonical)
+            )
+
+    def _next_round(self, window, last):
+        if last and window.transport != "vocab":
+            self._next_event()
 
     def _exchange_vote(self, transport):
         if transport.coordinator is not None and not transport.coordinator.vote(True):

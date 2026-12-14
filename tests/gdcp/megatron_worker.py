@@ -1047,9 +1047,16 @@ def run_streaming(root, groups):
     original_arm = stream._gdcp_arm
     original_drain = stream._gdcp_drain
     original_group = hf._group_storage_rows
+    original_packed = adapter._exchange_packed
     completed = []
 
+    def exchange_packed(transport, packed):
+        send_sizes, receive_sizes = packed[3:5]
+        assert send_sizes[transport.rank] == receive_sizes[transport.rank] == 0
+        original_packed(transport, packed)
+
     def arm(self):
+        assert self._host is None
         assert self._send is None and self._receive is None and self._canonical is None
         original_arm(self)
 
@@ -1086,6 +1093,7 @@ def run_streaming(root, groups):
     def drain(self):
         armed = self._state is adapter._StreamState.ARMED
         original_drain(self)
+        assert self._host is None
         assert self._send is None and self._receive is None and self._canonical is None
         assert self._legacy is None
         if armed:
@@ -1105,6 +1113,7 @@ def run_streaming(root, groups):
         patch.object(adapter, "_WINDOW_BUDGET", 64),
         patch.object(stream, "_gdcp_arm", arm),
         patch.object(stream, "_exchange", exchange),
+        patch.object(adapter, "_exchange_packed", exchange_packed),
         patch.object(stream, "_gdcp_drain", drain),
         patch.object(hf, "_group_storage_rows", group_rows),
     ):
