@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -13,7 +14,7 @@ from gdtensor.builder import CheckFailedError, Err, Ok
 
 _DIGEST_CHUNK = 64 * 1024 * 1024
 _HASH_WORKERS = min(4, max(1, os.cpu_count() or 1))
-_MAX_PENDING_HASH_BYTES = 64 << 20
+_MAX_PENDING_HASH_BYTES = 256 << 20
 
 
 def _read_chunk(accessor, key, cursor, size, digest):
@@ -125,40 +126,80 @@ def _sha256_view(view):
     return sha256(view).digest()
 
 
-def _flush_pending(pending, out, pending_bytes, limit_count, limit_bytes):
-    while pending and (len(pending) >= limit_count or pending_bytes >= limit_bytes):
-        owner_key, size, fut = pending.popleft()
-        out[owner_key] = fut.result()
-        pending_bytes -= size
-    return pending_bytes
+class DigestQueue:
+    """Single producer reserves capacity before materializing each host view."""
+
+    def __init__(self, byte_limit=_MAX_PENDING_HASH_BYTES):
+        self.pool = ThreadPoolExecutor(max_workers=_HASH_WORKERS)
+        self.limit = byte_limit
+        self.pending = deque()
+        self.pending_bytes = 0
+        self.results = {}
+
+    def _finish_one(self):
+        # A capacity wait can fail inside an accessor Result boundary. Leave
+        # that failure queued for the verification vote to report verbatim.
+        key, size, future = self.pending[0]
+        self.results[key] = future.result()
+        self.pending.popleft()
+        self.pending_bytes -= size
+
+    def reserve(self, size):
+        while self.pending and (
+            len(self.pending) >= 2 * _HASH_WORKERS
+            or self.pending_bytes + size > self.limit
+        ):
+            self._finish_one()
+
+    def submit(self, key, view, digest=_sha256_view):
+        # The work item owns the view (and thus the host storage) until return.
+        size = view.nbytes
+        if size > self.limit:
+            self.results[key] = digest(view)
+            return
+        self.reserve(size)
+        self.pending.append((key, size, self.pool.submit(digest, view)))
+        self.pending_bytes += size
+
+    def _collect_error(self):
+        try:
+            self._finish_one()
+        except BaseException as exc:
+            _, size, _ = self.pending.popleft()
+            self.pending_bytes -= size
+            return exc
+        return None
+
+    def drain(self, *, suppress_errors=False):
+        error = None
+        while self.pending:
+            current = self._collect_error()
+            error = error or current
+        if error is not None and not suppress_errors:
+            raise error
+
+    def close(self):
+        try:
+            self.drain(suppress_errors=sys.exc_info()[0] is not None)
+        finally:
+            self.pool.shutdown(wait=True)
 
 
-def _queue_digest(pool, pending, out, owner_key, component, key, nbytes):
+def _queue_digest(queue, owner_key, component, key, nbytes):
+    queue.reserve(nbytes)
     view = _fast_packed_bytes(component, key, nbytes)
     if view is None:
-        out[owner_key] = owned_digest(component, key)
-        return 0
-    pending.append((owner_key, len(view), pool.submit(_sha256_view, view)))
-    return len(view)
+        queue.results[owner_key] = owned_digest(component, key)
+    else:
+        queue.submit(owner_key, view)
 
 
 def owned_digests_batched(items):
-    """Compute ``owned_digest`` per item, pipelining CPU SHA-256 over ThreadPool."""
-    out = {}
-    pending = deque()
-    pending_bytes = 0
-    max_inflight = _HASH_WORKERS * 2
-    with ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-        for owner_key, component, key, nbytes in items:
-            pending_bytes += _queue_digest(
-                pool, pending, out, owner_key, component, key, nbytes
-            )
-            pending_bytes = _flush_pending(
-                pending,
-                out,
-                pending_bytes,
-                max_inflight,
-                _MAX_PENDING_HASH_BYTES,
-            )
-        _flush_pending(pending, out, pending_bytes, 1, 0)
-    return out
+    """Pipeline CPU SHA-256 over packed bytes in submission order."""
+    queue = DigestQueue()
+    try:
+        for item in items:
+            _queue_digest(queue, *item)
+    finally:
+        queue.close()
+    return queue.results

@@ -46,7 +46,7 @@ from ._megatron_optimizer import (
     ReplicatedMegatronOptimizerAccessor,
     StreamingMegatronOptimizerAccessor,
 )
-from .torch_access import ReplicaSnapshots, TorchAccessor, _local_tensor
+from .torch_access import ReplicaSnapshots, TorchAccessor
 from .access_checks import owned_digest, owned_digests_batched
 
 _DEFAULT_OWNED_DIGEST = owned_digest
@@ -2012,20 +2012,13 @@ class _ModelReplicaGate:
     def _report(self):
         self.component.accessor.finish()
         self.snapshots.release()
-        report = {}
-        for _, key, owner, tensor in self.candidates:
-            self._finish_digest(key, tensor)
-            report[owner] = (
-                tuple(tensor.shape),
-                tensor.dtype,
-                self.snapshots.digests[key],
-            )
-        return report
-
-    def _finish_digest(self, key, tensor):
-        if key not in self.snapshots.digests:
-            self.snapshots.capture(key, _local_tensor(tensor), writer=False)
-            self.snapshots.release()
+        for _, key, _, tensor in self.candidates:
+            self.snapshots.capture_missing(key, tensor)
+        self.snapshots.queue.drain()
+        return {
+            owner: (tuple(tensor.shape), tensor.dtype, self.snapshots.digests[key])
+            for _, key, owner, tensor in self.candidates
+        }
 
     def verify(self):
         # Both commit and abort enter this collective before the storage

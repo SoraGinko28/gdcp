@@ -1,7 +1,6 @@
 """Access live local torch tensors as raw bytes, including BF16 and scalars."""
 
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from hashlib import sha256
 from itertools import accumulate
@@ -15,6 +14,8 @@ from torch.distributed.tensor import DTensor
 
 from gdtensor.access import DTensorDataAccessor, _bind_strided_to
 from gdtensor.builder import Err, InvalidArgumentError, Ok
+
+from .access_checks import DigestQueue
 
 
 def _local_tensor(tensor):
@@ -297,31 +298,34 @@ def _chunks(tensor, max_elements):
 class ReplicaSnapshots:
     def __init__(self, sizes):
         self.sizes = sizes
-        self.digests = {}
-        self.pool = ThreadPoolExecutor(max_workers=1)
-        self.pending = None
+        self.queue = DigestQueue(_MAX_SNAPSHOT_BYTES)
+        self.digests = self.queue.results
+        self.captured = set()
         self.spool = None
 
     def release(self):
         if self.spool is not None:
             self.spool.close()
             self.spool = None
-        if self.pending is not None:
-            key, future = self.pending
-            self.digests[key] = future.result()
-            self.pending = None
 
     def capture(self, key, tensor, *, writer):
         self.release()
         size = self.sizes[key]
         if size != tensor.numel() * tensor.element_size():
             raise ValueError(f"{key}: replica size differs from packed local tensor")
+        self.queue.reserve(size)
         if size > _MAX_SNAPSHOT_BYTES:
             self._stream(key, tensor, writer)
+            self.captured.add(key)
             return None
         host = _host_copy(tensor)
-        self.pending = key, self.pool.submit(_hash, _bytes(host))
+        self.queue.submit(key, _bytes(host), _hash)
+        self.captured.add(key)
         return host
+
+    def capture_missing(self, key, tensor):
+        if key not in self.captured:
+            self.capture(key, _local_tensor(tensor), writer=False)
 
     def _stream(self, key, tensor, writer):
         # Unusually large shards still cross the device boundary once. Only a
@@ -355,7 +359,7 @@ class ReplicaSnapshots:
         try:
             self.release()
         finally:
-            self.pool.shutdown(wait=True)
+            self.queue.close()
 
 
 def _byte_view(flat, base, width, counts, strides):

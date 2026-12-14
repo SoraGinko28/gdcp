@@ -3109,3 +3109,50 @@ def test_load_reuses_only_unchanged_agreement_metadata(tmp_path, monkeypatch, ch
         MegatronCheckpointer.load(tmp_path, {"model": target})
         assert torch.equal(source.weight, target.weight)
     assert len(calls) == 1
+
+
+def test_replica_snapshots_bound_inflight_and_hash_private_bytes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from threading import Barrier
+    from gdcp.adapters import torch_access as snap, access_checks
+
+    monkeypatch.setattr(access_checks, "_HASH_WORKERS", 2)
+    monkeypatch.setattr(snap, "_MAX_SNAPSHOT_BYTES", 16)
+    both = Barrier(2)
+
+    def digest(view):
+        both.wait(timeout=5)
+        return sha256(view).digest()
+
+    monkeypatch.setattr(snap, "_hash", digest)
+    snapshots = snap.ReplicaSnapshots(dict.fromkeys(range(6), 8))
+    for key in range(6):
+        data = torch.full((8,), key, dtype=torch.uint8)
+        snapshots.capture(key, data, writer=key % 2 == 0)
+        data.zero_()
+        snapshots.release()
+        assert snapshots.queue.pending_bytes <= 16
+        assert len(snapshots.queue.pending) <= 2
+    snapshots.close()
+    assert snapshots.digests == {i: sha256(bytes([i]) * 8).digest() for i in range(6)}
+
+
+def test_replica_snapshots_drain_after_first_failure(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import torch_access as snap
+
+    done = []
+
+    def fail(view):
+        done.append(view[0])
+        raise ValueError(f"failure {view[0]}")
+
+    monkeypatch.setattr(snap, "_hash", fail)
+    snapshots = snap.ReplicaSnapshots({0: 1, 1: 1})
+    for key in range(2):
+        snapshots.capture(key, torch.tensor([key], dtype=torch.uint8), writer=False)
+    with pytest.raises(ValueError, match="failure 0"):
+        snapshots.close()
+    assert sorted(done) == [0, 1]
+    assert not snapshots.queue.pending
