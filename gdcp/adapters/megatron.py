@@ -2254,6 +2254,18 @@ def _vocab_model_transfers(key, spec, stages, topology, cells, loading):
         yield from optim._vocab_transfers(key, physical, canonical, loading=loading)
 
 
+def _vocab_peer_transfers(transfers, rank, width, source, target):
+    # Iterate inside prepare_round's collective error boundary. Intersections
+    # are whole rows, so even strided local copies need no index tensors.
+    for item in transfers:
+        if item.sender != item.receiver:
+            yield item
+        elif item.sender == rank:
+            count = item.count // width
+            src = source.narrow(0, item.input_offset // width, count)
+            target.narrow(0, item.output_offset // width, count).copy_(src)
+
+
 def _exchange_one_vocab_key(
     ctx, transport, key, spec, key_owners, topology, cells, source, target, loading
 ):
@@ -2272,12 +2284,12 @@ def _exchange_one_vocab_key(
             )
         return
     limit = max(1, optim._WINDOW_BUDGET // spec.dtype.itemsize)
-    batches = iter(
-        optim._batches(
-            _vocab_model_transfers(key, spec, key_owners, topology, cells, loading),
-            limit,
-        )
+
+    transfers = _vocab_model_transfers(key, spec, key_owners, topology, cells, loading)
+    peers = _vocab_peer_transfers(
+        transfers, transport.rank, prod(spec.shape[1:]), source, target
     )
+    batches = optim._batches(peers, limit)
 
     def consume(item, payload):
         assert target is not None

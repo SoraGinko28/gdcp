@@ -3032,3 +3032,44 @@ def test_mixed_optimizer_native_and_elastic_load(tmp_path):
             digest = sha256(tensor.view(torch.uint8).numpy()).digest()
             assert sha256(restored[key].view(torch.uint8).numpy()).digest() == digest
             assert sha256(hf[key].view(torch.uint8).numpy()).digest() == digest
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_vocab_exchanges_only_displaced_rows(monkeypatch, loading):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import megatron as adapter
+
+    # Padded rows [0, 4), [4, 8) become [0, 3), [3, 6).
+    # A non-contiguous physical tensor must support direct row copies too.
+    physical = torch.arange(8).reshape(2, 4).t()
+    canonical = physical[:3].clone().contiguous()
+    source, target = (canonical, physical) if loading else (physical, canonical)
+    expected = source[:3].clone()
+    target.fill_(-1)
+    batches = []
+
+    def exchange(transport, packed):
+        sends, receives = packed[3:5]
+        batches.append((sends, receives))
+        if loading:
+            packed[1].fill_(7)
+
+    monkeypatch.setattr(adapter.optim, "_exchange_packed", exchange)
+    topology = SimpleNamespace(tp_size=2, tp_rank=0, dp_cp_size=1)
+    spec = SimpleNamespace(shape=(6, 2), vocab_padded_rows=4, dtype=source.dtype)
+    transport = adapter.optim.Transport(None, torch.device("cpu"), 0, 2, None)
+    adapter._exchange_one_vocab_key(
+        SimpleNamespace(world_size=1, coordinator=None),
+        transport,
+        "embedding",
+        spec,
+        (0,),
+        topology,
+        {(0, 0, 0): 0, (0, 1, 0): 1},
+        source,
+        target,
+        loading,
+    )
+    assert torch.equal(target[:3], expected)
+    # int64 travels as bytes.
+    assert batches == [([0, 0], [0, 16]) if loading else ([0, 16], [0, 0])]
