@@ -602,18 +602,17 @@ def _native_formats(root):
     return hf._has_native_files(root), native_dcp
 
 
-def _load_format(root, state, *, allow_native_formats: bool = True):
+def _load_format(
+    root, state, *, allow_native_formats: bool = True, manifest_format=None
+):
     core._require_not_pending(root)
     marker = desc._completion_marker(root)
     if marker == desc.MANIFEST_NAME:
         if not state.components:
             return "safetensors"
-        manifest = desc._manifest_header(root)
-        formats = {
-            view["physical_layout"]["container_format"]
-            for view in manifest["storage_view"].values()
-        }
-        return "dcp" if "distcp" in formats else "safetensors"
+        if manifest_format is not None:
+            return manifest_format(root)
+        return desc._manifest_format(desc._manifest_header(root))
     if marker == desc.HF_COMMITTED_NAME:
         return "hf"
     if not allow_native_formats:
@@ -646,8 +645,14 @@ def _load_agreement_options(
     custom_accessor=False,
     *,
     allow_native_formats: bool = True,
+    manifest_format=None,
 ):
-    fmt = _load_format(path, state, allow_native_formats=allow_native_formats)
+    fmt = _load_format(
+        path,
+        state,
+        allow_native_formats=allow_native_formats,
+        manifest_format=manifest_format,
+    )
     options = {"custom data accessor": custom_accessor}
     if fmt is None and not allow_native_formats and any(_native_formats(path)):
         message = f"{path}: native HF/DCP formats are not supported; expected a GDCP checkpoint"
@@ -655,7 +660,12 @@ def _load_agreement_options(
     if fmt is None and path.is_dir() and not desc.STEP_DIRECTORY.fullmatch(path.name):
         path = _latest_step(path)
         options["generation"] = path.name
-        fmt = _load_format(path, state, allow_native_formats=allow_native_formats)
+        fmt = _load_format(
+            path,
+            state,
+            allow_native_formats=allow_native_formats,
+            manifest_format=manifest_format,
+        )
     if fmt is None:
         raise ValueError(
             f"missing checkpoint completion marker or native format files in {path}"

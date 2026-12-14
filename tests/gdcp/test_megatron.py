@@ -3084,14 +3084,14 @@ def test_load_reuses_only_unchanged_agreement_metadata(tmp_path, monkeypatch, ch
     target = torch.nn.Linear(4, 2)
     before = target.weight.detach().clone()
     MegatronCheckpointer.save(tmp_path, {"model": source}, checkpoint_format="dcp")
-    original = desc.read_manifest
+    original = desc._manifest_header
     calls = []
 
     def read(*args, **kwargs):
         calls.append(True)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(desc, "read_manifest", read)
+    monkeypatch.setattr(desc, "_manifest_header", read)
     if change:
         agree = core._read_agreement
 
@@ -3156,3 +3156,21 @@ def test_replica_snapshots_drain_after_first_failure(monkeypatch):
         snapshots.close()
     assert sorted(done) == [0, 1]
     assert not snapshots.queue.pending
+
+
+def test_manifest_snapshot_consumption(tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdcp import desc
+
+    MegatronCheckpointer.save(
+        tmp_path, {"model": torch.nn.Linear(4, 2)}, checkpoint_format="dcp"
+    )
+    snapshot = desc._ManifestSnapshot(tmp_path, ["model"])
+    assert snapshot.format == "dcp"
+    before = snapshot.read()
+    assert snapshot.take(tmp_path) is before
+    assert not snapshot.sources
+    with pytest.raises(RuntimeError, match="consumed"):
+        snapshot.read()
+    with pytest.raises(RuntimeError, match="consumed"):
+        snapshot.take(tmp_path)

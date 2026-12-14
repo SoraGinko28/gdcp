@@ -2939,7 +2939,7 @@ def _load_agreement_digest(selected, dispatch, state, adapter, snapshot):
             else None
         )
     else:
-        manifest, rebuilt = snapshot.contents
+        manifest, rebuilt = snapshot.read()
         model_objects = manifest.component_objects.get("model", {})
         if _TE_EXTRA in model_objects:
             state.components[0].objects[_TE_EXTRA] = None
@@ -3011,8 +3011,14 @@ def _run_megatron_load(
 
     snapshot = None
 
-    def load_options(local):
+    def manifest_format(selected):
         nonlocal snapshot
+        snapshot = runtime.desc._ManifestSnapshot(
+            selected, runtime.core._component_names(state)
+        )
+        return snapshot.format
+
+    def load_options(local):
         options = runtime._load_agreement_options(
             local,
             state,
@@ -3021,14 +3027,11 @@ def _run_megatron_load(
             common_only,
             data_accessor is not None,
             allow_native_formats=False,
+            manifest_format=manifest_format,
         )
         if not state.components:
             return options
         selected = local / options.get("generation", "")
-        if options["dispatch"] != "hf":
-            snapshot = runtime.desc._ManifestSnapshot(
-                selected, runtime.core._component_names(state)
-            )
         schedule_digest = _load_agreement_digest(
             selected, options["dispatch"], state, adapter, snapshot
         )

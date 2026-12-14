@@ -147,6 +147,23 @@ def _manifest_header(root, sources=None):
     return manifest
 
 
+def _manifest_format(manifest):
+    formats = {
+        view["physical_layout"]["container_format"]
+        for view in manifest["storage_view"].values()
+    }
+    return "dcp" if "distcp" in formats else "safetensors"
+
+
+@dataclass
+class _LoadDescription:
+    world_size: int | None
+    component_objects: dict
+    rank_state: dict
+    logical_shapes: dict
+    file_bytes: dict
+
+
 class _ManifestSnapshot:
     """Use exactly the validated agreement inputs for one subsequent load."""
 
@@ -157,16 +174,31 @@ class _ManifestSnapshot:
         description = read_manifest(
             path, _rebuilt_components=rebuilt, _sources=self.sources
         )
-        self.contents = description, rebuilt
+        self.format = _manifest_format(description.manifest)
+        self._contents: tuple[_LoadDescription, dict] | None = (
+            _LoadDescription(
+                description.world_size,
+                description.component_objects,
+                description.rank_state,
+                description.logical_shapes,
+                description.file_bytes,
+            ),
+            rebuilt,
+        )
+
+    def read(self):
+        if self._contents is None:
+            raise RuntimeError("manifest snapshot already consumed")
+        return self._contents
 
     def take(self, path):
+        contents = self.read()
         if Path(path) != self.root or any(
             src.read_bytes() != data for src, data in self.sources.items()
         ):
             raise ValueError("checkpoint metadata changed after load agreement")
         self.sources.clear()
-        contents = self.contents
-        del self.contents
+        self._contents = None
         return contents
 
 

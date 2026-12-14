@@ -40,8 +40,8 @@ class MetadataSnapshot:
         self._seen = set()
         self._lists = []
         self._dicts = []
-        self._products = []
-        self._tags = []
+        self._products = {}
+        self._tags = {}
         todo = list(roots)
         while todo:
             todo.extend(self._remember(todo.pop()))
@@ -58,19 +58,23 @@ class MetadataSnapshot:
         if cls is tuple:
             return obj
         if cls is list:
-            self._lists.append((obj, tuple(obj)))
+            self._lists.extend((obj, len(obj)))
+            self._lists.extend(obj)
             return obj
         if cls is dict:
             values = tuple(chain.from_iterable(obj.items()))
-            self._dicts.append((obj, values))
+            self._dicts.extend((obj, len(obj)))
+            self._dicts.extend(values)
             return values
         if isinstance(obj, Box) and cls.__module__ == "gdtensor.tag":
-            self._tags.append((obj, cls, obj.value))
+            self._tags.setdefault(cls, []).extend((obj, obj.value))
             return (obj.value,)
         if cls.__module__.startswith("gdtensor.internal.") and is_dataclass(cls):
             getter = _field_values(cls)
             values = getter(obj)
-            self._products.append((obj, cls, getter, values))
+            nodes = self._products.setdefault(cls, [])
+            nodes.append(obj)
+            nodes.extend(values)
             return values
         raise _UntrackedMetadata
 
@@ -89,21 +93,36 @@ class MetadataSnapshot:
 
     def _matches(self, roots):
         return (
-            all(map(is_, self.roots, roots))
+            len(roots) == len(self.roots)
+            and all(map(is_, self.roots, roots))
+            and _containers_match(self._lists, False)
+            and _containers_match(self._dicts, True)
             and all(
-                len(obj) == len(old) and all(map(is_, obj, old))
-                for obj, old in self._lists
+                _products_match(cls, nodes) for cls, nodes in self._products.items()
             )
-            and all(
-                2 * len(obj) == len(old)
-                and all(map(is_, chain.from_iterable(obj.items()), old))
-                for obj, old in self._dicts
-            )
-            and all(
-                type(obj) is cls and all(map(is_, get(obj), old))
-                for obj, cls, get, old in self._products
-            )
-            and all(
-                type(obj) is cls and obj.value is old for obj, cls, old in self._tags
-            )
+            and all(_tags_match(cls, nodes) for cls, nodes in self._tags.items())
         )
+
+
+# Each flat sequence holds strong references. After checking a node's length
+# or exact class, consume exactly its children from the same iterator.
+def _containers_match(nodes, mapping):
+    saved = iter(nodes)
+    for obj in saved:
+        if len(obj) != next(saved):
+            return False
+        values = chain.from_iterable(obj.items()) if mapping else obj
+        if not all(map(is_, values, saved)):
+            return False
+    return True
+
+
+def _products_match(cls, nodes):
+    get = _field_values(cls)
+    saved = iter(nodes)
+    return all(type(obj) is cls and all(map(is_, get(obj), saved)) for obj in saved)
+
+
+def _tags_match(cls, nodes):
+    saved = iter(nodes)
+    return all(type(obj) is cls and obj.value is next(saved) for obj in saved)

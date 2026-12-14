@@ -13,7 +13,6 @@ import struct
 import zipfile
 from bisect import bisect_right
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
 from functools import lru_cache, partial
 from itertools import accumulate
@@ -1094,18 +1093,8 @@ def _prepare_file_offsets(root, index, path, items):
 
 
 def _run_prepare_files(root, index, by_path):
-    items = list(by_path.items())
-    if len(items) <= 1 or _record_payload is not _DEFAULT_RECORD_PAYLOAD:
-        return [
-            _prepare_file_offsets(root, index, path, slots) for path, slots in items
-        ]
-    workers = min(4, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [
-            pool.submit(_prepare_file_offsets, root, index, path, slots)
-            for path, slots in items
-        ]
-        return [fut.result() for fut in futs]
+    for path, slots in by_path.items():
+        yield _prepare_file_offsets(root, index, path, slots)
 
 
 def _record_payload_from_handle(handle, record, expected, tensor_id):
