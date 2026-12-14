@@ -111,6 +111,7 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
 
     monkeypatch.setattr(adapter, "_WINDOW_BUDGET", 4)
     monkeypatch.setattr(adapter.dist, "all_to_all_single", unexpected)
+    monkeypatch.setattr(adapter.dist, "all_gather", unexpected)
     tensors = {key: torch.zeros(2) for key in ("first", "last")}
     optimizer = SimpleNamespace(
         topology=SimpleNamespace(tp_rank=0, dp_cp_rank=0, dp_cp_size=1),
@@ -2778,6 +2779,7 @@ def _reloadable_roundtrip(rank, tmp_path):
             "get_world_size",
             "all_gather_object",
             "all_to_all_single",
+            "all_gather",
             "all_reduce",
             "barrier",
         ):
@@ -2805,7 +2807,7 @@ def _reloadable_roundtrip(rank, tmp_path):
             "get_world_size",
             "get_backend",
             "all_gather_object",
-            "all_to_all_single",
+            "all_gather",
         } <= seen
         torch.testing.assert_close(
             target["model"].state_dict(), source["model"].state_dict(), rtol=0, atol=0
@@ -2872,6 +2874,7 @@ def _anonymous_exchange_group(rank, dist, mp, timeout):
         "get_world_size",
         "all_reduce",
         "all_to_all_single",
+        "all_gather",
         "all_gather_object",
         "barrier",
     ):
@@ -3174,3 +3177,97 @@ def test_manifest_snapshot_consumption(tmp_path):
         snapshot.read()
     with pytest.raises(RuntimeError, match="consumed"):
         snapshot.take(tmp_path)
+
+
+def test_sparse_gather_and_all_to_all_threshold(tmp_path):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(_tiny_exchange_worker, args=(tmp_path,), nprocs=3)
+
+
+def _tiny_exchange_worker(rank, root):
+    from itertools import product
+    import torch
+    from gdcp.adapters import _megatron_optimizer as opt
+
+    opt.dist.init_process_group(
+        "gloo", init_method=(root / "exchange").as_uri(), rank=rank, world_size=3
+    )
+    try:
+        transport = opt.Transport.build(None, torch.device("cpu"), rank, 3)
+        for dtype, gather in product((torch.int16, torch.float32), (True, False)):
+            _check_tiny_exchange(opt, transport, dtype, gather)
+        _check_tiny_abort(opt, transport, packing=True)
+        _check_tiny_abort(opt, transport, packing=False)
+    finally:
+        opt.dist.destroy_process_group()
+
+
+def _check_tiny_exchange(opt, transport, dtype, gather):
+    import torch
+    from unittest.mock import patch
+
+    batch = [
+        opt.Transfer("x", 0, 2, 1, 0, 3),
+        opt.Transfer("x", 1, 2, 0, 3, 1),
+        opt.Transfer("x", 0, 1, 0, 0, 1),
+    ]
+    src = (torch.arange(8, dtype=dtype) + 10 * transport.rank)[::2]
+    out = torch.full((8,), -1, dtype=dtype)[::2]
+
+    def read(item):
+        return src.narrow(0, item.input_offset, item.count)
+
+    def write(item, payload):
+        out.narrow(0, item.output_offset, item.count).copy_(payload)
+
+    budget = 4 * dtype.itemsize * 3
+    name = "all_gather" if gather else "all_to_all_single"
+    with (
+        patch.object(
+            opt, "_SMALL_EXCHANGE_GATHER_BUDGET", budget if gather else budget - 1
+        ),
+        patch.object(opt.dist, name, wraps=getattr(opt.dist, name)) as call,
+    ):
+        packed = opt._pack_exchange(
+            transport,
+            batch,
+            read,
+            torch.empty(4, dtype=dtype),
+            torch.empty(4, dtype=dtype),
+        )
+        opt._exchange_packed(transport, packed)
+        call.assert_called_once()
+        opt._unpack_exchange(packed, write)
+    assert out.tolist() == [[-1] * 4, [0, -1, -1, -1], [2, 4, 6, 10]][transport.rank]
+
+
+def _check_tiny_abort(opt, transport, *, packing):
+    import torch
+    from unittest.mock import patch
+    from gdcp.adapters import megatron
+
+    batch = [opt.Transfer("x", 0, 2, 0, 0, 1)]
+
+    def read(item):
+        if packing:
+            raise RuntimeError("injected packing fault")
+        return torch.ones(1)
+
+    def fail(item, payload):
+        raise RuntimeError("injected unpack fault")
+
+    def prepare(pending):
+        if pending is not None:
+            opt._unpack_exchange(pending, fail)
+            return None
+        return opt._pack_exchange(
+            transport, batch, read, torch.empty(1), torch.empty(1)
+        )
+
+    with (
+        patch.object(opt.dist, "all_gather", wraps=opt.dist.all_gather) as call,
+        pytest.raises(RuntimeError, match="injected|another rank"),
+    ):
+        megatron._run_vocab_exchange_loop(transport, transport, prepare)
+    assert call.call_count == (0 if packing else 1)
+    assert transport.coordinator.vote(True)

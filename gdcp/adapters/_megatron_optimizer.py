@@ -12,7 +12,7 @@ from importlib import import_module
 from itertools import chain, product
 from math import isfinite, prod
 from tempfile import TemporaryFile
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 import numpy as np
 import torch
@@ -51,6 +51,7 @@ _FIELD_DTYPES = {
     for dtype in (torch.float32, torch.bfloat16, torch.int16)
 }
 _WINDOW_BUDGET = 256 * 1024 * 1024
+_SMALL_EXCHANGE_GATHER_BUDGET = 16 << 20
 _GROUP_OPTIONS = {
     "lr",
     "betas",
@@ -1302,6 +1303,36 @@ def _round_peers(batch, rank, size):
     return sends, receives, send_sizes, receive_sizes
 
 
+class _PackedExchange(NamedTuple):
+    payload: Tensor
+    output: Tensor
+    receive: Tensor
+    send_sizes: list[int]
+    receive_sizes: list[int]
+    receives: list[list[Transfer]]
+    gathered: list[Tensor] | None
+    starts: list[int]
+
+
+def _prepare_gather(transport, batch, payload, width):
+    # Every rank sees the same full batch. Each sender packs by receiver
+    # rank, so the prefix before our rank locates our slice in its row.
+    totals = [0] * transport.size
+    starts = [0] * transport.size
+    for item in batch:
+        totals[item.sender] += item.count
+        if item.receiver < transport.rank:
+            starts[item.sender] += item.count
+    row_bytes = max(totals) * width
+    if not row_bytes or row_bytes * transport.size > _SMALL_EXCHANGE_GATHER_BUDGET:
+        return payload, None, []
+    # Allocate and pad inside the packing guard, before the readiness vote.
+    padded = payload.new_zeros(row_bytes // payload.element_size())
+    padded[: payload.numel()].copy_(payload)
+    rows = [torch.empty_like(padded) for _ in totals]
+    return padded, rows, starts
+
+
 def _pack_exchange(transport, batch, source, send, receive):
     sends, receives, send_sizes, receive_sizes = _round_peers(
         batch, transport.rank, transport.size
@@ -1318,29 +1349,44 @@ def _pack_exchange(transport, batch, source, send, receive):
         payload = payload.view(torch.uint8)
         send_sizes = [size * width for size in send_sizes]
         receive_sizes = [size * width for size in receive_sizes]
-    return (
+    payload, rows, starts = _prepare_gather(
+        transport, batch, payload, send.element_size()
+    )
+    return _PackedExchange(
         payload,
         output,
         output.view(payload.dtype),
         send_sizes,
         receive_sizes,
         receives,
+        rows,
+        starts,
     )
 
 
 def _exchange_packed(transport, packed):
-    payload, _, receive, send_sizes, receive_sizes, _ = packed
+    if packed.gathered is not None:
+        dist.all_gather(packed.gathered, packed.payload, group=transport.group)
+        return
     dist.all_to_all_single(
-        receive, payload, receive_sizes, send_sizes, group=transport.group
+        packed.receive,
+        packed.payload,
+        packed.receive_sizes,
+        packed.send_sizes,
+        group=transport.group,
     )
 
 
 def _unpack_exchange(packed, consume):
-    _, output, _, _, _, receives = packed
     offset = 0
-    for item in chain.from_iterable(receives):
-        consume(item, output.narrow(0, offset, item.count))
-        offset += item.count
+    for sender, items in enumerate(packed.receives):
+        output = packed.output
+        if packed.gathered is not None:
+            output = packed.gathered[sender].view(output.dtype)
+            offset = packed.starts[sender]
+        for item in items:
+            consume(item, output.narrow(0, offset, item.count))
+            offset += item.count
 
 
 @dataclass(frozen=True)
