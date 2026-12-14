@@ -3073,3 +3073,39 @@ def test_vocab_exchanges_only_displaced_rows(monkeypatch, loading):
     assert torch.equal(target[:3], expected)
     # int64 travels as bytes.
     assert batches == [([0, 0], [0, 16]) if loading else ([0, 16], [0, 0])]
+
+
+@pytest.mark.parametrize("change", [None, "gdcp_manifest.json", "objects.json"])
+def test_load_reuses_only_unchanged_agreement_metadata(tmp_path, monkeypatch, change):
+    torch = pytest.importorskip("torch")
+    from gdcp import core, desc
+
+    source = torch.nn.Linear(4, 2)
+    target = torch.nn.Linear(4, 2)
+    before = target.weight.detach().clone()
+    MegatronCheckpointer.save(tmp_path, {"model": source}, checkpoint_format="dcp")
+    original = desc.read_manifest
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(desc, "read_manifest", read)
+    if change:
+        agree = core._read_agreement
+
+        def modified(*args, **kwargs):
+            result = agree(*args, **kwargs)
+            path = tmp_path / change
+            path.write_bytes(path.read_bytes() + b" ")
+            return result
+
+        monkeypatch.setattr(core, "_read_agreement", modified)
+        with pytest.raises(RuntimeError, match="changed after"):
+            MegatronCheckpointer.load(tmp_path, {"model": target})
+        assert torch.equal(before, target.weight)
+    else:
+        MegatronCheckpointer.load(tmp_path, {"model": target})
+        assert torch.equal(source.weight, target.weight)
+    assert len(calls) == 1

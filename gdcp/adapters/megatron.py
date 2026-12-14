@@ -2935,7 +2935,7 @@ def _hf_optimizer_summary(selected, objects, opt_tensors):
     }
 
 
-def _load_agreement_digest(selected, dispatch, state, adapter):
+def _load_agreement_digest(selected, dispatch, state, adapter, snapshot):
     want_optimizer = any(c.name == "optimizer" for c in state.components)
     if dispatch == "hf":
         objects, opt_tensors = runtime.hf._load_objects(selected, {"model"})
@@ -2946,12 +2946,11 @@ def _load_agreement_digest(selected, dispatch, state, adapter):
             else None
         )
     else:
-        rebuilt: dict[str, Any] | None = {"optimizer": None} if want_optimizer else None
-        manifest = runtime.desc.read_manifest(selected, _rebuilt_components=rebuilt)
+        manifest, rebuilt = snapshot.contents
         model_objects = manifest.component_objects.get("model", {})
         if _TE_EXTRA in model_objects:
             state.components[0].objects[_TE_EXTRA] = None
-        opt_pair = rebuilt["optimizer"] if rebuilt is not None else None
+        opt_pair = rebuilt.get("optimizer")
         opt_summary = (
             _manifest_optimizer_summary(manifest, opt_pair[0])
             if opt_pair is not None
@@ -2964,7 +2963,7 @@ def _load_agreement_digest(selected, dispatch, state, adapter):
 
 
 def _dispatch_load(
-    selected, options, state, ctx, preflight, validate_groups, common_only
+    selected, options, state, ctx, preflight, validate_groups, common_only, snapshot
 ):
     if options["dispatch"] == "hf":
         return runtime.hf._load_agreed(
@@ -2985,6 +2984,7 @@ def _dispatch_load(
         state,
         ctx,
         backend=backend,
+        manifest=snapshot,
         preflight=preflight,
         validate_groups=validate_groups,
         optional_rank_state=common_only,
@@ -3016,7 +3016,10 @@ def _run_megatron_load(
             )
         return adapter.prepare_rank_state
 
+    snapshot = None
+
     def load_options(local):
+        nonlocal snapshot
         options = runtime._load_agreement_options(
             local,
             state,
@@ -3029,8 +3032,12 @@ def _run_megatron_load(
         if not state.components:
             return options
         selected = local / options.get("generation", "")
+        if options["dispatch"] != "hf":
+            snapshot = runtime.desc._ManifestSnapshot(
+                selected, runtime.core._component_names(state)
+            )
         schedule_digest = _load_agreement_digest(
-            selected, options["dispatch"], state, adapter
+            selected, options["dispatch"], state, adapter, snapshot
         )
         if schedule_digest is not None:
             options["megatron_optimizer_schedule"] = schedule_digest
@@ -3050,7 +3057,14 @@ def _run_megatron_load(
         )
         selected = local / options.get("generation", "")
         result = _dispatch_load(
-            selected, options, state, ctx, preflight, validate_groups, common_only
+            selected,
+            options,
+            state,
+            ctx,
+            preflight,
+            validate_groups,
+            common_only,
+            snapshot,
         )
     runtime._unwrap(result)
     collective_fn(ctx, lambda: finish_fn(state))

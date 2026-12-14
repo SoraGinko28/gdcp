@@ -959,7 +959,7 @@ def _load_objects(component, description, table, validate_groups, strict):
     return component, objects
 
 
-def _prepare_load(path, state, ctx, backend, strict, validate_groups):
+def _prepare_load(path, state, ctx, backend, strict, validate_groups, manifest=None):
     backend = SafeTensorsBackend() if backend is None else backend
     _validate_context(ctx)
     _validate_state(state)
@@ -968,8 +968,11 @@ def _prepare_load(path, state, ctx, backend, strict, validate_groups):
             "strict=False is not supported; v1 requires strict=True"
         )
     _require_not_pending(path)
-    rebuilt = dict.fromkeys(component.name for component in state.components)
-    description = desc.read_manifest(path, _rebuilt_components=rebuilt)
+    if manifest is None:
+        rebuilt = dict.fromkeys(component.name for component in state.components)
+        description = desc.read_manifest(path, _rebuilt_components=rebuilt)
+    else:
+        description, rebuilt = manifest.take(path)
     prepared = []
     for component in state.components:
         layout_pair = rebuilt[component.name]
@@ -1356,11 +1359,14 @@ def _load_agreed(
     preflight=None,
     validate_groups=None,
     optional_rank_state=False,
+    manifest=None,
 ):
     prepared = _collective(
         ctx,
         "prepare load",
-        lambda: _prepare_load(path, state, ctx, backend, strict, validate_groups),
+        lambda: _prepare_load(
+            path, state, ctx, backend, strict, validate_groups, manifest
+        ),
     )
     if type(prepared) is Err:
         return prepared

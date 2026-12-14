@@ -276,6 +276,15 @@ def _scan_central_dir(cd, entries_total, cd_offset):
     return *matched, min(limit, cd_offset)
 
 
+def _record_slice(fd, start, length, tail, offset, size):
+    # The EOCD read usually contains the data descriptor and, for small
+    # tensors, the local header too. Keep the exact same validation below.
+    relative = offset - (length - len(tail))
+    if relative >= 0:
+        return tail[relative : relative + size]
+    return os.pread(fd, size, start + offset)
+
+
 def _fast_payload_record(fd, start, length):
     """Parse one uncompressed ``torch.save`` data entry via ``os.pread``, or None."""
     if length < _ZIP_EOCD_FMT.size:
@@ -297,7 +306,9 @@ def _fast_payload_record(fd, start, length):
     header_offset, name, flags, crc, file_size, limit = match
     if header_offset + _ZIP_LOCAL.size + len(name) > cd_offset:
         return None
-    local = os.pread(fd, _ZIP_LOCAL.size + len(name), start + header_offset)
+    local = _record_slice(
+        fd, start, length, tail, header_offset, _ZIP_LOCAL.size + len(name)
+    )
     if len(local) != _ZIP_LOCAL.size + len(name) or local[_ZIP_LOCAL.size :] != name:
         return None
     _, local_flags, method, local_crc, packed, size, nlen, _ = _ZIP_LOCAL.unpack_from(
@@ -317,7 +328,8 @@ def _fast_payload_record(fd, start, length):
         descriptor = struct.pack("<4s3I", b"PK\x07\x08", crc, file_size, file_size)
         if (
             end + len(descriptor) > limit
-            or os.pread(fd, len(descriptor), start + end) != descriptor
+            or _record_slice(fd, start, length, tail, end, len(descriptor))
+            != descriptor
         ):
             return None
     return payload_offset, file_size

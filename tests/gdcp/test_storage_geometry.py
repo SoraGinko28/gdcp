@@ -90,3 +90,33 @@ def test_writer_cost_follows_the_planned_grid_or_hf_rows():
         storage = table.named_d_tensors[0].d_tensor
         costs = [cost for _, _, _, cost in _groups(compute, storage)]
         assert costs == [8 * 6 * 4 + tiles * _TRANSFER_COST] * 8
+
+
+def test_index_reuses_only_equal_rectangular_geometry():
+    import sys
+    from gdtensor.io import prepare_rank_load
+
+    rows = []
+    for i, axis in enumerate([0, 0, 1]):
+        component = _component([16, 32], [4], [gb.Shard(axis)])
+        rows.append(
+            gb.NamedDTensor(str(i), component.table.named_d_tensors[0].d_tensor)
+        )
+    compute = gb.DTensorTable(rows)
+    table, layout = policy.PerRankPolicy().plan(SimpleNamespace(table=compute), 4)
+    calls = []
+
+    def count(frame, event, arg):
+        if event == "call" and frame.f_code.co_name == "_ownership_at":
+            calls.append(1)
+
+    previous = sys.getprofile()
+    sys.setprofile(count)
+    try:
+        result = prepare_rank_load(
+            0, compute_view(compute, Trace()), storage_view(table, layout, Trace())
+        )
+    finally:
+        sys.setprofile(previous)
+    assert type(result) is gb.Ok
+    assert len(calls) == 8

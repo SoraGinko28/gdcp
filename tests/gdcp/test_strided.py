@@ -600,3 +600,25 @@ def test_dcp_rejects_invalid_local_payload(tmp_path, invalid):
         assert dcp._fast_payload_record(stream.fileno(), 0, len(record)) is None
         with pytest.raises(ValueError, match="local|payload"):
             dcp._payload_record(dcp._Window(stream, 0, len(record)))
+
+
+def test_dcp_preflight_reuses_zip_tail(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import dcp
+
+    path = tmp_path / "small.distcp"
+    torch.save(torch.zeros(8), path)
+    size = path.stat().st_size
+    reads = []
+    pread = dcp.os.pread
+
+    def read(fd, count, offset):
+        reads.append((count, offset))
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(dcp.os, "pread", read)
+    with path.open("rb") as handle:
+        expected = dcp._payload_record(dcp._Window(handle, 0, size))
+        reads.clear()
+        assert dcp._fast_payload_record(handle.fileno(), 0, size) == expected
+    assert reads == [(size, 0)]

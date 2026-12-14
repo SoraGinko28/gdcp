@@ -676,11 +676,26 @@ def owned_boxes(
     )
 
 
-def storage_columns(nd):
+def storage_columns(nd, cache):
     """Nonempty storage ownership and whether different slots can overlap."""
     naive = naive_of(nd)
     tensor_shape = normalized_shape(naive.global_tensor_meta.global_shape)
     cells = resolve_mesh(nd, "storage")
+    # Within one index build, layers often repeat the same partition. Resolve
+    # each mesh first, then share only immutable rectangular ownership.
+    if not all(
+        type(p) is Replicate or (type(p) is Shard and type(p.axis) is int)
+        for p in naive.placements
+    ):
+        return _storage_columns(naive, tensor_shape, cells)
+    axes = tuple(p.axis if type(p) is Shard else None for p in naive.placements)
+    key = tensor_shape, axes, cells.shape, cells.tobytes()
+    if key not in cache:
+        cache[key] = _storage_columns(naive, tensor_shape, cells)
+    return cache[key]
+
+
+def _storage_columns(naive, tensor_shape, cells):
     strided = any(type(p) is StridedShard for p in naive.placements)
     positions = {}
     for index, value in enumerate(cells.flat):

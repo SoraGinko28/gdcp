@@ -119,16 +119,19 @@ def _invalid_number(number):
     raise ValueError(f"invalid JSON number {number}")
 
 
-def _read_json(path):
+def _read_json(path, sources=None):
+    data = path.read_bytes()
+    if sources is not None:
+        sources[path] = data
     return json.loads(
-        path.read_bytes(),
+        data,
         object_pairs_hook=_unique_mapping,
         parse_constant=_invalid_number,
     )
 
 
-def _manifest_header(root):
-    manifest = _read_json(Path(root) / MANIFEST_NAME)
+def _manifest_header(root, sources=None):
+    manifest = _read_json(Path(root) / MANIFEST_NAME, sources)
     fields(manifest, "gdcp_version", "storage_view", "session_configure", "objects")
     if integer(manifest["gdcp_version"]) != 1:
         raise ValueError(f"unsupported gdcp_version {manifest['gdcp_version']!r}")
@@ -144,14 +147,39 @@ def _manifest_header(root):
     return manifest
 
 
-def read_manifest(path, *, _rebuilt_components=None):
+class _ManifestSnapshot:
+    """Use exactly the validated agreement inputs for one subsequent load."""
+
+    def __init__(self, path, names):
+        self.root = Path(path)
+        self.sources = {}
+        rebuilt = dict.fromkeys(names)
+        description = read_manifest(
+            path, _rebuilt_components=rebuilt, _sources=self.sources
+        )
+        self.contents = description, rebuilt
+
+    def take(self, path):
+        if Path(path) != self.root or any(
+            src.read_bytes() != data for src, data in self.sources.items()
+        ):
+            raise ValueError("checkpoint metadata changed after load agreement")
+        self.sources.clear()
+        contents = self.contents
+        del self.contents
+        return contents
+
+
+def read_manifest(path, *, _rebuilt_components=None, _sources=None):
     root = Path(path)
-    manifest = _manifest_header(root)
+    manifest = _manifest_header(root, _sources)
     saved = CheckpointDesc(manifest)
     if manifest["objects"] is not None:
         from ._hdfs import local_file
 
-        objects = read_checkpoint_objects(local_file(root / OBJECTS_NAME))
+        objects = read_checkpoint_objects(
+            local_file(root / OBJECTS_NAME), _sources=_sources
+        )
         saved = CheckpointDesc(
             manifest,
             world_size=objects["world_size"],
@@ -287,8 +315,8 @@ def _validate_rank_state(inventory, world):
             _safe_relative(filename)
 
 
-def read_checkpoint_objects(path):
-    document = _read_json(Path(path))
+def read_checkpoint_objects(path, *, _sources=None):
+    document = _read_json(Path(path), _sources)
     fields(
         document,
         "gdcp_objects_version",
