@@ -2965,3 +2965,65 @@ def test_megatron_optimizer_shard_digest_handles_singleton_nonunit_stride():
         torch.tensor([5.0], dtype=torch.float32).view(torch.uint8).numpy()
     ).digest()
     assert _shard_digest(moment) == expected
+
+
+def test_mixed_optimizer_native_and_elastic_load(tmp_path):
+    from hashlib import sha256
+
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Mixed optimizer topology changes require Gloo")
+    from torch.distributed.checkpoint import FileSystemReader, load
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+    from safetensors.torch import load_file
+    from tests.gdcp.megatron_worker import values
+
+    _run_worker(tmp_path, "mixed-save", world_size=8)
+    _run_worker(tmp_path, "mixed-shrink", world_size=4)
+    _run_worker(tmp_path, "mixed-grow", world_size=8)
+    for name, rows, cols in (
+        ("legacy", 2, 24),
+        ("dcp", 7, 6),
+        ("tp2", 7, 12),
+        ("tp8", 13, 3),
+    ):
+        reader = FileSystemReader(tmp_path / name / "optimizer")
+        entry = reader.read_metadata().state_dict_metadata["state.weight.exp_avg"]
+        assert isinstance(entry, TensorStorageMetadata)
+        assert {(tuple(c.offsets), tuple(c.sizes)) for c in entry.chunks} == {
+            ((i, j), (min(rows, 13 - i), cols))
+            for i in range(0, 13, rows)
+            for j in range(0, 24, cols)
+        }
+    weight = values((13, 24), 0).bfloat16()
+    master = weight.float() + 0.03125
+    slots = {
+        "main_param": master,
+        "exp_avg": master + 1,
+        "exp_avg_sq": master + 2,
+        "max_exp_avg_sq": master + 3,
+    }
+    expected = {
+        "weight": weight,
+        **{"optimizer.state.weight." + k: v for k, v in slots.items()},
+    }
+    hf = load_file(str(next((tmp_path / "hf").glob("*.safetensors"))))
+    for name in ("legacy", "dcp", "tp2", "tp8"):
+        restored = {
+            key: torch.full_like(v, float("nan")) for key, v in expected.items()
+        }
+        load(
+            {"weight": restored["weight"]},
+            checkpoint_id=tmp_path / name / "model",
+            no_dist=True,
+        )
+        tensors = {k: restored["optimizer.state.weight." + k] for k in slots}
+        load(
+            {"state": {"weight": tensors}},
+            checkpoint_id=tmp_path / name / "optimizer",
+            no_dist=True,
+        )
+        for key, tensor in expected.items():
+            digest = sha256(tensor.view(torch.uint8).numpy()).digest()
+            assert sha256(restored[key].view(torch.uint8).numpy()).digest() == digest
+            assert sha256(hf[key].view(torch.uint8).numpy()).digest() == digest

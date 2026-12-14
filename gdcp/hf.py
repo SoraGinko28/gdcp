@@ -456,7 +456,7 @@ def _save_prepare(path, state, ctx, max_shard_size, *, agreement=None):
     balance_writers = (
         agreement.balance_writers if agreement else state.framework == "megatron"
     )
-    compute = core._save_compute_view(combined, balance_writers, ctx)
+    compute = core._save_compute_view(combined, balance_writers, ctx, table)
     assignment = _file_assignment(table, max_shard_size)
     layout = build_layout(
         table,

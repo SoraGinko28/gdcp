@@ -321,6 +321,77 @@ def optimizer(model, initialized, lr, *, alias_fp32=True):
     )
 
 
+def _mixed_state(groups, offset):
+    tp = get_world_size(groups.tp)
+    tensor = tp_local(values((13, 24), offset), 1, 1, tp, get_rank(groups.tp))
+    weight = nn.Parameter(tensor.bfloat16())
+    setattr(weight, "tensor_model_parallel", True)
+    setattr(weight, "partition_dim", 1)
+    module = nn.Module()
+    module.register_parameter("weight", weight)
+    child = DistributedOptimizer([([weight], {})], groups.dp, initialized=True, lr=0.01)
+    return {"model": DDP(module, groups), "optimizer": child}
+
+
+def _mixed_bytes(state):
+    parameter = state["model"].module.weight
+    tensors = state["optimizer"]._get_main_param_and_optimizer_states(parameter)
+    return {
+        key: t.detach().reshape(-1).view(torch.uint8).numpy().tobytes()
+        for key, t in dict(tensors, model=parameter).items()
+    }
+
+
+def _mixed_load(path, groups):
+    state = _mixed_state(groups, 32)
+    for slots in state["optimizer"].optimizer.state.values():
+        slots["step"].zero_()
+    MegatronCheckpointer.load(path, state)
+    assert _mixed_bytes(state) == _mixed_bytes(_mixed_state(groups, 0))
+    return state
+
+
+def _save_legacy_mixed(path, source):
+    from gdcp import policy
+    from gdtensor.builder import Shard
+
+    # Reproduce the pre-grid policy for the optimizer, keeping model columns.
+    original = policy._storage_geometry
+
+    def legacy(tensor, world_size, **kwargs):
+        if tensor.placements == [Shard(1), Shard(0)]:
+            return [Shard(0)], None
+        return original(tensor, world_size, **kwargs)
+
+    with patch.object(policy, "_storage_geometry", legacy):
+        MegatronCheckpointer.save(path, source, checkpoint_format="dcp")
+
+
+def run_mixed_geometry(root, mode):
+    if mode == "mixed-save":
+        tp4, tp8 = parallel_groups(4), parallel_groups(8)
+        source = _mixed_state(tp4, 0)
+        for fmt in FORMATS:
+            MegatronCheckpointer.save(root / fmt, source, checkpoint_format=fmt)
+            _mixed_load(root / fmt, tp8)
+        _save_legacy_mixed(root / "legacy", source)
+        _mixed_load(root / "legacy", tp4)
+        _mixed_load(root / "legacy", tp8)
+        MegatronCheckpointer.save(
+            root / "tp8", _mixed_state(tp8, 0), checkpoint_format="dcp"
+        )
+        _mixed_load(root / "tp8", tp4)
+    elif mode == "mixed-shrink":
+        tp2 = parallel_groups(2)
+        for name in (*FORMATS, "legacy"):
+            _mixed_load(root / name, tp2)
+        state = _mixed_load(root / "tp8", tp2)
+        MegatronCheckpointer.save(root / "tp2", state, checkpoint_format="dcp")
+    else:
+        for tp in (4, 8):
+            _mixed_load(root / "tp2", parallel_groups(tp))
+
+
 def run_matrix(root, groups):
     for fmt, initialized in product(("safetensors", "dcp", "hf"), (True, False)):
         path = root / f"{fmt}-{initialized}"
@@ -5691,7 +5762,7 @@ if __name__ == "__main__":
     )
     init_process_group(
         backend,
-        init_method=(root / "store").as_uri(),
+        init_method=(root / f"store-{sys.argv[2]}").as_uri(),
         rank=rank,
         world_size=world_size,
         timeout=timeout,
@@ -5699,6 +5770,8 @@ if __name__ == "__main__":
     try:
         if backend == "nccl":
             _dispatch_nccl_mode(root, sys.argv[2])
+        elif sys.argv[2].startswith("mixed-"):
+            run_mixed_geometry(root, sys.argv[2])
         elif sys.argv[2] == "phase4":
             run_phase4(root, timeout)
         elif sys.argv[2] == "streaming-faults":

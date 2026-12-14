@@ -315,11 +315,11 @@ def test_save_agrees_on_writer_policy_before_io(tmp_path, monkeypatch, megatron_
         ([gb.Replicate(), gb.Shard(2)], gb.Shard(2)),
         ([gb.Shard(0)], gb.Shard(0)),
         ([gb.Replicate()], gb.Replicate()),
-        ([gb.Shard(1), gb.Shard(0)], gb.Shard(0)),
+        ([gb.Shard(1), gb.Shard(0)], gb.Shard(1)),
         ([gb.StridedShard(1, 2), gb.Shard(1)], gb.Shard(0)),
     ],
 )
-def test_storage_placement_preserves_only_unambiguous_shard_axis(placements, expected):
+def test_flat_storage_prefers_innermost_ordinary_shard_axis(placements, expected):
     from gdcp.policy import storage_placement
 
     assert storage_placement(placements) == expected

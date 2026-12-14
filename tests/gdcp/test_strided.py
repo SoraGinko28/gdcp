@@ -472,9 +472,17 @@ def _rank_transfer_counts(view, disk):
 
 def test_eight_rank_writer_agreement_and_byte_balance():
     from gdcp._megatron_writers import balanced_save_view
+    from gdcp.policy import PerRankPolicy
     from gdtensor_conn._geometry import participants_of
+    from tests.support.setup_plans import Trace, storage_view
 
-    tables = [balanced_save_view(_writer_model(), 8).d_tensor_table for _ in range(8)]
+    original = _writer_model()
+    table, layout = PerRankPolicy().plan(
+        SimpleNamespace(table=original.d_tensor_table), 8
+    )
+    tables = [
+        balanced_save_view(_writer_model(), 8, table).d_tensor_table for _ in range(8)
+    ]
     assert all(t == tables[0] for t in tables)
     loads = [0] * 8
     for row in tables[0].named_d_tensors:
@@ -487,16 +495,9 @@ def test_eight_rank_writer_agreement_and_byte_balance():
             runs = owned_intervals(row, "compute", rank)
             loads[rank] += int((runs[:, 1] - runs[:, 0]).sum()) * 4
     assert max(loads) / min(loads) < 1.25
-    from gdcp.policy import PerRankPolicy
-    from tests.support.setup_plans import Trace, storage_view
-
-    original = _writer_model()
-    table, layout = PerRankPolicy().plan(
-        SimpleNamespace(table=original.d_tensor_table), 8
-    )
     disk = storage_view(table, layout, Trace())
     rotated = _rank_transfer_counts(original, disk)
-    balanced = _rank_transfer_counts(balanced_save_view(original, 8), disk)
+    balanced = _rank_transfer_counts(balanced_save_view(original, 8, table), disk)
     assert sum(rotated) == sum(balanced)
     # Column-aligned disk chunks keep each TP shard's transfer count small.
     assert max(balanced) <= max(rotated)

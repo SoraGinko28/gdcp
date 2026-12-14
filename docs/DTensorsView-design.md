@@ -81,10 +81,11 @@ mesh 相关的 Oneof 分支都是命名类型，所以不带 tag；`type()` 或 
 
 ```python
 single_tensor_mesh = multi_tensors_mesh[
-  tensor_order_value_of(tensor_id) : tensor_order_value_of(tensor_id) + 1,
-  :
+    tensor_order_value_of(tensor_id) : tensor_order_value_of(tensor_id) + 1, :
 ]
 ```
+
+GDCP 按 rank 保存时，如果普通 `Shard` 沿多个张量轴切分，且去重后的分片数等于存储 rank 数，就按计算侧的切分顺序将这一行 reshape 成分片网格。每个槽位存放一个连续的矩形分片。HF 导出仍沿第 0 轴切分，按行拼接。
 
 不能用一个覆盖多个张量槽的 mesh 代替单张量 mesh。`tensor_order_value_of` 是内部 helper，返回张量在 `DTensorTable.named_d_tensors` 里的顺序。
 

@@ -234,11 +234,11 @@ def _compute_view(component, tensor_ids=None):
     return ComputeDTensorsView(tensor_ids, table, component.accessor)
 
 
-def _save_compute_view(component, balance_writers, ctx):
+def _save_compute_view(component, balance_writers, ctx, storage_table):
     compute = _compute_view(component)
     _require(compute.check_constraints())
     if balance_writers:
-        projected = balanced_save_view(compute, ctx.world_size)
+        projected = balanced_save_view(compute, ctx.world_size, storage_table)
         if projected is not compute:
             _require(projected.check_constraints())
         return projected
@@ -251,8 +251,8 @@ def _prepare_save(path, state, agreement, policy, backend):
     backend = SafeTensorsBackend() if backend is None else backend
     prepared = []
     for component in state.components:
-        compute = _save_compute_view(component, agreement.balance_writers, ctx)
         table, layout = policy.plan(component, ctx.world_size)
+        compute = _save_compute_view(component, agreement.balance_writers, ctx, table)
         agreement.observe()
         storage = backend.open(
             Path(path) / component.name, table, layout, ctx.coordinator
