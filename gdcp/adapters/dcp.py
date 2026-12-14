@@ -129,6 +129,17 @@ def _copy_intersection(data, position, start, value):
         data[lo - position : hi - position] = value[lo - start : hi - start]
 
 
+def _coalesce_pieces(pieces):
+    """Preserve write order, including seeks, overwrites and storage holes."""
+    runs = []
+    for offset, data in pieces:
+        if runs and offset == runs[-1][0] + len(runs[-1][1]):
+            runs[-1][1].extend(data)
+        else:
+            runs.append((offset, bytearray(data)))
+    return tuple((offset, bytes(data)) for offset, data in runs)
+
+
 @lru_cache(maxsize=512)
 def _envelope(shape, dtype):
     stream = _Envelope()
@@ -137,7 +148,7 @@ def _envelope(shape, dtype):
         with torch.serialization.skip_data(materialize_fake_tensors=True):
             torch.save(tensor, cast(IO[bytes], stream))
     offset, size = _payload_record(stream)
-    return stream.length, tuple(stream.pieces), offset, size
+    return stream.length, _coalesce_pieces(stream.pieces), offset, size
 
 
 def _payload_record(stream):
@@ -378,11 +389,8 @@ def _logical_shape(component, named):
     )
 
 
-def _slot_geometry(component, named, rank):
-    box = owned_box(named, "storage", rank)
-    if box is None:
-        raise ValueError("DCP slot is outside its storage mesh")
-    lo, hi = box
+def _slot_geometry(component, named, pos, slot):
+    lo, hi = _slot_box(named, pos, slot)
     if _logical_shape(component, named) == []:
         return (), ()
     return tuple(lo), tuple(right - left for left, right in zip(lo, hi))
@@ -441,7 +449,7 @@ def _admit_plan(action: Callable[[], T], coordinator, message) -> T:
 
 def _validate_slot_size(component, named, pos, slot):
     # Preserve nonlocal size admission without constructing a ZIP envelope.
-    _, shape = _slot_geometry(component, named, pos.rank)
+    _, shape = _slot_geometry(component, named, pos, slot)
     dtype = _DTYPES[global_tensor_meta_of(named).dtype]
     if prod(shape) * dtype.itemsize != slot.nbytes:
         raise ValueError(f"{pos.tensor_id}: DCP envelope payload size mismatch")
@@ -662,7 +670,7 @@ def _plan_tensor(
 
 
 def _chunk_envelope(component, named, pos, slot):
-    chunk_offset, chunk_shape = _slot_geometry(component, named, pos.rank)
+    chunk_offset, chunk_shape = _slot_geometry(component, named, pos, slot)
     meta = global_tensor_meta_of(named)
     length, pieces, raw_offset, nbytes = _envelope(chunk_shape, _DTYPES[meta.dtype])
     if nbytes != slot.nbytes:
@@ -1023,19 +1031,19 @@ class _LoadSession(_Session, StorageLoadSession):
         self.state = "finished"
 
 
-def _slot_box(index, pos, slot):
+def _slot_box(named, pos, slot):
     slot_box = getattr(slot, "box", None)
     if slot_box is not None:
         _, lo, hi = slot_box
         return lo, hi
-    box = owned_box(index.named[pos.tensor_id], "storage", pos.rank)
+    box = owned_box(named, "storage", pos.rank)
     if box is None:
         raise ValueError("DCP slot is outside its storage mesh")
     return box
 
 
 def _find_offset(root, index, pos, path, slot, handle=None):
-    lo, hi = _slot_box(index, pos, slot)
+    lo, hi = _slot_box(index.named[pos.tensor_id], pos, slot)
     scalar = pos.tensor_id in index.scalars
     offsets = () if scalar else tuple(lo)
     sizes = () if scalar else tuple(right - left for left, right in zip(lo, hi))
