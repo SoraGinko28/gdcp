@@ -510,10 +510,19 @@ def _compatible_rows(view, rows):
     )
 
 
-def _compute_boxes(rank, order, nd, saving):
-    designated = not saving or is_designated_writer(nd, rank, order)
+def _compute_boxes(rank, order, nd, saving, templates, coordinates):
+    # Writer rotation depends on row order, even when ownership is identical.
+    designated = not saving or is_designated_writer(nd, rank, order, coordinates)
+    naive = naive_of(nd)
+    key = (
+        id(naive.mesh),
+        tuple(naive.global_tensor_meta.global_shape),
+        tuple(naive.placements),
+    )
     # Interpret ownership even for a non-writer, as the interval validator does.
-    boxes = owned_boxes(nd, "compute", rank)
+    if key not in templates:
+        templates[key] = owned_boxes(nd, "compute", rank)
+    boxes = templates[key]
     if boxes is None:
         return None
     return boxes if designated and boxes else ()
@@ -546,12 +555,13 @@ def _plan_compact(rank, compute_view, storage_view, saving):
     plan = _CopyPlan(payload_index_of(storage_view), tensor_ids)
     compute = _Side(compute_view, tensors=_TensorIndex(compute_view.d_tensor_table))
     storage = _Side(storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table))
+    templates, coordinates = {}, {}
     for tid in plan.tensor_ids:
         order, nd = c_rows[tid]
         boxes = (
             None
             if _needs_intervals(nd, s_rows[tid][1])
-            else _compute_boxes(rank, order, nd, saving)
+            else _compute_boxes(rank, order, nd, saving, templates, coordinates)
         )
         if boxes is None:
             plan.intervals[tid] = list(
@@ -580,10 +590,11 @@ def _validate_tiles(rank, compute_view, plan, saving):
     copies = {}
     for copy in plan.transfers:
         copies.setdefault(copy.pos.tensor_id, []).append(copy)
+    templates, coordinates = {}, {}
     for tid, (order, nd) in _tensor_rows(compute_view.d_tensor_table).items():
         if tid in plan.intervals:
             continue
-        boxes = _compute_boxes(rank, order, nd, saving)
+        boxes = _compute_boxes(rank, order, nd, saving, templates, coordinates)
         if boxes is None:
             raise check_failed(CHECK, f"compute {tid}: expected compact ownership")
         if not boxes:

@@ -19,6 +19,7 @@ from ._storage_spec import (
     rebuild_component as rebuild_component,
     safe_relative as _safe_relative,
     shape,
+    stream_component,
     tensor_world,
 )
 
@@ -84,16 +85,24 @@ def _completion_marker(root):
     return None
 
 
-def atomic_write(path, data):
+def _atomic_write(path, emit):
     path = Path(path)
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("wb") as file:
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
-        entry = os.fstat(file.fileno())
-    os.replace(temporary, path)
+    try:
+        with temporary.open("wb", buffering=256 * 1024) as file:
+            emit(file.write)
+            file.flush()
+            os.fsync(file.fileno())
+            entry = os.fstat(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return entry.st_dev, entry.st_ino
+
+
+def atomic_write(path, data):
+    return _atomic_write(path, lambda write: write(data))
 
 
 def json_bytes(value):
@@ -108,9 +117,30 @@ def compact_json_bytes(value):
     ).encode()
 
 
+@dataclass
+class _StreamingManifest:
+    storage_view: dict
+    session_configure: dict | None
+
+    def emit(self, write):
+        write(b'{"gdcp_version":1,"storage_view":{')
+        for i, (name, (table, layout)) in enumerate(self.storage_view.items()):
+            _safe_relative(name)
+            if i:
+                write(b",")
+            write(compact_json_bytes(name) + b":")
+            stream_component(write, compact_json_bytes, table, layout)
+        write(b'},"session_configure":' + compact_json_bytes(self.session_configure))
+        write(b',"objects":' + compact_json_bytes(OBJECTS_NAME) + b"}")
+
+
 def write_manifest(path, desc):
-    manifest = desc.manifest if isinstance(desc, CheckpointDesc) else desc
-    atomic_write(Path(path) / MANIFEST_NAME, compact_json_bytes(manifest))
+    target = Path(path) / MANIFEST_NAME
+    if isinstance(desc, _StreamingManifest):
+        _atomic_write(target, desc.emit)
+    else:
+        manifest = desc.manifest if isinstance(desc, CheckpointDesc) else desc
+        atomic_write(target, compact_json_bytes(manifest))
 
 
 def _unique_mapping(pairs):

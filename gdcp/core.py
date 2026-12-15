@@ -473,7 +473,7 @@ def _publish(path, state, prepared, ctx, inventory):
     views, sizes = {}, {}
     for component, _, storage in prepared:
         layout = storage.physical_layout
-        views[component.name] = desc.describe_component(storage.d_tensor_table, layout)
+        views[component.name] = storage.d_tensor_table, layout
         root = Path(path) / component.name
         paths = set(layout.file_paths.values())
         if layout.container_format == "distcp" and (root / "__0_0.distcp").is_file():
@@ -485,13 +485,7 @@ def _publish(path, state, prepared, ctx, inventory):
     desc.write_checkpoint_objects(
         Path(path) / desc.OBJECTS_NAME, state, ctx.world_size, inventory, sizes
     )
-    manifest = {
-        "gdcp_version": 1,
-        "storage_view": views,
-        "session_configure": None,
-        "objects": desc.OBJECTS_NAME,
-    }
-    desc.write_manifest(path, manifest)
+    desc.write_manifest(path, desc._StreamingManifest(views, None))
     (Path(path) / desc.PENDING_NAME).unlink()
 
 

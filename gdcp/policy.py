@@ -70,17 +70,22 @@ def _storage_geometry(tensor, world_size, *, row_major=False):
     return [flat], None
 
 
-def _stored_tensor(named, order, world_size, row_major):
+def _stored_tensor(named, order, world_size, row_major, geometries, meshes):
     tensor = named.d_tensor
     if type(tensor) is not NaiveDTensor or not tensor.placements:
         raise ValueError(
             f"{named.global_tensor_id}: expected a nonempty compute layout"
         )
-    placements, shape = _storage_geometry(tensor, world_size, row_major=row_major)
-    ranks = (
-        [order % world_size] if type(placements[0]) is Replicate else range(world_size)
-    )
-    mesh = storage_mesh(world_size, ranks, shape=shape)
+    key = id(tensor.mesh), tuple(tensor.placements)
+    if key not in geometries:
+        geometries[key] = _storage_geometry(tensor, world_size, row_major=row_major)
+    placements, shape = geometries[key]
+    writer = order % world_size if type(placements[0]) is Replicate else None
+    mesh_key = writer, tuple(shape or ())
+    if mesh_key not in meshes:
+        ranks = [writer] if writer is not None else range(world_size)
+        meshes[mesh_key] = storage_mesh(world_size, ranks, shape=shape)
+    mesh = meshes[mesh_key]
     stored = NaiveDTensor(tensor.global_tensor_meta, placements, mesh)
     return NamedDTensor(named.global_tensor_id, stored, named.alias)
 
@@ -88,9 +93,10 @@ def _stored_tensor(named, order, world_size, row_major):
 def _storage_table(component, world_size, *, row_major=False):
     if world_size < 1:
         raise ValueError("world_size must be positive")
+    geometries, meshes = {}, {}
     return DTensorTable(
         [
-            _stored_tensor(named, order, world_size, row_major)
+            _stored_tensor(named, order, world_size, row_major, geometries, meshes)
             for order, named in enumerate(component.table.named_d_tensors)
         ]
     )

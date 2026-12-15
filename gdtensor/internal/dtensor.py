@@ -728,12 +728,20 @@ def _storage_columns(naive, tensor_shape, cells):
     return out, disjoint
 
 
-def is_designated_writer(nd: NamedDTensor, rank: int, tensor_order: int) -> bool:
+def is_designated_writer(
+    nd: NamedDTensor, rank: int, tensor_order: int, coordinates=None
+) -> bool:
     """Dedup rule for replicated compute dims: one coordinate per replicate dim
     writes, rotated by tensor order to balance writes across replicas."""
     naive = naive_of(nd)
-    cells = resolve_mesh(nd, "compute")
-    coords = mesh_coords(cells, rank)
+    key = id(naive.mesh), rank
+    if coordinates is not None and key in coordinates:
+        shape, coords = coordinates[key]
+    else:
+        cells = resolve_mesh(nd, "compute")
+        shape, coords = cells.shape, mesh_coords(cells, rank)
+        if coordinates is not None:
+            coordinates[key] = shape, coords
     if coords is None:
         return False
     for d, p in enumerate(naive.placements):
@@ -744,8 +752,8 @@ def is_designated_writer(nd: NamedDTensor, rank: int, tensor_order: int) -> bool
             )
         if (
             type(p) is Replicate
-            and cells.shape[d] > 1
-            and coords[d] != tensor_order % cells.shape[d]
+            and shape[d] > 1
+            and coords[d] != tensor_order % shape[d]
         ):
             return False
     return True

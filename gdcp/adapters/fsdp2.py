@@ -81,39 +81,54 @@ def _validate_state(state, *, common_only):
         raise TypeError("optimizer must be a torch.optim.Optimizer")
 
 
-def _ordered_shards(key, tensor):
-    # A strided axis chunks the packed index set left-to-right, just as PyTorch
-    # does. GDTensor's run geometry handles both this and ordinary shard axes.
-    return tensor.device_mesh.mesh, tensor.placements
-
-
-def _describe_tensor(key, tensor, ctx, replicated_mesh=None):
+def _describe_tensor(key, tensor, ctx, replicated_mesh=None, *, templates=None):
     if tensor.dtype not in _DTYPES:
         raise NotImplementedError(f"{key}: unsupported real dtype {tensor.dtype}")
     meta = GlobalTensorMeta(
         list(tensor.shape) or [1], _DTYPES[tensor.dtype], tensor.element_size()
     )
-    device_mesh = tensor.device_mesh if isinstance(tensor, DTensor) else replicated_mesh
-    if device_mesh is None:
-        return NaiveDTensor(
-            meta, [Replicate()], ArrangedMesh(WorldSize(ctx.world_size))
-        )
-    if device_mesh.ndim not in (1, 2, 3):
-        raise NotImplementedError(
-            f"{key}: expected a device mesh with one to three axes"
-        )
-    ranks, torch_placements = (
-        _ordered_shards(key, tensor)
-        if isinstance(tensor, DTensor)
-        else (device_mesh.mesh, ())
+    if templates is None:
+        templates = {}
+    distributed = isinstance(tensor, DTensor)
+    device_mesh = tensor.device_mesh if distributed else replicated_mesh
+    mesh_key = id(device_mesh)
+    if mesh_key not in templates:
+        if device_mesh is None:
+            mesh = ArrangedMesh(WorldSize(ctx.world_size))
+        else:
+            if device_mesh.ndim not in (1, 2, 3):
+                raise NotImplementedError(
+                    f"{key}: expected a device mesh with one to three axes"
+                )
+            ranks = device_mesh.mesh
+            mesh = _compute_mesh(key, ranks.reshape(-1).tolist(), ranks.shape, ctx)
+        templates[mesh_key] = mesh
+    mesh = templates[mesh_key]
+    if not distributed:
+        # CPU AdamW steps use the parameter's replica topology for I/O.
+        ndim = device_mesh.ndim if device_mesh is not None else 1
+        if ("replica", ndim) not in templates:
+            templates["replica", ndim] = (Replicate(),) * ndim
+        return NaiveDTensor(meta, templates["replica", ndim], mesh)
+
+    # PyTorch versions differ in equality between Shard and _StridedShard.
+    # Include the concrete type, split factor and validation dimensionality.
+    signature = tuple(
+        (type(p), *strided_parts(p))
+        if is_strided(p)
+        else (type(p), p.dim)
+        if type(p) is TorchShard
+        else type(p)
+        for p in tensor.placements
     )
-    mesh = _compute_mesh(key, ranks.reshape(-1).tolist(), ranks.shape, ctx)
-    if not isinstance(tensor, DTensor):
-        # A CPU AdamW step uses the parameter's replica topology for I/O, but
-        # the accessor reads and restores the original scalar on its own device.
-        return NaiveDTensor(meta, [Replicate() for _ in range(device_mesh.ndim)], mesh)
-    placements = [_torch_placement(key, p, tensor.ndim) for p in torch_placements]
-    return NaiveDTensor(meta, placements, mesh, torch_d_tensor=tensor)
+    placement_key = tensor.ndim, signature
+    if placement_key not in templates:
+        templates[placement_key] = tuple(
+            _torch_placement(key, p, tensor.ndim) for p in tensor.placements
+        )
+    # The constructor copies the list. Each row owns its layout, so submesh
+    # writer selection can replace its mesh without modifying shared nodes.
+    return NaiveDTensor(meta, templates[placement_key], mesh, torch_d_tensor=tensor)
 
 
 def _torch_placement(key, placement, ndim):
@@ -183,7 +198,7 @@ def _component(
         objects,
         ctx,
         scalar_meshes,
-        describe=_describe_tensor,
+        describe=partial(_describe_tensor, templates={}),
         aliases=objects.get("aliases", {}) if name == "model" else {},
         data_accessor=data_accessor,
         loading=loading,

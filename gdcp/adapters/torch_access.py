@@ -33,27 +33,37 @@ def _compute_spans(shape, lo, hi, width):
     return tuple(spans)
 
 
-def _shard_spans(tensor, box):
-    """Byte stripes, outermost first, for a packed local rectangular shard."""
+def _shard_spans(tensor, box, templates):
+    """Share stripes only after validating each live tensor's local shape."""
     if box is None:
         return ()
     if len(box) == 3:
         shape, lo, hi = box
         local = _local_tensor(tensor)
-        if (
-            prod(end - start for start, end in zip(lo, hi, strict=True))
-            != local.numel()
-        ):
-            raise ValueError("planned shard shape differs from the local tensor")
-        return _compute_spans(shape, lo, hi, local.element_size())
-    if tensor.ndim == 0:
-        return ()
-    lo, hi = box
-    if tuple(end - start for start, end in zip(lo, hi, strict=True)) != tuple(
-        tensor.to_local().shape
-    ):
-        raise ValueError("planned shard shape differs from the local DTensor")
-    return _compute_spans(tensor.shape, lo, hi, tensor.element_size())
+        width = local.element_size()
+        key = id(box), width, local.numel()
+        if key not in templates:
+            if (
+                prod(end - start for start, end in zip(lo, hi, strict=True))
+                != local.numel()
+            ):
+                raise ValueError("planned shard shape differs from the local tensor")
+            templates[key] = _compute_spans(shape, lo, hi, width)
+    else:
+        if tensor.ndim == 0:
+            return ()
+        lo, hi = box
+        local_shape = tuple(tensor.to_local().shape)
+        width = tensor.element_size()
+        key = id(box), width, tuple(tensor.shape), local_shape
+        if key not in templates:
+            if (
+                tuple(end - start for start, end in zip(lo, hi, strict=True))
+                != local_shape
+            ):
+                raise ValueError("planned shard shape differs from the local DTensor")
+            templates[key] = _compute_spans(tensor.shape, lo, hi, width)
+    return templates[key]
 
 
 def _local_offset(spans, offset, size):
@@ -76,15 +86,12 @@ def _finish_write(key, tensor, host, written, slot=None):
             tensor.copy_(host)
 
 
-def _byte_runs(key, tensor, owned):
-    width = tensor.element_size()
-    starts = [int(start) * width for start, _ in owned]
-    ends = [int(end) * width for _, end in owned]
-    prefix = list(
+def _byte_runs(owned, width):
+    starts = tuple(int(start) * width for start, _ in owned)
+    ends = tuple(int(end) * width for _, end in owned)
+    prefix = tuple(
         accumulate((end - start for start, end in zip(starts, ends)), initial=0)
     )
-    if prefix[-1] != _local_tensor(tensor).numel() * width:
-        raise ValueError(f"{key}: planned runs differ from the local DTensor shape")
     return starts, ends, prefix
 
 
@@ -408,19 +415,32 @@ class TorchAccessor(DTensorDataAccessor):
         self.tensors = tensors
         self.boxes = boxes
         self.intervals = intervals or {}
+        spans = {}
         self.spans = {
-            key: _shard_spans(value, boxes[key])
+            key: _shard_spans(value, boxes[key], spans)
             if key in boxes and (isinstance(value, DTensor) or len(boxes[key]) == 3)
             else ()
             for key, value in tensors.items()
         }
-        self.runs = {
-            key: _byte_runs(key, tensors[key], owned)
-            for key, owned in (intervals or {}).items()
-        }
+        self.runs = {}
+        self._regular = {}
         self._vector_runs = {}
+        templates = {}
+        for key, owned in self.intervals.items():
+            tensor = tensors[key]
+            width = tensor.element_size()
+            signature = id(owned), width
+            if signature not in templates:
+                runs = _byte_runs(owned, width)
+                templates[signature] = runs, _regular_run(runs)
+            runs, regular = templates[signature]
+            if runs[2][-1] != _local_tensor(tensor).numel() * width:
+                raise ValueError(
+                    f"{key}: planned runs differ from the local DTensor shape"
+                )
+            self.runs[key] = runs
+            self._regular[key] = regular
 
-        self._regular = {key: _regular_run(runs) for key, runs in self.runs.items()}
         self._key = None
         self._tensor = None
         self._host = None

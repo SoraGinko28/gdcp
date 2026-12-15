@@ -6,7 +6,7 @@ from math import prod
 
 import torch
 from gdtensor_conn._torch_dist import dist
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from gdtensor_conn.coord import NcclCoordinator
 from ._process_groups import unwrap_group
@@ -70,6 +70,20 @@ def _reshapes_like(tensor, parameter):
 def _layout(tensor, parameter):
     if not isinstance(tensor, DTensor):
         return {"kind": "replicate", "plain": True}
+    same_mesh = isinstance(parameter, DTensor) and (
+        tensor.device_mesh is parameter.device_mesh
+        or tensor.device_mesh == parameter.device_mesh
+    )
+    if (
+        same_mesh
+        and tensor.shape == parameter.shape
+        and tensor.placements == parameter.placements
+    ):
+        # Matching placements can still be unsupported (e.g. Partial).
+        for placement in tensor.placements:
+            if type(placement) not in (Shard, Replicate):
+                _placement_record(placement)
+        return {"kind": "parameter"}
     records = [_placement_record(p) for p in tensor.placements]
     own = {
         "kind": "independent",
@@ -87,10 +101,8 @@ def _layout(tensor, parameter):
             if all(isinstance(p, Replicate) for p in tensor.placements)
             else own
         )
-    if tensor.device_mesh != parameter.device_mesh:
+    if not same_mesh:
         return own
-    if tensor.shape == parameter.shape and tensor.placements == parameter.placements:
-        return {"kind": "parameter"}
     if _reshapes_like(tensor, parameter):
         return {"kind": "reshape"}
     for dims in _dimension_maps(parameter.shape, tensor.shape):
@@ -175,14 +187,12 @@ def _allocate_current(shape, dtype, current, parameter, mesh_cache):
         )
     if not isinstance(current, DTensor) or not isinstance(parameter, DTensor):
         return torch.empty_like(current, dtype=dtype)
-    mesh = _matching_parameter_mesh(
-        current.device_mesh.mesh.reshape(-1).tolist(),
-        current.device_mesh.mesh.shape,
-        current.device_mesh.mesh_dim_names,
-        current.device_mesh.device_type,
-        parameter.device_mesh,
-        mesh_cache,
-    )
+    mesh = current.device_mesh
+    if mesh is not parameter.device_mesh:
+        device_type, dims, names, ranks = _cached_signature(mesh, mesh_cache)
+        mesh = _matching_parameter_mesh(
+            ranks, dims, names, device_type, parameter.device_mesh, mesh_cache
+        )
     if mesh is None:
         return torch.empty_like(current, dtype=dtype)
     return DTensor.from_local(
@@ -272,7 +282,17 @@ def _mesh_signature(mesh):
     )
 
 
-def _parameter_mesh_index(tensors):
+def _cached_signature(mesh, cache):
+    if cache is None:
+        return _mesh_signature(mesh)
+    # Retain the mesh alongside its id: root[name] can create temporary views.
+    key = ("signature", id(mesh))
+    if key not in cache:
+        cache[key] = mesh, _mesh_signature(mesh)
+    return cache[key][1]
+
+
+def _parameter_mesh_index(tensors, cache=None):
     # DeviceMesh equality can conflate distinct root layouts. Index by root
     # identity and keep the first matching object in parameter/slot order.
     index = {}
@@ -283,7 +303,9 @@ def _parameter_mesh_index(tensors):
         mesh = tensor.device_mesh
         if id(mesh) not in seen:
             seen.add(id(mesh))
-            index.setdefault((id(_root_mesh(mesh)), _mesh_signature(mesh)), mesh)
+            index.setdefault(
+                (id(_root_mesh(mesh)), _cached_signature(mesh, cache)), mesh
+            )
     return index
 
 
@@ -291,12 +313,12 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
     """Reuse the parameter's topology, including named views of its root mesh."""
     names = tuple(names) if names is not None else None
     signature = device_type, tuple(shape), names, tuple(ranks)
-    if _mesh_signature(parameter_mesh) == signature:
+    if _cached_signature(parameter_mesh, cache) == signature:
         return parameter_mesh
     root = _root_mesh(parameter_mesh)
     flattened = _flattened_meshes(root)
     for mesh in chain((root,), flattened.values()):
-        if _mesh_signature(mesh) == signature:
+        if _cached_signature(mesh, cache) == signature:
             return mesh
     key = id(root), signature
     if cache is not None:
@@ -313,7 +335,7 @@ def _matching_parameter_mesh(ranks, shape, names, device_type, parameter_mesh, c
     except (KeyError, RuntimeError):
         # An unrelated mesh can reuse names that overlap a flattened axis.
         return None
-    if _mesh_signature(mesh) != signature:
+    if _cached_signature(mesh, cache) != signature:
         return None
     if cache is not None:
         cache.setdefault("parameter_mesh_index", {}).setdefault(key, mesh)
@@ -411,11 +433,10 @@ def load_slots(parameters, current, saved, objects, ctx=None):
     current_fields = chain.from_iterable(
         fields.values() for fields in current["state"].values()
     )
-    mesh_cache = {
-        "parameter_mesh_index": _parameter_mesh_index(
-            chain(parameters.values(), current_fields)
-        )
-    }
+    mesh_cache = {}
+    mesh_cache["parameter_mesh_index"] = _parameter_mesh_index(
+        chain(parameters.values(), current_fields), mesh_cache
+    )
     for name, fields in saved["fields"].items():
         if name not in parameters:
             raise ValueError(f"optimizer state has no model parameter {name}")

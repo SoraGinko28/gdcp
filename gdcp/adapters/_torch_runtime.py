@@ -3,11 +3,13 @@
 import io
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, nullcontext
-from functools import cache, partial
+from dataclasses import dataclass
+from functools import cache, cached_property, partial
 from math import prod
 from types import MappingProxyType
 from typing import TypeVar, cast
 
+import numpy as np
 import torch
 from gdtensor_conn._torch_dist import dist
 from torch.distributed.tensor import DTensor
@@ -23,7 +25,8 @@ from gdtensor.builder import (
     ReshapedMesh,
 )
 from gdtensor.tag import WorldSize
-from gdtensor_conn._geometry import _mesh, naive_of, owned_axes, owned_intervals
+from gdtensor_conn._geometry import _mesh, naive_of, owned_axes
+from gdtensor_conn._runs import axis_runs_to_intervals
 from gdtensor_conn.coord import GlooCoordinator, NcclCoordinator
 
 from .. import _hdfs, core, desc, hf
@@ -116,7 +119,8 @@ def _collective(ctx, action: Callable[[], T], *, label: str = "state preparation
 
 def _compute_mesh(key, ranks, shape, ctx):
     expected = ctx.global_ranks or tuple(range(ctx.world_size))
-    if len(set(ranks)) != len(ranks) or not set(ranks) <= set(expected):
+    members = set(ranks)
+    if len(members) != len(ranks) or not members <= set(expected):
         raise ValueError(f"{key}: device mesh must match the checkpoint process_group")
     group_ranks = {member: rank for rank, member in enumerate(expected)}
     return _local_mesh(tuple(group_ranks[r] for r in ranks), shape, ctx.world_size)
@@ -219,6 +223,42 @@ def _select_submesh_writers(state, ctx, *, metadata_hook=None, collective_fn=Non
         )
 
 
+@dataclass(frozen=True)
+class _Ownership:
+    shape: tuple
+    width: int
+    axes: tuple | None
+    nbytes: int
+
+    @cached_property
+    def box(self):
+        if self.nbytes and all(len(runs) == 1 for runs in self.axes):
+            lo = tuple(runs[0][0] for runs in self.axes)
+            hi = tuple(runs[0][1] for runs in self.axes)
+            return self.shape, lo, hi
+        return None
+
+    @cached_property
+    def intervals(self):
+        # Keep rectangular plain tensors lazy. DTensors and explicit ownership
+        # queries flatten the already resolved runs just once per geometry.
+        if self.nbytes:
+            result = axis_runs_to_intervals(
+                self.shape, [list(runs) for runs in self.axes]
+            )
+        else:
+            result = np.empty((0, 2), dtype=np.int64)
+        result.setflags(write=False)
+        return result
+
+    @cached_property
+    def byte_intervals(self):
+        return tuple(
+            (int(start) * self.width, int(end) * self.width)
+            for start, end in self.intervals
+        )
+
+
 class _LazyOwnership(Mapping[str, tuple[tuple[int, int], ...]]):
     """Materialize global byte interval tuples only when callers index a key."""
 
@@ -231,12 +271,7 @@ class _LazyOwnership(Mapping[str, tuple[tuple[int, int], ...]]):
         hit = self._cache.get(key)
         if hit is not None:
             return hit
-        named, width, _, nbytes = self._entries[key]
-        if nbytes == 0:
-            out: tuple[tuple[int, int], ...] = ()
-        else:
-            owned = owned_intervals(named, "compute", self._rank)
-            out = tuple((int(start) * width, int(end) * width) for start, end in owned)
+        out = self._entries[key].byte_intervals
         self._cache[key] = out
         return out
 
@@ -250,26 +285,32 @@ class _LazyOwnership(Mapping[str, tuple[tuple[int, int], ...]]):
         return key in self._entries
 
     def has_owned(self, key: str) -> bool:
-        return self._entries[key][3] > 0
+        return self._entries[key].nbytes > 0
 
     def nbytes(self, key: str) -> int:
-        return self._entries[key][3]
+        return self._entries[key].nbytes
 
     def replica_key(self, key: str):
-        _, _, axes_key, nbytes = self._entries[key]
-        return nbytes, axes_key
+        entry = self._entries[key]
+        return entry.nbytes, entry.axes if entry.nbytes else None
 
 
-def _ownership_entry(named, rank):
-    axes = owned_axes(named, "compute", rank)
-    width = named.d_tensor.global_tensor_meta.itemsize
-    if axes is None or any(not runs for runs in axes):
-        return axes, None, 0
-    axes_key = tuple(tuple(runs) for runs in axes)
-    nbytes = (
-        prod(sum(stop - start for start, stop in runs) for runs in axes_key) * width
-    )
-    return axes, axes_key, nbytes
+def _ownership_entry(named, rank, templates):
+    tensor = naive_of(named)
+    meta = tensor.global_tensor_meta
+    shape = tuple(meta.global_shape)
+    key = id(tensor.mesh), shape, tuple(tensor.placements), meta.itemsize, rank
+    if key not in templates:
+        axes = owned_axes(named, "compute", rank)
+        nbytes = 0
+        if axes is not None:
+            axes = tuple(tuple(runs) for runs in axes)
+            nbytes = (
+                prod(sum(stop - start for start, stop in runs) for runs in axes)
+                * meta.itemsize
+            )
+        templates[key] = _Ownership(shape, meta.itemsize, axes, nbytes)
+    return templates[key]
 
 
 def build_component(
@@ -287,43 +328,38 @@ def build_component(
     global_inventory=False,
 ) -> Component:
     scalar_meshes = scalar_meshes or {}
-    aliases = {} if aliases is None else aliases
+    by_canonical = {}
+    for alias, canonical in (aliases or {}).items():
+        by_canonical.setdefault(canonical, []).append(alias)
     if needs_intervals is None:
         needs_intervals = _needs_intervals
     entries = [
         NamedDTensor(
             key,
             describe(key, tensor, ctx, scalar_meshes.get(key)),
-            [alias for alias, canonical in aliases.items() if canonical == key],
+            by_canonical.get(key, []),
         )
         for key, tensor in tensors.items()
     ]
     logical_shapes = {key: [] for key, tensor in tensors.items() if tensor.ndim == 0}
     tensors = dict(tensors)
+    templates = {}
     ownership_entries = {}
     boxes = {}
     intervals = {}
     for named in entries:
         key = named.global_tensor_id
         tensor = tensors[key]
-        axes, axes_key, nbytes = _ownership_entry(named, ctx.rank)
-        width = named.d_tensor.global_tensor_meta.itemsize
-        ownership_entries[key] = (named, width, axes_key, nbytes)
-        outside_mesh = global_inventory and nbytes == 0 and axes is None
-        if outside_mesh:
+        entry = _ownership_entry(named, ctx.rank, templates)
+        ownership_entries[key] = entry
+        if global_inventory and entry.axes is None:
             tensors[key] = torch.empty((0,), dtype=tensor.dtype, device="meta")
-        _add_accessor_mapping(
-            key,
-            named,
-            tensor,
-            axes,
-            nbytes,
-            outside_mesh,
-            needs_intervals,
-            ctx.rank,
-            boxes,
-            intervals,
-        )
+            intervals[key] = entry.intervals
+        elif needs_intervals(named, tensor):
+            if not isinstance(tensor, DTensor) and entry.box is not None:
+                boxes[key] = entry.box
+            else:
+                intervals[key] = entry.intervals
     ownership = _LazyOwnership(ownership_entries, ctx.rank)
     mapping = TorchAccessor(tensors, boxes, intervals)
     request = DataAccessorRequest(
@@ -346,37 +382,6 @@ def build_component(
 
     component.logical_shapes = logical_shapes
     return component
-
-
-def _add_accessor_mapping(
-    key,
-    named,
-    tensor,
-    axes,
-    nbytes,
-    outside_mesh,
-    needs_intervals,
-    rank,
-    boxes,
-    intervals,
-):
-    if outside_mesh:
-        intervals[key] = owned_intervals(named, "compute", rank)
-        return
-    if not needs_intervals(named, tensor):
-        return
-    if (
-        axes is not None
-        and nbytes > 0
-        and all(len(runs) == 1 for runs in axes)
-        and not isinstance(tensor, DTensor)
-    ):
-        shape = tuple(naive_of(named).global_tensor_meta.global_shape)
-        lo = tuple(runs[0][0] for runs in axes)
-        hi = tuple(runs[0][1] for runs in axes)
-        boxes[key] = (shape, lo, hi)
-        return
-    intervals[key] = owned_intervals(named, "compute", rank)
 
 
 def _prepare_accessor(request, mapping, factory):

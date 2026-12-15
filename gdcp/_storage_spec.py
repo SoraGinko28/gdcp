@@ -1,6 +1,5 @@
 """Lossless JSON representation of the tensor table and physical layout."""
 
-from dataclasses import asdict
 from math import prod
 from pathlib import Path, PureWindowsPath
 
@@ -90,7 +89,12 @@ def _encode_mesh(mesh):
         return {
             "sliced": {
                 "underlying_mesh": _encode_mesh(mesh.underlying_mesh),
-                "slices": [asdict(s) if s is not None else None for s in mesh.slices],
+                "slices": [
+                    {"start": s.start, "stop": s.stop, "step": s.step}
+                    if s is not None
+                    else None
+                    for s in mesh.slices
+                ],
             }
         }
     if not isinstance(mesh, SlotOuterProductMesh):
@@ -122,25 +126,50 @@ def _encode_placement(placement):
     return {tag: None}
 
 
-def _encode_naive(tensor):
+class _RowEncoder:
+    """Encode repeated geometry once, as JSON values or serialized fragments."""
+
+    def __init__(self, encode=lambda value: value):
+        self.encode = encode
+        self.meshes = {}
+        self.placements = {}
+
+    def geometry(self, tensor):
+        mesh = tensor.mesh
+        placements = tuple(tensor.placements)
+        encoded_mesh = self.meshes.get(mesh)
+        if encoded_mesh is None:
+            encoded_mesh = self.meshes[mesh] = self.encode(_encode_mesh(mesh))
+        encoded_placements = self.placements.get(placements)
+        if encoded_placements is None:
+            encoded_placements = self.placements[placements] = self.encode(
+                [_encode_placement(p) for p in placements]
+            )
+        return encoded_placements, encoded_mesh
+
+
+def _encode_meta(meta):
     return {
-        "global_tensor_meta": asdict(tensor.global_tensor_meta),
-        "placements": [_encode_placement(p) for p in tensor.placements],
-        "mesh": _encode_mesh(tensor.mesh),
+        "global_shape": list(meta.global_shape),
+        "dtype": meta.dtype,
+        "itemsize": meta.itemsize,
     }
 
 
-def _encode_named(named):
-    tensor = named.d_tensor
-    if isinstance(tensor, ReshapedDTensor):
+def _encode_named(named, encoder=None):
+    tensor = naive_of(named)
+    placements, mesh = (encoder or _RowEncoder()).geometry(tensor)
+    naive = {
+        "global_tensor_meta": _encode_meta(tensor.global_tensor_meta),
+        "placements": placements,
+        "mesh": mesh,
+    }
+    if isinstance(named.d_tensor, ReshapedDTensor):
         value = {
-            "reshaped": {
-                "underlying_d_tensor": _encode_naive(tensor.underlying_d_tensor),
-                "shape": tensor.shape,
-            }
+            "reshaped": {"underlying_d_tensor": naive, "shape": named.d_tensor.shape}
         }
     else:
-        value = {"naive": _encode_naive(tensor)}
+        value = {"naive": naive}
     return {
         "global_tensor_id": named.global_tensor_id,
         "d_tensor": value,
@@ -165,31 +194,111 @@ def layout_paths(layout):
     return paths
 
 
-def _encode_meshes(group):
-    return [_encode_mesh(m) for m in group.disjoint_storage_mesh_list]
+def _ordered_files(rows, layout):
+    """Group references to existing keys, never per-slot dictionaries.
+
+    Layout builders emit either file-major or row-major entries. Both are
+    already ordered within each file. Only sort buckets that need it.
+    """
+    order = {row.global_tensor_id: i for i, row in enumerate(rows)}
+    paths = layout_paths(layout)
+    files = {}
+    for pos, group in layout.tensor_entries.items():
+        path = paths[id(group)]
+        if path not in files:
+            safe_relative(path)
+            files[path] = []
+        files[path].append(pos)
+
+    def priority(pos):
+        return order[pos.tensor_id], pos.rank
+
+    result = []
+    for path, positions in files.items():
+        previous = (-1, -1)
+        for pos in positions:
+            current = priority(pos)
+            if current < previous:
+                positions.sort(key=priority)
+                break
+            previous = current
+        first = layout.tensor_entries[positions[0]]
+        result.append((path, first.disjoint_storage_mesh_list, positions))
+    if any(
+        priority(result[i][2][0]) < priority(result[i - 1][2][0])
+        for i in range(1, len(result))
+    ):
+        result.sort(key=lambda file: priority(file[2][0]))
+    return result
 
 
 def describe_component(table, layout):
     rows = table.named_d_tensors
-    order = {row.global_tensor_id: i for i, row in enumerate(rows)}
-    paths = layout_paths(layout)
-    files = {}
-    for pos in sorted(
-        layout.tensor_entries, key=lambda p: (order[p.tensor_id], p.rank)
-    ):
-        group = layout.tensor_entries[pos]
-        path = paths[id(group)]
-        if path not in files:
-            safe_relative(path)
-            files[path] = {"path": path, "meshes": _encode_meshes(group), "entries": []}
-        files[path]["entries"].append(asdict(pos))
+    encoder = _RowEncoder()
+    files = [
+        {
+            "path": path,
+            "meshes": [_encode_mesh(m) for m in meshes],
+            "entries": [
+                {"tensor_id": pos.tensor_id, "rank": pos.rank} for pos in positions
+            ],
+        }
+        for path, meshes, positions in _ordered_files(rows, layout)
+    ]
     return {
-        "d_tensor_table": {"named_d_tensors": [_encode_named(row) for row in rows]},
+        "d_tensor_table": {
+            "named_d_tensors": [_encode_named(row, encoder) for row in rows]
+        },
         "physical_layout": {
             "container_format": layout.container_format,
-            "files": list(files.values()),
+            "files": files,
         },
     }
+
+
+def stream_component(write, encode, table, layout):
+    """Stream the v1 field order. All variable values use the compact JSON encoder."""
+    rows = table.named_d_tensors
+    encoder = _RowEncoder(encode)
+    names, ranks = {}, {}
+    write(b'{"d_tensor_table":{"named_d_tensors":[')
+    for i, row in enumerate(rows):
+        if i:
+            write(b",")
+        name = names[row.global_tensor_id] = encode(row.global_tensor_id)
+        tensor = naive_of(row)
+        placements, mesh = encoder.geometry(tensor)
+        write(b'{"global_tensor_id":' + name + b',"d_tensor":{')
+        reshaped = isinstance(row.d_tensor, ReshapedDTensor)
+        write(b'"reshaped":{"underlying_d_tensor":' if reshaped else b'"naive":')
+        write(
+            b'{"global_tensor_meta":' + encode(_encode_meta(tensor.global_tensor_meta))
+        )
+        write(b',"placements":' + placements + b',"mesh":' + mesh + b"}")
+        if reshaped:
+            write(b',"shape":' + encode(row.d_tensor.shape) + b"}")
+        write(b'},"alias":' + encode(row.alias) + b"}")
+    write(
+        b']},"physical_layout":{"container_format":'
+        + encode(layout.container_format)
+        + b',"files":['
+    )
+    for i, (path, meshes, positions) in enumerate(_ordered_files(rows, layout)):
+        if i:
+            write(b",")
+        write(b'{"path":' + encode(path) + b',"meshes":[')
+        for j, mesh in enumerate(meshes):
+            if j:
+                write(b",")
+            write(encode(_encode_mesh(mesh)))
+        write(b'],"entries":[')
+        for j, pos in enumerate(positions):
+            if pos.rank not in ranks:
+                ranks[pos.rank] = encode(pos.rank)
+            prefix = b',{"tensor_id":' if j else b'{"tensor_id":'
+            write(prefix + names[pos.tensor_id] + b',"rank":' + ranks[pos.rank] + b"}")
+        write(b"]}")
+    write(b"]}}")
 
 
 def _decode_content(value, world):
@@ -202,15 +311,18 @@ def _decode_content(value, world):
     if world is not None and size != world:
         raise ValueError("storage mesh world_size mismatch")
     if tag == "arranged":
-        return ArrangedMesh(WorldSize(size)), size
+        return None, size
     ranks = [integer(rank, 0) for rank in array(node["ranks"])]
     if not ranks or max(ranks) >= size or len(set(ranks)) != len(ranks):
         raise ValueError("invalid literal storage ranks")
-    return LiteralMesh(ranks, WorldSize(size)), size
+    return tuple(ranks), size
 
 
-def _decode_mesh(value, *, single, world):
+def _decode_mesh(value, *, single, world, cache=None):
     """Return the mesh and its dimensions, checking transforms before resolution."""
+    # Only intern *validated* fields. Raw JSON equality aliases True, 1 and 1.0.
+    if cache is None:
+        cache = {}
     tag, node = _branch(value, "slot_outer_product", "reshaped", "sliced")
     if tag == "slot_outer_product":
         fields(node, "tensor_slots", "content_slots")
@@ -219,16 +331,32 @@ def _decode_mesh(value, *, single, world):
         rows = integer(fields(size, key)[key], 1)
         if single and rows != 1:
             raise ValueError("invalid tensor slot count")
-        content, width = _decode_content(node["content_slots"], world)
-        slots = ConstantOne(rows) if single else TensorCount(rows)
-        return SlotOuterProductMesh(ArrangedMesh(slots), content), (rows, width)
+        ranks, width = _decode_content(node["content_slots"], world)
+        signature = tag, rows, width, ranks
+        if signature not in cache:
+            content = (
+                ArrangedMesh(WorldSize(width))
+                if ranks is None
+                else LiteralMesh(ranks, WorldSize(width))
+            )
+            slots = ConstantOne(rows) if single else TensorCount(rows)
+            cache[signature] = (
+                SlotOuterProductMesh(ArrangedMesh(slots), content),
+                (rows, width),
+            )
+        return cache[signature]
     fields(node, "underlying_mesh", "shape" if tag == "reshaped" else "slices")
-    base, dims = _decode_mesh(node["underlying_mesh"], single=single, world=world)
+    base, dims = _decode_mesh(
+        node["underlying_mesh"], single=single, world=world, cache=cache
+    )
     if tag == "reshaped":
         dims_out = shape(node["shape"])
         if prod(dims_out) != prod(dims):
             raise ValueError("reshape changes mesh size")
-        return ReshapedMesh(base, dims_out), dims_out
+        signature = tag, id(base), tuple(dims_out)
+        if signature not in cache:
+            cache[signature] = ReshapedMesh(base, dims_out), dims_out
+        return cache[signature]
     slices = array(node["slices"])
     if len(slices) != len(dims):
         raise ValueError("slice count differs from mesh dimensions")
@@ -249,21 +377,30 @@ def _decode_mesh(value, *, single, world):
         length = len(range(dim)[slice(start, stop, step)])
         if not length:
             raise ValueError("empty storage mesh slice")
-        parts.append(Slice(start, stop, step))
+        parts.append((start, stop, step))
         dims_out.append(length)
-    return SlicedMesh(base, parts), dims_out
+    signature = tag, id(base), tuple(parts)
+    if signature not in cache:
+        slices = [Slice(*part) if part is not None else None for part in parts]
+        cache[signature] = SlicedMesh(base, slices), dims_out
+    return cache[signature]
 
 
-def _decode_placement(value):
+def _decode_placement(value, cache):
     tag, node = _branch(value, "shard", "replicate", "partial")
     if tag == "shard":
-        return Shard(integer(fields(node, "axis")["axis"], 0))
+        axis = integer(fields(node, "axis")["axis"], 0)
+        if axis not in cache:
+            cache[axis] = Shard(axis)
+        return cache[axis]
     if node is not None:
         raise ValueError(f"{tag} requires null")
-    return Replicate() if tag == "replicate" else Partial()
+    if tag not in cache:
+        cache[tag] = Replicate() if tag == "replicate" else Partial()
+    return cache[tag]
 
 
-def _decode_named(value, world):
+def _decode_named(value, world, meshes, placement_cache):
     fields(value, "global_tensor_id", "d_tensor", "alias")
     tag, node = _branch(value["d_tensor"], "naive", "reshaped")
     naive = (
@@ -276,8 +413,10 @@ def _decode_named(value, world):
     meta = GlobalTensorMeta(
         shape(meta["global_shape"]), _text(meta["dtype"]), integer(meta["itemsize"], 1)
     )
-    mesh, _ = _decode_mesh(naive["mesh"], single=True, world=world)
-    placements = [_decode_placement(p) for p in array(naive["placements"])]
+    mesh, _ = _decode_mesh(naive["mesh"], single=True, world=world, cache=meshes)
+    placements = [
+        _decode_placement(p, placement_cache) for p in array(naive["placements"])
+    ]
     tensor = NaiveDTensor(meta, placements, mesh)
     if tag == "reshaped":
         dims = shape(node["shape"])
@@ -426,13 +565,8 @@ def _file_cells(meshes, row_count):
     return cells, first
 
 
-def _check_payload_slots(named, entries):
-    """Check one tensor against its rank-indexed file entries."""
-    tensor = naive_of(named)
-    # Partial describes a reduction contribution with no persistable payload.
-    if any(isinstance(p, Partial) for p in tensor.placements):
-        return
-    base, axes = _slot_axes(tensor.mesh)
+def _payload_geometry(mesh):
+    base, axes = _slot_axes(mesh)
     shape = tuple(map(len, axes))
     # A single tensor has one row. Reshaping the full row preserves rank
     # order, and a one-dimensional slice selects ranks directly.
@@ -445,8 +579,27 @@ def _check_payload_slots(named, entries):
         ranks = axes[0] if len(axes) == 1 else range(prod(shape))
         content = base.underlying_mesh.content_slots
     else:
-        ranks = _slot_coordinates(tensor.mesh)[1].flat
+        ranks = _slot_coordinates(mesh)[1].ravel()
+        ranks.setflags(write=False)
         content = None
+    return shape, ranks, content
+
+
+def _check_payload_slots(named, entries, geometries=None):
+    """Check one tensor against its rank-indexed file entries."""
+    tensor = naive_of(named)
+    # Partial describes a reduction contribution with no persistable payload.
+    if any(isinstance(p, Partial) for p in tensor.placements):
+        return
+    key = id(tensor.mesh)
+    if geometries is None:
+        geometries = {}
+    if key not in geometries:
+        geometries[key] = _payload_geometry(tensor.mesh)
+    shape, ranks, content = geometries[key]
+    # _file_positions enforces unique in-range ranks and files cannot overlap.
+    if isinstance(content, ArrangedMesh) and len(entries) == content.size.value:
+        return
     if isinstance(content, LiteralMesh):
         # Holes consume coordinates, but only selected literal ranks can own
         # data. Preserve traversal order for the first missing-slot diagnostic.
@@ -527,8 +680,9 @@ def rebuild_component(spec, world_size=None):
     fields(spec, "d_tensor_table", "physical_layout")
     named = fields(spec["d_tensor_table"], "named_d_tensors")["named_d_tensors"]
     rows = []
+    meshes, placements, geometries = {}, {}, {}
     for value in array(named):
-        row = _decode_named(value, world_size)
+        row = _decode_named(value, world_size, meshes, placements)
         if world_size is None:
             world_size = tensor_world(row)
         rows.append(row)
@@ -540,7 +694,7 @@ def rebuild_component(spec, world_size=None):
     # Construct each public key only after validating the manifest.
     entries = {}
     for named, slots in zip(rows, by_row):
-        _check_payload_slots(named, slots)
+        _check_payload_slots(named, slots, geometries)
         for rank in sorted(slots):
             entries[TensorComponentPos(named.global_tensor_id, rank)] = slots[rank]
     paths = {
