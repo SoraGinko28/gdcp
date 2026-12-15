@@ -17,6 +17,7 @@ from typing import Any
 from .result import ConstraintViolationError, ERROR_TYPES, Fail
 from ..tag import Box
 from .products import Err, Ok
+from ._per_rank import RankEntries, rank_entries
 
 
 def _err(obj, constraint: str, msg: str):
@@ -32,6 +33,8 @@ def _recurse(value: Any, seen: set):
         return Ok(None)
     if isinstance(value, (list, tuple)):
         return _recurse_values(value, seen)
+    if type(value) is RankEntries and not value.pristine():
+        return _recurse_values(value.values(), seen)
     if isinstance(value, dict):
         return _recurse_values(value.values(), seen)
     if isinstance(value, Box):
@@ -62,7 +65,7 @@ def _check_dataclass(obj: Any, seen: set):
         return Ok(None)
     seen.add(oid)
     # Honor an instance-level override (tests inject a failing check).
-    overridden = vars(obj).get("check_constraints")
+    overridden = getattr(obj, "__dict__", {}).get("check_constraints")
     if callable(overridden):
         return overridden()
     for f in dataclasses.fields(obj):
@@ -71,15 +74,21 @@ def _check_dataclass(obj: Any, seen: set):
             return r
     hook = _EXTRA.get(type(obj).__name__)
     if hook is not None:
-        r = hook(obj)
+        r = hook(obj, seen.shapes) if hook is _naive else hook(obj)
         if r is not None:
             return r
     return Ok(None)
 
 
+class _Traversal(set):
+    def __init__(self):
+        super().__init__()
+        self.shapes = {}
+
+
 def check_constraints(obj: Any):
     """Validate a data object and everything it contains. Returns Result[None]."""
-    return _check_dataclass(obj, set())
+    return _check_dataclass(obj, _Traversal())
 
 
 # ------------------------------------------------------------------ extra checks (B.2.4)
@@ -106,6 +115,9 @@ def _storage_view(o):
             o, "tensor_ids_match_table", "tensor_ids order differs from d_tensor_table"
         )
     entries = o.physical_layout.tensor_entries if o.physical_layout is not None else {}
+    compact = rank_entries(o.physical_layout) if o.physical_layout is not None else None
+    if compact is not None and tuple(table_ids) == compact.ids:
+        entries = {}
     ids = set(o.tensor_ids)
     for pos in entries:
         if pos.tensor_id not in ids:
@@ -157,14 +169,19 @@ def _named(o):
     return None
 
 
-def _naive(o):
+def _naive(o, shapes):
     from .mesh import cache_mesh_shape, is_cache_mesh, mesh_shape
     from .products import Shard, StridedShard
 
     try:
-        shape = (
-            cache_mesh_shape(o.mesh) if is_cache_mesh(o.mesh) else mesh_shape(o.mesh)
-        )
+        key = id(o.mesh)
+        if key not in shapes:
+            shapes[key] = (
+                cache_mesh_shape(o.mesh)
+                if is_cache_mesh(o.mesh)
+                else mesh_shape(o.mesh)
+            )
+        shape = shapes[key]
     except Exception as exc:  # noqa: BLE001
         return _err(o, "mesh_valid", str(exc))
     if len(o.placements) != len(shape):
@@ -203,6 +220,18 @@ def _layout(o):
             "container_format_unique",
             f"unknown container_format {o.container_format!r}",
         )
+    compact = rank_entries(o)
+    if compact is not None:
+        from .layout import TensorComponentPos
+
+        # Each immutable span lies in one distinct column and starts at its
+        # first non-empty row. Check the still-mutable file keys separately.
+        leaders = {
+            TensorComponentPos(compact.ids[first], rank)
+            for rank, (first, _) in compact.spans.items()
+        }
+        if o.file_paths.keys() == leaders:
+            return None
     # Pass 1: labels and disjointness precede any file-key checks.
     seen_cells, leaders = set(), []
     for lst, positions in grouped_lists(o):

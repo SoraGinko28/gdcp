@@ -108,8 +108,58 @@ def _slot_shape(nd, slot):
     return [h - l for l, h in zip(lo, hi)]
 
 
+def _column_entries(table, file):
+    """Each row appears at most once. Reuse the shape of repeated boxes."""
+    rank = file.leader.rank
+    shapes = {}
+    for row, box, begin, end in file.column_records():
+        nd = table.named_d_tensors[row]
+        meta = global_tensor_meta_of(nd)
+        name = nd.global_tensor_id
+        if box is None:
+            lo, hi = _storage_box(nd, rank)
+            shape = tuple(h - l for l, h in zip(lo, hi))
+            whole = False
+        else:
+            key = id(box)
+            if key not in shapes:
+                shapes[key] = box.extents, box.hi == box.shape and not any(box.lo)
+            shape, whole = shapes[key]
+        if whole:
+            shape = tuple(meta.global_shape)
+        else:
+            name = f"{name}/slot{rank}"
+        yield name, meta.dtype, shape, begin, end
+
+
+def _column_header(table, file):
+    # Stream the canonical JSON order. Encode every variable string with JSON,
+    # sharing the dtype/shape fragment across repeated layer geometry.
+    raw = bytearray(b'{"__metadata__":{"format":"pt","writer":"gdtensor"}')
+    fragments = {}
+    emitted = {"__metadata__"}
+    for name, dtype, shape, begin, end in _column_entries(table, file):
+        if name in emitted:
+            raise invalid("tensor_id", f"duplicate safetensors key {name!r}")
+        emitted.add(name)
+        key = dtype, shape
+        if key not in fragments:
+            fields = json.dumps({"dtype": dtype, "shape": shape}, separators=(",", ":"))
+            fragments[key] = fields[:-1].encode() + b',"data_offsets":['
+        raw.extend(b"," + json.dumps(name).encode() + b":" + fragments[key])
+        raw.extend(f"{begin},{end}]}}".encode())
+    raw.extend(b"}")
+    return bytes(raw)
+
+
 def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> bytes:
     fp = index.files[path]
+    raw = _column_header(table, fp) if index.per_rank else _general_header(table, fp)
+    raw += b" " * (-len(raw) % 8)
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _general_header(table, fp):
     whole = _whole_tensors(table, fp.slots)
     header: Dict[str, dict] = {"__metadata__": {"format": "pt", "writer": "gdtensor"}}
     emitted = set()
@@ -135,9 +185,7 @@ def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> b
                 s.contiguous_payload_offset + s.nbytes,
             ],
         }
-    raw = json.dumps(header, separators=(",", ":")).encode()
-    raw += b" " * (-len(raw) % 8)
-    return struct.pack("<Q", len(raw)) + raw
+    return json.dumps(header, separators=(",", ":")).encode()
 
 
 # ------------------------------------------------------------------ sessions
@@ -159,7 +207,10 @@ class _Base:
         """Files this rank touches: files holding a slot in its column, plus
         files it leads."""
         out = {p for p, fp in self.index.files.items() if fp.leader.rank == self.rank}
-        out |= {p for (p, s) in self.index.slots.values() if s.pos.rank == self.rank}
+        if not self.index.per_rank:
+            out |= {
+                p for (p, s) in self.index.slots.values() if s.pos.rank == self.rank
+            }
         return sorted(out)
 
 
@@ -327,6 +378,13 @@ class SafeTensorsSaveSession(SaveSessionBase):
 
     def _write_hf_index(self) -> None:
         """model.safetensors.index.json when every entry is a whole tensor."""
+        # One partial shard rules out the HF whole-tensor index. Never
+        # enumerate all files merely to discover that the first row is split.
+        if self.index.per_rank and any(
+            len(cols) > 1 and tid in self.index.disjoint_tensors
+            for tid, cols in zip(self.index.slots.ids, self.index.slots.columns)
+        ):
+            return
         whole = _whole_tensor_files(self.table, self.index)
         if not all(whole.values()):
             return
@@ -480,6 +538,7 @@ def _safetensors_slot_offset(table, slot, header, seen, path, full):
     if (
         entry.get("dtype") != meta.dtype
         or entry.get("shape") != expected_shape
+        or any(type(n) is not int for n in entry["shape"])
         or len(offsets) != 2
         or type(offsets[0]) is not int
         or type(offsets[1]) is not int

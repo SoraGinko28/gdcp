@@ -25,6 +25,7 @@ from gdtensor.builder import (
     SlotOuterProductMesh,
     TensorComponentPos,
 )
+from gdtensor.layout import per_rank_layout, rank_layout_world
 from gdtensor.tag import ConstantOne, TensorCount, WorldSize
 from gdtensor_conn._geometry import naive_of
 from gdtensor_conn._runs import axis_runs_of
@@ -408,16 +409,8 @@ def _decode_named(value, world, meshes, placement_cache):
         if tag == "reshaped"
         else node
     )
-    fields(naive, "global_tensor_meta", "placements", "mesh")
-    meta = fields(naive["global_tensor_meta"], "global_shape", "dtype", "itemsize")
-    meta = GlobalTensorMeta(
-        shape(meta["global_shape"]), _text(meta["dtype"]), integer(meta["itemsize"], 1)
-    )
-    mesh, _ = _decode_mesh(naive["mesh"], single=True, world=world, cache=meshes)
-    placements = [
-        _decode_placement(p, placement_cache) for p in array(naive["placements"])
-    ]
-    tensor = NaiveDTensor(meta, placements, mesh)
+    tensor = _decode_naive(naive, world, meshes, placement_cache)
+    meta = tensor.global_tensor_meta
     if tag == "reshaped":
         dims = shape(node["shape"])
         if prod(dims) != prod(meta.global_shape):
@@ -677,6 +670,8 @@ def _index_files(physical, ids, world_size):
 
 
 def rebuild_component(spec, world_size=None):
+    if type(spec) is dict and "templates" in spec:
+        return _rebuild_rank_component(spec, world_size)
     fields(spec, "d_tensor_table", "physical_layout")
     named = fields(spec["d_tensor_table"], "named_d_tensors")["named_d_tensors"]
     rows = []
@@ -702,3 +697,119 @@ def rebuild_component(spec, world_size=None):
         for row, rank in sorted(paths)
     }
     return table, PhysicalLayoutTable(physical["container_format"], entries, paths)
+
+
+def _decode_naive(naive, world, meshes, placement_cache):
+    fields(naive, "global_tensor_meta", "placements", "mesh")
+    meta = fields(naive["global_tensor_meta"], "global_shape", "dtype", "itemsize")
+    meta = GlobalTensorMeta(
+        shape(meta["global_shape"]), _text(meta["dtype"]), integer(meta["itemsize"], 1)
+    )
+    mesh, _ = _decode_mesh(naive["mesh"], single=True, world=world, cache=meshes)
+    placements = [
+        _decode_placement(p, placement_cache) for p in array(naive["placements"])
+    ]
+    return NaiveDTensor(meta, placements, mesh)
+
+
+def rank_recipe(table, layout):
+    """Only use v2 when every storage row and every file is representable."""
+    if layout.container_format != "safetensors":
+        return None
+    for row in table.named_d_tensors:
+        if type(row.d_tensor) is not NaiveDTensor or any(
+            type(n) is not int for n in row.d_tensor.global_tensor_meta.global_shape
+        ):
+            return None
+    return rank_layout_world(table, layout)
+
+
+def stream_rank_component(write, encode, table, layout, world):
+    """v2 stores actual storage meshes (including replica writers) once.
+
+    Rows are [tensor_id, template_index, aliases]. Each file packs exactly
+    the nonempty slots of its column, in row order, without gaps.
+    """
+    templates, indices = [], {}
+    write(b'{"rows":[')
+    for i, row in enumerate(table.named_d_tensors):
+        tensor = row.d_tensor
+        meta = tensor.global_tensor_meta
+        key = (
+            tuple(meta.global_shape),
+            meta.dtype,
+            meta.itemsize,
+            tuple(tensor.placements),
+            id(tensor.mesh),
+        )
+        if key not in indices:
+            indices[key] = len(templates)
+            templates.append(_encode_named(row)["d_tensor"]["naive"])
+        if i:
+            write(b",")
+        write(encode([row.global_tensor_id, indices[key], row.alias]))
+    files = []
+    for leader, path in sorted(layout.file_paths.items(), key=lambda pair: pair[1]):
+        safe_relative(path)
+        files.append({"rank": leader.rank, "path": path})
+    write(b'],"templates":' + encode(templates))
+    write(
+        b',"physical_layout":'
+        + encode(
+            {"container_format": "safetensors", "world_size": world, "files": files}
+        )
+        + b"}"
+    )
+
+
+def _rebuild_rank_component(spec, world_size):
+    fields(spec, "rows", "templates", "physical_layout")
+    physical = fields(
+        spec["physical_layout"], "container_format", "world_size", "files"
+    )
+    world = integer(physical["world_size"], 1)
+    if world_size is not None and world != world_size:
+        raise ValueError("storage mesh world_size mismatch")
+    if physical["container_format"] != "safetensors":
+        raise ValueError("invalid per-rank container_format")
+    paths = {}
+    for file in array(physical["files"]):
+        fields(file, "rank", "path")
+        rank = integer(file["rank"], 0)
+        safe_relative(file["path"])
+        if rank >= world or rank in paths:
+            raise ValueError("invalid or duplicate storage rank")
+        paths[rank] = file["path"]
+    if len(set(paths.values())) != len(paths):
+        raise ValueError("duplicate storage filename")
+    meshes, placements = {}, {}
+    templates = [
+        _checked(_decode_naive(value, world, meshes, placements))
+        for value in array(spec["templates"])
+    ]
+    rows, used = [], set()
+    for value in array(spec["rows"]):
+        name, index, aliases = array(value)
+        if integer(index, 0) >= len(templates):
+            raise ValueError("invalid storage template index")
+        used.add(index)
+        template = templates[index]
+        meta = template.global_tensor_meta
+        tensor = NaiveDTensor(
+            GlobalTensorMeta(meta.global_shape, meta.dtype, meta.itemsize),
+            list(template.placements),
+            template.mesh,
+        )
+        rows.append(
+            NamedDTensor(_text(name), tensor, [_text(a) for a in array(aliases)])
+        )
+    if len(used) != len(templates):
+        raise ValueError("unused storage template")
+    table = _checked(DTensorTable(rows))
+    try:
+        layout = per_rank_layout(table, world, "safetensors", paths.__getitem__)
+    except KeyError as exc:
+        raise ValueError(f"missing storage file for rank {exc}") from exc
+    if len(layout.file_paths) != len(paths):
+        raise ValueError("unexpected storage file for empty column")
+    return table, layout

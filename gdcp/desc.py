@@ -20,6 +20,8 @@ from ._storage_spec import (
     safe_relative as _safe_relative,
     shape,
     stream_component,
+    rank_recipe,
+    stream_rank_component,
     tensor_world,
 )
 
@@ -123,13 +125,21 @@ class _StreamingManifest:
     session_configure: dict | None
 
     def emit(self, write):
-        write(b'{"gdcp_version":1,"storage_view":{')
+        worlds = {name: rank_recipe(*view) for name, view in self.storage_view.items()}
+        factored = bool(worlds) and None not in worlds.values()
+        version = 2 if factored else 1
+        write(b'{"gdcp_version":' + compact_json_bytes(version) + b',"storage_view":{')
         for i, (name, (table, layout)) in enumerate(self.storage_view.items()):
             _safe_relative(name)
             if i:
                 write(b",")
             write(compact_json_bytes(name) + b":")
-            stream_component(write, compact_json_bytes, table, layout)
+            if factored:
+                stream_rank_component(
+                    write, compact_json_bytes, table, layout, worlds[name]
+                )
+            else:
+                stream_component(write, compact_json_bytes, table, layout)
         write(b'},"session_configure":' + compact_json_bytes(self.session_configure))
         write(b',"objects":' + compact_json_bytes(OBJECTS_NAME) + b"}")
 
@@ -170,7 +180,7 @@ def _read_json(path, sources=None):
 def _manifest_header(root, sources=None):
     manifest = _read_json(Path(root) / MANIFEST_NAME, sources)
     fields(manifest, "gdcp_version", "storage_view", "session_configure", "objects")
-    if integer(manifest["gdcp_version"]) != 1:
+    if integer(manifest["gdcp_version"]) not in (1, 2):
         raise ValueError(f"unsupported gdcp_version {manifest['gdcp_version']!r}")
     if (
         manifest["objects"] not in (None, OBJECTS_NAME)
@@ -179,8 +189,12 @@ def _manifest_header(root, sources=None):
         raise ValueError("invalid manifest objects or session_configure")
     if type(manifest["storage_view"]) is not dict:
         raise ValueError("invalid storage_view")
-    for name in manifest["storage_view"]:
+    for name, component in manifest["storage_view"].items():
         _safe_relative(name)
+        if type(component) is not dict or ("templates" in component) != (
+            manifest["gdcp_version"] == 2
+        ):
+            raise ValueError("component schema differs from gdcp_version")
     return manifest
 
 
@@ -194,6 +208,7 @@ def _manifest_format(manifest):
 
 @dataclass
 class _LoadDescription:
+    manifest: dict
     world_size: int | None
     component_objects: dict
     rank_state: dict
@@ -226,6 +241,10 @@ class _ManifestSnapshot:
         self.has_storage_view = bool(description.storage_view)
         self._contents: tuple[_LoadDescription, dict] | None = (
             _LoadDescription(
+                {
+                    key: description.manifest[key]
+                    for key in ("session_configure", "gdcp_version")
+                },
                 description.world_size,
                 description.component_objects,
                 description.rank_state,

@@ -40,6 +40,7 @@ class MetadataSnapshot:
 
         self.roots = roots
         self._positions = []
+        self._deferred = []
         self._seen = set()
         self._lists = []
         self._dicts = []
@@ -89,6 +90,13 @@ class MetadataSnapshot:
             nodes.append(obj)
             nodes.extend(values)
             return values
+        from ._per_rank import RankEntries
+
+        if cls is RankEntries:
+            if obj.pristine():
+                self._deferred.append(obj)
+                return ()
+            return (obj.as_dict(),)
         raise _UntrackedMetadata
 
     @classmethod
@@ -111,6 +119,7 @@ class MetadataSnapshot:
             and _containers_match(self._lists, False)
             and _containers_match(self._dicts, True)
             and _positions_match(self._positions)
+            and all(entries.pristine() for entries in self._deferred)
             and all(
                 _products_match(cls, nodes) for cls, nodes in self._products.items()
             )

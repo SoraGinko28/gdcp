@@ -40,3 +40,15 @@ Slice = $start (int | nil) * $stop (int | nil) * $step (int | nil)
 PhysicalLayoutTable = $container_format ("safetensors" | "distcp") * $files list[StorageFileGroup]
 StorageFileGroup = $path str * $meshes list[MultiTensorsStorageMesh] * $entries list[TensorComponentPos]
 TensorComponentPos = $tensor_id str * $rank int
+
+RankCheckpointManifest =
+  Object
+  * $gdcp_version 2
+  * $storage_view dict[str, RankStorageView]
+  * $session_configure SessionConfigure
+  * $objects ("objects.json" | nil)
+
+RankStorageView = $rows list[RankRow] * $templates list[NaiveDTensor] * $physical_layout RankLayout
+RankRow = tuple[str, int, list[str]]
+RankLayout = $container_format "safetensors" * $world_size int * $files list[RankFile]
+RankFile = $rank int * $path str

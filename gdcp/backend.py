@@ -17,8 +17,11 @@ from gdtensor_conn.formats import (
     SafeTensorsLoadSession,
     SafeTensorsSaveSession,
     _safetensors_slot_offset,
+    safetensors_header,
 )
 from gdtensor_conn.iobackend import FileIO
+
+from .desc import _unique_mapping
 
 
 class _InterruptIO(FileIO):
@@ -58,10 +61,29 @@ def _raise_io_interrupt(storage):
 class _LocalSafeTensorsLoadSession(SafeTensorsLoadSession):
     """Validate selected offsets, then seal the session before payload reads."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, packed_sizes=None, **kwargs):
+        self.packed_sizes = packed_sizes
         self._preflight_slots = None
         self._sealed = False
         super().__init__(*args, **kwargs)
+
+    def admit_packed(self, assigned, local):
+        """Admit v2 offsets under the enclosing all-rank preflight vote.
+
+        Each assigned file is exhaustively checked against its packed column.
+        Other ranks can then address that file using the agreed byte inventory,
+        including replica reads, without parsing its header again.
+        """
+        for path in assigned:
+            self._read_file_offsets(path)
+        self.offsets.clear()
+        for pos in local:
+            path, slot = self.index.slots[pos]
+            start = self.packed_sizes[path] - self.index.files[path].size
+            if start < 8:
+                raise invalid("file_offset", f"{path}: invalid packed file size")
+            self.offsets[pos] = start + slot.contiguous_payload_offset
+        self._sealed = True
 
     def _prepare_offsets(self, positions):
         self._preflight_slots = {}
@@ -77,7 +99,22 @@ class _LocalSafeTensorsLoadSession(SafeTensorsLoadSession):
         full = self.abspath(path)
         try:
             length = struct.unpack("<Q", self.io.pread(self.rank, full, 0, 8))[0]
-            header = json.loads(self.io.pread(self.rank, full, 8, length))
+            if self.packed_sizes is not None and (
+                8 + length + self.index.files[path].size != self.packed_sizes[path]
+            ):
+                raise invalid(
+                    "file_offset", f"{path}: header length differs from packed size"
+                )
+            data = self.io.pread(self.rank, full, 8, length)
+            # The native v2 writer is deterministic. Exact equality verifies
+            # all names, types, shapes and offsets without a parsed JSON tree.
+            # Other valid encodings still take the semantic validation path.
+            if (
+                self.packed_sizes is not None
+                and data == safetensors_header(self.table, self.index, path)[8:]
+            ):
+                return
+            header = json.loads(data, object_pairs_hook=_unique_mapping)
         except OSError as exc:
             raise io_error("read", str(exc), full) from None
         file = self.index.files[path]
@@ -86,17 +123,36 @@ class _LocalSafeTensorsLoadSession(SafeTensorsLoadSession):
             if self._preflight_slots is None
             else self._preflight_slots.get(path, ())
         )
+        if self.packed_sizes is not None and len(header) - (
+            "__metadata__" in header
+        ) != len(slots):
+            raise invalid("file_offset", f"{path}: header does not match packed slots")
         first = {}
         for slot in slots:
             # Whole-tensor keys address the first slot of a row, even when
             # only a later slot was selected. File slots are in row order.
             order = slot.tensor_order
-            if slot.pos.tensor_id in header and order not in first:
+            if (
+                not self.index.per_rank
+                and slot.pos.tensor_id in header
+                and order not in first
+            ):
                 start = bisect_left(file.slots, order, key=attrgetter("tensor_order"))
                 first[order] = file.slots[start].contiguous_payload_offset
             offset = _safetensors_slot_offset(
                 self.table, slot, header, first, path, full
             )
+            if self.packed_sizes is not None:
+                if slot.pos.tensor_id in header and (
+                    header[slot.pos.tensor_id]["data_offsets"][1] - offset
+                    != slot.nbytes
+                ):
+                    raise invalid(
+                        "file_offset", f"{path}: whole tensor exceeds packed slot"
+                    )
+                if offset != slot.contiguous_payload_offset:
+                    raise invalid("file_offset", f"{path}: noncanonical packed offset")
+                continue
             if offset + slot.nbytes > file.size:
                 raise io_error(
                     "read",
@@ -207,7 +263,7 @@ class SafeTensorsBackend:
     io: FileIO | None = None
     format: str = "safetensors"
 
-    def open(self, root, storage_table, layout, coordinator=None):
+    def open(self, root, storage_table, layout, coordinator=None, *, packed_sizes=None):
         if layout.container_format != self.format:
             raise ValueError(f"unsupported format {layout.container_format!r}")
         ids = [named.global_tensor_id for named in storage_table.named_d_tensors]
@@ -234,5 +290,6 @@ class SafeTensorsBackend:
                 index,
                 io,
                 eager_headers=False,
+                packed_sizes=packed_sizes,
             ),
         )

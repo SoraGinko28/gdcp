@@ -628,14 +628,20 @@ def _tensor_schema(state):
             "mesh": mesh_index(tensor.mesh),
         }
 
-    tensors = [
-        [
-            describe(named, component.logical_shapes)
-            for named in component.table.named_d_tensors
-        ]
-        for component in state.components
-    ]
-    return {"components": tensors, "meshes": list(meshes)}
+    # Hash bounded batches in row order instead of retaining a second full
+    # tensor table and its indented JSON until the collective starts.
+    digests = []
+    for component in state.components:
+        rows = component.table.named_d_tensors
+        digest = sha256()
+        for start in range(0, len(rows), 1024):
+            batch = [
+                describe(row, component.logical_shapes)
+                for row in rows[start : start + 1024]
+            ]
+            digest.update(desc.compact_json_bytes(batch))
+        digests.append(digest.hexdigest())
+    return {"components": digests, "meshes": list(meshes)}
 
 
 def _prepare_save_agreement(path, state, ctx, format_options):
@@ -997,13 +1003,18 @@ def _prepare_load(path, state, ctx, backend, strict, validate_groups, manifest=N
                 table,
                 layout,
                 description.file_bytes.get(component.name, {}),
+                packed_sizes=(
+                    description.file_bytes.get(component.name)
+                    if description.manifest.get("gdcp_version") == 2
+                    else None
+                ),
             )
         )
     return prepared, (description.rank_state, description.world_size)
 
 
 def _prepare_load_component(
-    path, component, ctx, backend, objects, table, layout, sizes
+    path, component, ctx, backend, objects, table, layout, sizes, *, packed_sizes=None
 ):
     compute = _compute_view(component)
     _require(compute.check_constraints())
@@ -1019,7 +1030,16 @@ def _prepare_load_component(
         )
         if _hdfs.is_file(root / metadata):
             _hdfs.local_file(root / metadata)
-    storage = backend.open(root, table, layout, ctx.coordinator)
+    if (
+        type(backend) is SafeTensorsBackend
+        and packed_sizes is not None
+        and _hdfs.cache_for(root) is None
+    ):
+        storage = backend.open(
+            root, table, layout, ctx.coordinator, packed_sizes=packed_sizes
+        )
+    else:
+        storage = backend.open(root, table, layout, ctx.coordinator)
     _require(storage.check_constraints())
     # The copy planner requires matching row order in both tables.
     if compute.tensor_ids != storage.tensor_ids:
@@ -1221,10 +1241,22 @@ def _prepare_load_view(ctx, compute, storage, stack, root):
     entries = storage.physical_layout.tensor_entries
     index = getattr(session, "index", None)
     local = (
-        list(entries)
-        if cache is None and index is None
-        else _load_positions(compute, storage, session, ctx.rank, filenames)
+        prepared.storage_positions()
+        if prepared is not None and index is not None
+        else None
     )
+    if local is None:
+        local = (
+            list(entries)
+            if cache is None and index is None
+            else _load_positions(compute, storage, session, ctx.rank, filenames)
+        )
+    if getattr(session, "packed_sizes", None) is not None:
+        if not index.per_rank or len(index.slots) != len(entries):
+            raise ValueError("packed index does not cover the storage layout")
+        assigned = _validation_files(index.files, ctx.world_size)[ctx.rank]
+        session.admit_packed(assigned, local)
+        return replace(storage, begin_load=begin_load), prepared
     # The enclosing vote admits all files before any rank writes. HDFS
     # stays selective, and only local offsets survive the preflight.
     if cache is not None or index is None:

@@ -1,6 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$ref": "#/$defs/gdcp_manifest.CheckpointManifest",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/gdcp_manifest.CheckpointManifest"
+    },
+    {
+      "$ref": "#/$defs/gdcp_manifest.RankCheckpointManifest"
+    }
+  ],
   "$defs": {
     "gdcp_manifest.CheckpointManifest": {
       "type": "object",
@@ -637,6 +644,121 @@
     },
     "gdcp_manifest.SessionConfigure": {
       "type": "null"
+    },
+    "gdcp_manifest.RankCheckpointManifest": {
+      "type": "object",
+      "properties": {
+        "gdcp_version": {
+          "const": 2
+        },
+        "storage_view": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/gdcp_manifest.RankStorageView"
+          }
+        },
+        "session_configure": {
+          "$ref": "#/$defs/gdcp_manifest.SessionConfigure"
+        },
+        "objects": {
+          "oneOf": [
+            {
+              "const": "objects.json"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "gdcp_version",
+        "storage_view",
+        "session_configure",
+        "objects"
+      ],
+      "additionalProperties": false
+    },
+    "gdcp_manifest.RankStorageView": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ],
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "templates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gdcp_manifest.NaiveDTensor"
+          }
+        },
+        "physical_layout": {
+          "type": "object",
+          "properties": {
+            "container_format": {
+              "const": "safetensors"
+            },
+            "world_size": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "rank": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "rank",
+                  "path"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "container_format",
+            "world_size",
+            "files"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "rows",
+        "templates",
+        "physical_layout"
+      ],
+      "additionalProperties": false
     }
   }
 }

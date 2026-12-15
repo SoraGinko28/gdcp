@@ -35,7 +35,8 @@ from gdtensor.builder import (
     Slice,
     SlicedMesh,
 )
-from gdtensor.tag import ConstantOne, TensorCount, WorldSize
+from gdtensor.layout import per_rank_layout
+from gdtensor.tag import ConstantOne, WorldSize
 from gdtensor.builder import Replicate, Shard
 from ._geometry import naive_of, tensor_ids_of, nbytes_of, numel_of, nonempty_columns
 from ._result import invalid
@@ -314,44 +315,13 @@ def build_per_rank_layout(
     Empty cells inside the rectangle contribute no bytes and have no entries.
     Starting at the first non-empty row preserves the file's geometric leader.
     """
-    ids = tensor_ids_of(table)
-    partitions = {}
-    rows_by_rank: Dict[int, List[int]] = {}
-    for t, nd in enumerate(table.named_d_tensors):
-        for rank in nonempty_columns(nd, partitions):
-            if not 0 <= rank < world_size:
-                raise invalid(
-                    "world_size",
-                    f"{nd.global_tensor_id}: column {rank} outside world {world_size}",
-                )
-            rows_by_rank.setdefault(rank, []).append(t)
-
-    rank_by_path = {}
-    for rank in rows_by_rank:
-        path = file_of_rank(rank)
-        if path in rank_by_path:
-            raise invalid("file_paths", f"two ranks map to one path {path}")
-        rank_by_path[path] = rank
-
-    tensor_entries: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
-    file_paths: Dict[TensorComponentPos, str] = {}
-    labels_valid = all(isinstance(tid, str) and tid for tid in ids) and len(
-        set(ids)
-    ) == len(ids)
-    for path, rank in sorted(rank_by_path.items()):
-        rows = rows_by_rank[rank]
-        first_row, last_row = rows[0], rows[-1]
-        base = SlotOuterProductMesh(
-            ArrangedMesh(TensorCount(len(ids))), ArrangedMesh(WorldSize(world_size))
-        )
-        rect = SlicedMesh(base, [Slice(first_row, last_row + 1), Slice(rank, rank + 1)])
-        lst = DisjointStorageMeshList([rect], ids)
-        if not labels_valid:
-            leader_tensor_component_pos_of(lst)  # Preserve invalid label diagnostics.
-        file_paths[TensorComponentPos(ids[first_row], rank)] = path
-        for t in rows:
-            tensor_entries[TensorComponentPos(ids[t], rank)] = lst
-    return PhysicalLayoutTable(container_format, tensor_entries, file_paths)
+    try:
+        return per_rank_layout(table, world_size, container_format, file_of_rank)
+    except Exception as exc:
+        error = getattr(exc, "error", None)
+        if getattr(error, "argument_name", None) in ("world_size", "file_paths"):
+            raise invalid(error.argument_name, error.msg) from exc
+        raise
 
 
 def layout_builder(

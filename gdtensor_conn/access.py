@@ -1,7 +1,6 @@
 """Concrete file accessor for the simulation storage sessions."""
 
 import ctypes
-from bisect import bisect_right
 from functools import partial
 
 import numpy as np
@@ -59,10 +58,9 @@ class StorageDataAccessor(DTensorDataAccessor):
         fp = self.index.files.get(file_path)
         if fp is None:
             raise invalid("global_range", f"unknown file {file_path}")
-        k = bisect_right(fp.starts, start) - 1
-        if k < 0:
+        slot = fp.slot_at(start)
+        if slot is None:
             raise invalid("global_range", f"offset {start} before first slot")
-        slot = fp.slots[k]
         if end > slot.contiguous_payload_offset + slot.nbytes:
             raise invalid(
                 "global_range",

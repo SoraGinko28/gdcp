@@ -405,12 +405,13 @@ def _check_writer_owner(index, path: str, size: int, rank: int) -> None:
 def validate_single_writer_save(rank, compute_view, storage_view) -> Result[None]:
     """Check storage slots and this rank's payload writes against each file leader."""
     index = payload_index_of(storage_view)
-    for pos, (path, _) in index.slots.items():
-        owner = index.files[path].leader.rank
-        if pos.rank != owner:
-            raise invalid(
-                "file writers", f"{path}: writers are ranks {owner} and {pos.rank}"
-            )
+    if not index.per_rank:
+        for pos, (path, _) in index.slots.items():
+            owner = index.files[path].leader.rank
+            if pos.rank != owner:
+                raise invalid(
+                    "file writers", f"{path}: writers are ranks {owner} and {pos.rank}"
+                )
     # A replicated source may select a different writer from its stored slot.
     plan = _plan_save_compact(rank, compute_view, storage_view)
     for _, dst in plan.interval_pairs():
@@ -442,6 +443,7 @@ class _CopyPlan:
     transfers: list[TileCopy] = field(default_factory=list)
     legacy: CopyPlan | None = None
     intervals: dict[str, CopyPlan] = field(default_factory=dict)
+    direct: bool = False
 
     def interval_pairs(self):
         if self.legacy is not None:
@@ -537,6 +539,45 @@ def _needs_intervals(nd, stored):
     )
 
 
+def _rank_copies(rank, compute, index, saving):
+    """Yield one whole-slot copy per owned row, or None at the first mismatch.
+
+    Compute geometry and replica writer rotation are resolved independently
+    from storage. Equality and storage disjointness prove complete coverage.
+    """
+    slots = index.slots
+    templates, coordinates, tiles = {}, {}, {}
+    for row, nd in enumerate(compute.d_tensor_table.named_d_tensors):
+        boxes = _compute_boxes(rank, row, nd, saving, templates, coordinates)
+        if boxes == ():
+            continue
+        tid = nd.global_tensor_id
+        columns = slots.columns[row]
+        writer = next(iter(columns)) if len(columns) == 1 else rank
+        owned = columns.get(writer)
+        size = slots.itemsizes[row]
+        if (
+            not boxes
+            or len(boxes) != 1
+            or tid not in index.disjoint_tensors
+            or owned is None
+            or owned.box != boxes[0]
+            or not 0 < size <= COPY_BATCH_BYTES
+        ):
+            yield None
+            return
+        path = slots.paths[writer]
+        offset = slots.sequences[path].offset(row)
+        key = id(owned), size
+        if key not in tiles:
+            tiles[key] = owned.box.byte_tiles(owned.box, size, 0)
+        source, packed = tiles[key]
+        dest = Tile(offset, packed.width, packed.counts, packed.strides)
+        if dest.end > index.files[path].size or dest.size != owned.numel * size:
+            raise check_failed(CHECK, f"storage {path}: tile outside its payload slot")
+        yield TileCopy(TensorComponentPos(tid, writer), path, source, dest)
+
+
 def _plan_compact(rank, compute_view, storage_view, saving):
     _check_tensor_ids(compute_view, storage_view)
     tensor_ids = tuple(compute_view.tensor_ids)
@@ -552,7 +593,19 @@ def _plan_compact(rank, compute_view, storage_view, saving):
         legacy = must_ok(planner(rank, compute_view, storage_view))
         return _CopyPlan(payload_index_of(storage_view), tensor_ids, legacy=legacy)
     _check_same_tensors(compute_view, storage_view, c_rows, s_rows)
-    plan = _CopyPlan(payload_index_of(storage_view), tensor_ids)
+    index = payload_index_of(storage_view)
+    if (
+        index.per_rank
+        and tensor_ids == index.slots.ids == tuple(c_rows)
+        and all(
+            not _needs_intervals(nd, s_rows[tid][1]) for tid, (_, nd) in c_rows.items()
+        )
+    ):
+        copies = list(_rank_copies(rank, compute_view, index, saving))
+        if not copies or copies[-1] is not None:
+            return _CopyPlan(index, tensor_ids, copies, direct=True)
+        del copies
+    plan = _CopyPlan(index, tensor_ids)
     compute = _Side(compute_view, tensors=_TensorIndex(compute_view.d_tensor_table))
     storage = _Side(storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table))
     templates, coordinates = {}, {}
@@ -714,6 +767,14 @@ def _validate_compact(rank, compute, storage, plan, saving):
     if plan.legacy is not None:
         validate(rank, compute, storage, plan.legacy)
         return
+    if plan.direct:
+        actual = iter(plan.transfers)
+        for expected in _rank_copies(rank, compute, plan.index, saving):
+            if expected is None or next(actual, None) != expected:
+                raise check_failed(CHECK, "tile differs from owned intersection")
+        if next(actual, None) is not None or plan.intervals:
+            raise check_failed(CHECK, "unexpected extra transfer")
+        return
     _validate_tiles(rank, compute, plan, saving)
     if plan.intervals:
         validate(
@@ -757,6 +818,13 @@ class PreparedRankLoad:
     _storage_ids: tuple[str, ...]
     _compute_metadata: MetadataSnapshot
     _storage_metadata: MetadataSnapshot
+
+    def storage_positions(self):
+        """Exact validated slot selection, when the plan contains only tiles."""
+        plan = self._plan
+        if plan.legacy is not None or plan.intervals:
+            return None
+        return list(dict.fromkeys(copy.pos for copy in plan.transfers))
 
     def _resolve(self, rank, compute, storage):
         if (

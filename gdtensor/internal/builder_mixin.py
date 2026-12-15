@@ -14,6 +14,7 @@ which_* methods. ``check_constraints`` stays on the data class.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Dict, Iterable, Tuple
 from dataclasses import fields
 from functools import lru_cache
@@ -46,7 +47,7 @@ def _compared_field_names(cls: type) -> Tuple[str, ...]:
 def _freeze(v):
     if isinstance(v, (list, tuple)):
         return tuple(_freeze(x) for x in v)
-    if isinstance(v, dict):
+    if isinstance(v, Mapping):
         return frozenset((_freeze(k), _freeze(x)) for k, x in v.items())
     return v
 

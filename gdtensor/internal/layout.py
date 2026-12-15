@@ -10,8 +10,9 @@ Terms:
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from operator import attrgetter
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
@@ -152,7 +153,7 @@ def leader_tensor_component_pos_of(
 @dataclass(eq=True)
 class PhysicalLayoutTable(PhysicalLayoutTableBuilderMixin):
     container_format: ContainerFormat = ""
-    tensor_entries: Dict[TensorComponentPos, DisjointStorageMeshList] = field(
+    tensor_entries: MutableMapping[TensorComponentPos, DisjointStorageMeshList] = field(
         default_factory=dict
     )
     file_paths: Dict[TensorComponentPos, str] = field(default_factory=dict)
@@ -187,8 +188,13 @@ def file_path_of(
 # ------------------------------------------------------------- payload maps (internal)
 
 
+class _WeakRefable:
+    # dataclass(weakref_slot=True) requires Python 3.11.
+    __slots__ = ("__weakref__",)
+
+
 @dataclass(slots=True)
-class SlotPayload:
+class SlotPayload(_WeakRefable):
     pos: TensorComponentPos
     tensor_order: int
     box: Box | None
@@ -213,11 +219,24 @@ class SlotPayload:
 class FilePayload:
     path: str
     leader: TensorComponentPos
-    slots: List[SlotPayload] = field(default_factory=list)
+    slots: Sequence[SlotPayload] = field(default_factory=list)
     size: int = 0
     _starts: list[int] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+    def column_records(self):
+        """Yield (row, box, begin, end) for a one-column file in payload order."""
+        return self.slots.records()
+
+    def slot_at(self, start):
+        """Find a slot by payload address without scanning a remote replica file."""
+        if self._starts is None and hasattr(self.slots, "singleton_at"):
+            slot = self.slots.singleton_at(start)
+            if slot is not None:
+                return slot
+        k = bisect_right(self.starts, start) - 1
+        return self.slots[k] if k >= 0 else None
 
     @property
     def payload_size(self) -> int:
@@ -226,13 +245,12 @@ class FilePayload:
     @property
     def starts(self) -> list[int]:
         if self._starts is None:
-            self._starts = [slot.contiguous_payload_offset for slot in self.slots]
+            self._starts = (
+                self.slots.starts()
+                if hasattr(self.slots, "starts")
+                else [slot.contiguous_payload_offset for slot in self.slots]
+            )
         return self._starts
-
-
-class _WeakRefable:
-    # dataclass(weakref_slot=True) requires Python 3.11.
-    __slots__ = ("__weakref__",)
 
 
 @dataclass(slots=True)
@@ -240,25 +258,32 @@ class PayloadIndex(_WeakRefable):
     """Derived, deterministic view of a layout: file -> ordered slots."""
 
     files: Dict[str, FilePayload]
-    slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]]
+    slots: Mapping[TensorComponentPos, Tuple[str, SlotPayload]]
     disjoint_tensors: set[str]
     _snapshot: MetadataSnapshot | None = field(default=None, repr=False, compare=False)
-    _slots_by_tensor: dict[str, list[TensorComponentPos]] | None = field(
+    _slots_by_tensor: Mapping[str, list[TensorComponentPos]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
     @property
-    def slots_by_tensor(self) -> dict[str, list[TensorComponentPos]]:
+    def slots_by_tensor(self) -> Mapping[str, list[TensorComponentPos]]:
         if self._slots_by_tensor is None:
-            groups: dict[str, list[TensorComponentPos]] = {}
-            for pos in self.slots:
-                groups.setdefault(pos.tensor_id, []).append(pos)
-            rank = attrgetter("rank")
-            for positions in groups.values():
-                if len(positions) > 1:
-                    positions.sort(key=rank)
-            self._slots_by_tensor = groups
+            if hasattr(self.slots, "by_tensor"):
+                self._slots_by_tensor = self.slots.by_tensor()
+            else:
+                groups = {}
+                for pos in self.slots:
+                    groups.setdefault(pos.tensor_id, []).append(pos)
+                for positions in groups.values():
+                    positions.sort(key=lambda pos: pos.rank)
+                self._slots_by_tensor = groups
         return self._slots_by_tensor
+
+    @property
+    def per_rank(self):
+        from ._columns import RankSlots
+
+        return isinstance(self.slots, RankSlots)
 
 
 _ListGroup = Tuple[DisjointStorageMeshList, List[TensorComponentPos]]
@@ -345,8 +370,11 @@ def _path_record(paths, lst):
 def build_payload_index(
     table: DTensorTable, layout: PhysicalLayoutTable, *, require_complete=False
 ) -> PayloadIndex:
+    from ._columns import PackedSlots, rank_index
+    from ._per_rank import matches_rows, rank_entries
+
     files: Dict[str, FilePayload] = {}
-    slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]] = {}
+
     columns_cache = {}
     cols_by_row, itemsizes = [], []
     disjoint_tensors = set()
@@ -360,6 +388,10 @@ def build_payload_index(
     if len(set(table_ids)) != len(table_ids):
         # Repeated names can mix storage geometry from different rows.
         disjoint_tensors.clear()
+    entries = rank_entries(layout)
+    if entries is not None and matches_rows(table, entries, cols_by_row):
+        return rank_index(entries, layout, cols_by_row, itemsizes, disjoint_tensors)
+    slots = PackedSlots(table_ids, cols_by_row, itemsizes)
     lists = unique_lists(layout, table)
     paths = grouped_file_paths(layout)
     records = [
@@ -374,6 +406,7 @@ def build_payload_index(
             )
         # Never alias mutable layout keys, even for a standalone index.
         fp = FilePayload(path, TensorComponentPos(leader.tensor_id, leader.rank))
+        fp.slots = slots.begin(path)
         off = 0
         for t, w, owned in _nonempty_cells(lst, cols_by_row):
             pos = TensorComponentPos(table_ids[t], w)
@@ -389,16 +422,8 @@ def build_payload_index(
                     "tensor_entries",
                     f"nonempty slot {pos_key(pos)} has no matching entry",
                 )
-            itemsize = itemsizes[t]
-            sp = SlotPayload(
-                pos, t, owned.box, owned.runs, itemsize, off, owned.numel * itemsize
-            )
-            if slots.setdefault(pos, (path, sp))[1] is not sp:
-                raise invalid(
-                    "tensor_entries", f"nonempty slot {pos_key(pos)} is covered twice"
-                )
-            off += sp.nbytes
-            fp.slots.append(sp)
+            slots.add(t, w, off)
+            off += owned.numel * itemsizes[t]
         if path in files:
             raise invalid("file_paths", f"two lists map to one path {path}")
         fp.size = off

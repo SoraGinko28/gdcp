@@ -684,18 +684,24 @@ def storage_columns(nd, cache):
     """Nonempty storage ownership and whether different slots can overlap."""
     naive = naive_of(nd)
     tensor_shape = normalized_shape(naive.global_tensor_meta.global_shape)
+    # Mesh objects remain alive in the table for the duration of this build.
+    # Avoid resolving and copying the same W columns once per tensor.
+    template = id(naive.mesh), tensor_shape, tuple(naive.placements)
+    if template in cache:
+        return cache[template]
     cells = resolve_mesh(nd, "storage")
-    # Within one index build, layers often repeat the same partition. Resolve
-    # each mesh first, then share only immutable rectangular ownership.
+    # Distinct mesh objects may also resolve to equal rectangular partitions.
     if not all(
         type(p) is Replicate or (type(p) is Shard and type(p.axis) is int)
         for p in naive.placements
     ):
-        return _storage_columns(naive, tensor_shape, cells)
+        cache[template] = _storage_columns(naive, tensor_shape, cells)
+        return cache[template]
     axes = tuple(p.axis if type(p) is Shard else None for p in naive.placements)
     key = tensor_shape, axes, cells.shape, cells.tobytes()
     if key not in cache:
         cache[key] = _storage_columns(naive, tensor_shape, cells)
+    cache[template] = cache[key]
     return cache[key]
 
 
