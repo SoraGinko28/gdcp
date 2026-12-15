@@ -59,7 +59,10 @@ PhysicalLayoutTableBuilderMixin = make_builder_mixin(
 class TensorComponentPos(TensorComponentPosBuilderMixin):
     tensor_id: str = ""
     rank: int = 0
-    __hash__ = field_hash
+
+    def __hash__(self):
+        # Both fields are scalars. Read them afresh because builders are mutable.
+        return hash((type(self), self.tensor_id, self.rank))
 
     def check_constraints(self):
         return _cc(self)
