@@ -463,7 +463,7 @@ def _rank_state_inventory(rank_state, ctx):
             "ranks": list(range(ctx.world_size)),
             "pattern": name.replace("{", "{{").replace("}", "}}") + "_rank_{rank}.pt",
         }
-        for name in rank_state
+        for name in sorted(rank_state)
     }
 
 
@@ -475,10 +475,13 @@ def _publish(path, state, prepared, ctx, inventory):
         layout = storage.physical_layout
         views[component.name] = desc.describe_component(storage.d_tensor_table, layout)
         root = Path(path) / component.name
-        files = set(layout.file_paths.values())
+        paths = set(layout.file_paths.values())
         if layout.container_format == "distcp" and (root / "__0_0.distcp").is_file():
-            files.add("__0_0.distcp")
-        sizes[component.name] = {name: (root / name).stat().st_size for name in files}
+            paths.add("__0_0.distcp")
+        files = sorted(paths)
+        sizes[component.name] = {
+            name: (root / name).stat().st_size for name in files
+        }
     desc.write_checkpoint_objects(
         Path(path) / desc.OBJECTS_NAME, state, ctx.world_size, inventory, sizes
     )

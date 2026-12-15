@@ -1862,13 +1862,16 @@ def load(path, state, ctx, *, _preflight=None, _validate_groups=None):
         )
 
 
-def _load_agreed(path, state, ctx, storage_format, *, preflight, validate_groups):
+def _load_agreed(
+    path, state, ctx, storage_format, *, preflight, validate_groups, manifest=None
+):
     if storage_format == "distcp":
         return core._load_agreed(
             path,
             state,
             ctx,
             backend=DcpBackend(),
+            manifest=manifest,
             preflight=preflight,
             validate_groups=validate_groups,
         )

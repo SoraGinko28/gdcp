@@ -724,6 +724,17 @@ def load_checkpoint(
         validate_groups = partial(
             adapter.prepare_optimizer, checkpoint_state, state, ctx
         )
+
+    snapshot = None
+
+    def manifest_format(selected):
+        nonlocal snapshot
+        snapshot = desc._ManifestSnapshot(selected, core._component_names(state))
+        if not snapshot.has_storage_view:
+            description, _ = snapshot.read()
+            core._validate_payload_backend(description.manifest, backend)
+        return snapshot.format
+
     with ExitStack() as stack:
         (local, options) = _unwrap(
             core._read_agreement(
@@ -739,6 +750,7 @@ def load_checkpoint(
                     common_only,
                     data_accessor is not None,
                     allow_native_formats=allow_native_formats,
+                    manifest_format=manifest_format,
                 ),
                 latest=True,
                 allow_native_formats=allow_native_formats,
@@ -763,6 +775,7 @@ def load_checkpoint(
                 state,
                 ctx,
                 options["format"],
+                manifest=snapshot,
                 preflight=preflight,
                 validate_groups=validate_groups,
             )
@@ -771,6 +784,7 @@ def load_checkpoint(
                 path,
                 state,
                 ctx,
+                manifest=snapshot,
                 preflight=preflight,
                 validate_groups=validate_groups,
                 optional_rank_state=common_only,

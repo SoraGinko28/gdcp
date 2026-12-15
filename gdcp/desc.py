@@ -1,5 +1,6 @@
 """Deterministic checkpoint manifests and explicit storage reconstruction."""
 
+import hashlib
 import json
 import os
 import re
@@ -101,9 +102,15 @@ def json_bytes(value):
     ).encode()
 
 
+def compact_json_bytes(value):
+    return json.dumps(
+        value, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode()
+
+
 def write_manifest(path, desc):
     manifest = desc.manifest if isinstance(desc, CheckpointDesc) else desc
-    atomic_write(Path(path) / MANIFEST_NAME, json_bytes(manifest))
+    atomic_write(Path(path) / MANIFEST_NAME, compact_json_bytes(manifest))
 
 
 def _unique_mapping(pairs):
@@ -122,7 +129,7 @@ def _invalid_number(number):
 def _read_json(path, sources=None):
     data = path.read_bytes()
     if sources is not None:
-        sources[path] = data
+        sources[path] = (len(data), hashlib.sha256(data).digest())
     return json.loads(
         data,
         object_pairs_hook=_unique_mapping,
@@ -164,6 +171,17 @@ class _LoadDescription:
     file_bytes: dict
 
 
+def _matches_fingerprint(path, size, digest):
+    with path.open("rb") as file:
+        if os.fstat(file.fileno()).st_size != size:
+            return False
+        # hashlib.file_digest is unavailable on Python 3.10.
+        hasher = hashlib.sha256()
+        while chunk := file.read(256 * 1024):
+            hasher.update(chunk)
+        return hasher.digest() == digest
+
+
 class _ManifestSnapshot:
     """Use exactly the validated agreement inputs for one subsequent load."""
 
@@ -175,6 +193,7 @@ class _ManifestSnapshot:
             path, _rebuilt_components=rebuilt, _sources=self.sources
         )
         self.format = _manifest_format(description.manifest)
+        self.has_storage_view = bool(description.storage_view)
         self._contents: tuple[_LoadDescription, dict] | None = (
             _LoadDescription(
                 description.world_size,
@@ -194,7 +213,8 @@ class _ManifestSnapshot:
     def take(self, path):
         contents = self.read()
         if Path(path) != self.root or any(
-            src.read_bytes() != data for src, data in self.sources.items()
+            not _matches_fingerprint(src, *fingerprint)
+            for src, fingerprint in self.sources.items()
         ):
             raise ValueError("checkpoint metadata changed after load agreement")
         self.sources.clear()
@@ -263,7 +283,10 @@ def _validate_component_objects(saved, name, table, layout):
 
 def _encode_object(value):
     if isinstance(value, dict):
-        return {"dict": [[key, _encode_object(item)] for key, item in value.items()]}
+        # Tagged dictionaries are arrays of pairs. Order their scalar keys here,
+        # including mixed key types, without sorting every JSON schema node.
+        keys = sorted(value, key=lambda key: (type(key).__name__, key))
+        return {"dict": [[key, _encode_object(value[key])] for key in keys]}
     if isinstance(value, tuple):
         return {"tuple": [_encode_object(item) for item in value]}
     if isinstance(value, list):
@@ -292,12 +315,15 @@ def _decode_object(value):
 
 def write_objects(path, objects):
     atomic_write(
-        path, json_bytes({"gdcp_objects_version": 1, "value": _encode_object(objects)})
+        path,
+        compact_json_bytes(
+            {"gdcp_objects_version": 1, "value": _encode_object(objects)}
+        ),
     )
 
 
 def read_objects(path):
-    document = json.loads(Path(path).read_bytes())
+    document = _read_json(Path(path))
     if document["gdcp_objects_version"] != 1:
         raise ValueError("unsupported objects.json version")
     return _decode_object(document["value"])
@@ -323,7 +349,7 @@ def write_checkpoint_objects(path, state, world_size, rank_state, file_bytes):
         "logical_shapes": logical_shapes,
         "file_bytes": file_bytes,
     }
-    atomic_write(path, json_bytes(document))
+    atomic_write(path, compact_json_bytes(document))
 
 
 def _validate_rank_state(inventory, world):
