@@ -51,6 +51,7 @@ from .layout import (
     PhysicalLayoutTable,
     TensorComponentPos,
     build_payload_index,
+    prepare_storage_layout,
 )
 from .mesh import storage_mesh_cells
 from .ranges import CopyPlan, DTensorRange, RangeFromComputeView, RangeFromStorageView
@@ -81,15 +82,26 @@ def payload_index_of(view) -> PayloadIndex:
     with _INDEX_LOCK:
         table, layout = view.d_tensor_table, view.physical_layout
         hit = _INDEX_CACHE.get(key)
-        if hit is not None and hit[0]() is view and hit[1].matches(table, layout):
-            return hit[2]
-        snapshot = MetadataSnapshot.capture(table, layout)
-        index = build_payload_index(table, layout)
-        if snapshot is None:
+        if (
+            hit is not None
+            and hit[0]() is view
+            and hit[1]._snapshot.matches(table, layout)
+        ):
+            return hit[1]
+        # Replacing session callbacks leaves the accessor and its index intact.
+        prepared = getattr(view.data_accessor, "prepared_storage_layout", None)
+        if (
+            isinstance(prepared, PayloadIndex)
+            and prepared._snapshot is not None
+            and prepared._snapshot.matches(table, layout)
+        ):
+            return prepared
+        index = prepare_storage_layout(table, layout)
+        if index._snapshot is None:
             _INDEX_CACHE.pop(key, None)
         else:
             ref = weakref.ref(view, lambda _ref: _drop_payload_index(key, _ref))
-            _INDEX_CACHE[key] = (ref, snapshot, index)
+            _INDEX_CACHE[key] = (ref, index)
         return index
 
 
@@ -772,15 +784,10 @@ def prepare_rank_load(
     compute_metadata = MetadataSnapshot.capture(compute_view.d_tensor_table)
     plan = _validated_load_plan(rank, compute_view, storage_view)
     files = _load_files(plan)
-    # The index builder already captured the entire storage metadata graph.
-    # Keep that exact snapshot alive for this operation, independently of
-    # subsequent cache replacement or collection of the original view.
-    with _INDEX_LOCK:
-        hit = _INDEX_CACHE.get(id(storage_view))
-        if hit is None or hit[0]() is not storage_view or hit[2] is not plan.index:
-            return Ok((files, None))
-        storage_metadata = hit[1]
-    if compute_metadata is None:
+    # The snapshot follows the exact index used to validate this plan, even
+    # when the original view is replaced or its weak cache entry expires.
+    storage_metadata = plan.index._snapshot
+    if compute_metadata is None or storage_metadata is None:
         return Ok((files, None))
     return Ok(
         (

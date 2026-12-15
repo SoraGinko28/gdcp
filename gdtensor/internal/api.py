@@ -143,19 +143,12 @@ class _SlotBounds:
 
     def __init__(self, index):
         self.index = index
-        self.starts = {}
 
     def slot(self, path, offset):
-        starts = self.starts.get(path)
-        if starts is None:
-            starts = self.starts[path] = self._starts(path)
-        return bisect.bisect_right(starts, offset) - 1 if starts else None
-
-    def _starts(self, path):
         file = self.index.files.get(path)
-        if file is None:
-            return []
-        return [s.contiguous_payload_offset for s in file.slots]
+        if file is None or not file.slots:
+            return None
+        return bisect.bisect_right(file.starts, offset) - 1
 
 
 def _same_slot(bounds, key, first, last):

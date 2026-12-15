@@ -457,8 +457,7 @@ def _validate_slot_size(component, named, pos, slot):
 def _prepare_plan(component, table, index, rank, named):
     for item in table.named_d_tensors:
         named.setdefault(item.global_tensor_id, item)
-    # Preserve payload-index order, including ranks of uneven shards. Only
-    # the coordinator needs a global tensor-to-slot inventory.
+    # Only the coordinator needs a global tensor-to-slot inventory.
     slots = defaultdict(list) if rank in (None, 0) else None
     paths = set()
     for pos, (path, slot) in index.slots.items():
@@ -468,6 +467,12 @@ def _prepare_plan(component, table, index, rank, named):
             _validate_slot_size(component, named[pos.tensor_id], pos, slot)
         if rank is None or pos.rank == rank:
             paths.add(path)
+    # The shared index iterates in path order (e.g. rank 10 before 2).
+    # Preserve the native checkpoint's rank-ordered chunk metadata.
+    if slots is not None:
+        for chunks in slots.values():
+            if len(chunks) > 1:
+                chunks.sort(key=lambda chunk: chunk[0].rank)
     value = _global_plan(component, table, slots, paths) if slots is not None else None
     return value, paths
 
@@ -1033,7 +1038,7 @@ class _LoadSession(_Session, StorageLoadSession):
 def _slot_box(named, pos, slot):
     slot_box = getattr(slot, "box", None)
     if slot_box is not None:
-        _, lo, hi = slot_box
+        _, lo, hi = core._slot_box_parts(slot_box)
         return lo, hi
     box = owned_box(named, "storage", pos.rank)
     if box is None:

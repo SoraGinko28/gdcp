@@ -39,6 +39,10 @@ class StorageDataAccessor(DTensorDataAccessor):
         self.io = io
         self.session = session
 
+    @property
+    def prepared_storage_layout(self) -> PayloadIndex:
+        return self.index
+
     def cache_identity(self):
         if self.session is None:
             return None

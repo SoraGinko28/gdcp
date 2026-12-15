@@ -61,7 +61,10 @@ COMMIT_MARKER_NAME = ".gdtensor_committed"
 def _is_whole_tensor(group, numel):
     end = 0
     for slot in group:
-        first, last = box_linear_bounds(slot.box)
+        box = slot.box
+        if box is None:
+            return False
+        first, last = box_linear_bounds((box.shape, box.lo, box.hi))
         if first != end or last - first != slot.nbytes // slot.itemsize:
             return False
         end = last

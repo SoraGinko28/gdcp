@@ -419,7 +419,7 @@ def _can_use_per_slot_chunks(
         return True
     # ReshapedDTensor with a single unique full box can still be emitted directly
     # with outer_shape without cross-rank coalescing.
-    unique_boxes = {(s.box[1], s.box[2]) for _, s in slots if s.box is not None}
+    unique_boxes = {(s.box.lo, s.box.hi) for _, s in slots if s.box is not None}
     if len(unique_boxes) == 1:
         lo, hi = next(iter(unique_boxes))
         if all(a == 0 for a in lo) and hi == inner_shape:
@@ -444,7 +444,7 @@ def _slot_chunk_box(
     if outer_shape == inner_shape:
         box = slot.box
         assert box is not None
-        lo, hi = box[1], box[2]
+        lo, hi = box.lo, box.hi
         return lo, tuple(b - a for a, b in zip(lo, hi))
     return (0,) * len(outer_shape), outer_shape
 
@@ -558,6 +558,10 @@ def build_dcp_write_plan(table: DTensorTable, index: PayloadIndex) -> DcpWritePl
         tensor_slots = slots_by_tensor.get(order, [])
         if not tensor_slots:
             continue
+        # Choose the lowest rank for replicas and coalesced tensors,
+        # independently of the lexical order of file paths.
+        if len(tensor_slots) > 1:
+            tensor_slots.sort(key=lambda pair: pair[1].pos.rank)
         inner_shape = tensor_shape(naive_of(nd).global_tensor_meta)
         if _can_use_per_slot_chunks(outer_shape, inner_shape, tensor_slots):
             _plan_per_slot_tensor(

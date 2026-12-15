@@ -10,12 +10,13 @@ Terms:
 
 from __future__ import annotations
 
-from functools import cached_property
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
+from ._metadata import MetadataSnapshot
 from ._strided import Box
 from .builder_mixin import field_hash, make_builder_mixin
 from .dtensor import (
@@ -55,7 +56,7 @@ PhysicalLayoutTableBuilderMixin = make_builder_mixin(
 )
 
 
-@dataclass(eq=True)
+@dataclass(eq=True, slots=True)
 class TensorComponentPos(TensorComponentPosBuilderMixin):
     tensor_id: str = ""
     rank: int = 0
@@ -186,7 +187,7 @@ def file_path_of(
 # ------------------------------------------------------------- payload maps (internal)
 
 
-@dataclass
+@dataclass(slots=True)
 class SlotPayload:
     pos: TensorComponentPos
     tensor_order: int
@@ -197,6 +198,10 @@ class SlotPayload:
     nbytes: int
 
     @property
+    def numel(self) -> int:
+        return self.nbytes // self.itemsize
+
+    @property
     def intervals(self) -> np.ndarray:
         if self._intervals is None:
             assert self.box is not None
@@ -204,31 +209,62 @@ class SlotPayload:
         return self._intervals
 
 
-@dataclass
+@dataclass(slots=True)
 class FilePayload:
     path: str
     leader: TensorComponentPos
     slots: List[SlotPayload] = field(default_factory=list)
+    size: int = 0
+    _starts: list[int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
-    @cached_property
+    @property
     def payload_size(self) -> int:
-        return sum(s.nbytes for s in self.slots)
+        return self.size
+
+    @property
+    def starts(self) -> list[int]:
+        if self._starts is None:
+            self._starts = [slot.contiguous_payload_offset for slot in self.slots]
+        return self._starts
 
 
-@dataclass
-class PayloadIndex:
+class _WeakRefable:
+    # dataclass(weakref_slot=True) requires Python 3.11.
+    __slots__ = ("__weakref__",)
+
+
+@dataclass(slots=True)
+class PayloadIndex(_WeakRefable):
     """Derived, deterministic view of a layout: file -> ordered slots."""
 
     files: Dict[str, FilePayload]
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]]
     disjoint_tensors: set[str]
-    slots_by_tensor: dict[str, list[TensorComponentPos]]
+    _snapshot: MetadataSnapshot | None = field(default=None, repr=False, compare=False)
+    _slots_by_tensor: dict[str, list[TensorComponentPos]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def slots_by_tensor(self) -> dict[str, list[TensorComponentPos]]:
+        if self._slots_by_tensor is None:
+            groups: dict[str, list[TensorComponentPos]] = {}
+            for pos in self.slots:
+                groups.setdefault(pos.tensor_id, []).append(pos)
+            rank = attrgetter("rank")
+            for positions in groups.values():
+                if len(positions) > 1:
+                    positions.sort(key=rank)
+            self._slots_by_tensor = groups
+        return self._slots_by_tensor
 
 
 _ListGroup = Tuple[DisjointStorageMeshList, List[TensorComponentPos]]
 
 
-def grouped_lists(layout: PhysicalLayoutTable) -> List[_ListGroup]:
+def grouped_lists(layout: PhysicalLayoutTable, table_ids=None) -> List[_ListGroup]:
     """Physical lists of a layout with the positions that point at each.
 
     Lists group by value, so equal but distinct lists (a deep copy) are one
@@ -247,6 +283,8 @@ def grouped_lists(layout: PhysicalLayoutTable) -> List[_ListGroup]:
         group = by_identity.get(id(lst))
         if group is None:
             _validate_label_values(lst.tensor_ids)
+            if table_ids is not None and list(lst.tensor_ids) != table_ids:
+                raise invalid("tensor_ids", "labels order != DTensorTable header order")
             group = by_value.setdefault(lst, (lst, []))
             by_identity[id(lst)] = group
         group[1].append(pos)
@@ -266,7 +304,8 @@ def unique_lists(
     """
     leaders: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
     tensors = _TensorIndex(table)
-    for lst, positions in grouped_lists(layout):
+    ids = [nd.global_tensor_id for nd in table.named_d_tensors]
+    for lst, positions in grouped_lists(layout, ids):
         leader = min(positions, key=lambda p: (tensors.order(p.tensor_id), p.rank))
         if leader in leaders and leaders[leader] != lst:
             raise invalid("tensor_entries", "different physical lists share a leader")
@@ -304,31 +343,23 @@ def _path_record(paths, lst):
 
 
 def build_payload_index(
-    table: DTensorTable, layout: PhysicalLayoutTable
+    table: DTensorTable, layout: PhysicalLayoutTable, *, require_complete=False
 ) -> PayloadIndex:
     files: Dict[str, FilePayload] = {}
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]] = {}
     columns_cache = {}
-    geometry = [storage_columns(nd, columns_cache) for nd in table.named_d_tensors]
-    cols_by_row = [columns for columns, _ in geometry]
-    disjoint_tensors = {
-        nd.global_tensor_id
-        for nd, (_, disjoint) in zip(table.named_d_tensors, geometry)
-        if disjoint
-    }
+    cols_by_row, itemsizes = [], []
+    disjoint_tensors = set()
+    for nd in table.named_d_tensors:
+        columns, disjoint = storage_columns(nd, columns_cache)
+        cols_by_row.append(columns)
+        itemsizes.append(itemsize_of(global_tensor_meta_of(nd)))
+        if disjoint:
+            disjoint_tensors.add(nd.global_tensor_id)
     table_ids = [n.global_tensor_id for n in table.named_d_tensors]
     if len(set(table_ids)) != len(table_ids):
         # Repeated names can mix storage geometry from different rows.
         disjoint_tensors.clear()
-    checked_labels = set()
-    for lst in layout.tensor_entries.values():
-        labels_id = id(lst.tensor_ids)
-        if labels_id in checked_labels:
-            continue
-        checked_labels.add(labels_id)
-        _validate_label_values(lst.tensor_ids)
-        if list(lst.tensor_ids) != table_ids:
-            raise invalid("tensor_ids", "labels order != DTensorTable header order")
     lists = unique_lists(layout, table)
     paths = grouped_file_paths(layout)
     records = [
@@ -341,38 +372,57 @@ def build_payload_index(
                 "file_paths",
                 f"file_paths key {pos_key(fp_key)} is not the leader {pos_key(leader)}",
             )
-        fp = FilePayload(path=path, leader=leader)
+        # Never alias mutable layout keys, even for a standalone index.
+        fp = FilePayload(path, TensorComponentPos(leader.tensor_id, leader.rank))
         off = 0
         for t, w, owned in _nonempty_cells(lst, cols_by_row):
-            nd = table.named_d_tensors[t]
-            pos = TensorComponentPos(nd.global_tensor_id, w)
-            _check_slot_entry(layout, pos, lst, slots, entry_matches)
-            itemsize = itemsize_of(global_tensor_meta_of(nd))
+            pos = TensorComponentPos(table_ids[t], w)
+            entry = layout.tensor_entries.get(pos)
+            if require_complete and entry is None:
+                raise not_found(
+                    "tensor_entries",
+                    pos_key(pos),
+                    f"{pos_key(pos)} has no physical file",
+                )
+            if not _entry_matches(entry, lst, entry_matches):
+                raise invalid(
+                    "tensor_entries",
+                    f"nonempty slot {pos_key(pos)} has no matching entry",
+                )
+            itemsize = itemsizes[t]
             sp = SlotPayload(
                 pos, t, owned.box, owned.runs, itemsize, off, owned.numel * itemsize
             )
+            if slots.setdefault(pos, (path, sp))[1] is not sp:
+                raise invalid(
+                    "tensor_entries", f"nonempty slot {pos_key(pos)} is covered twice"
+                )
             off += sp.nbytes
             fp.slots.append(sp)
-            slots[pos] = (path, sp)
         if path in files:
             raise invalid("file_paths", f"two lists map to one path {path}")
+        fp.size = off
         files[path] = fp
-    by_tensor: dict[str, list[TensorComponentPos]] = {}
-    for pos in sorted(slots, key=lambda pos: pos.rank):
-        by_tensor.setdefault(pos.tensor_id, []).append(pos)
-    return PayloadIndex(files, slots, disjoint_tensors, by_tensor)
+    # A file mesh can omit an entire column. Check the common complete case
+    # by cardinality, only searching for the missing position on an error.
+    if require_complete and len(slots) != sum(map(len, cols_by_row)):
+        for tid, columns in zip(table_ids, cols_by_row):
+            for rank in columns:
+                pos = TensorComponentPos(tid, rank)
+                if pos not in slots:
+                    raise not_found(
+                        "tensor_entries",
+                        pos_key(pos),
+                        f"{pos_key(pos)} has no physical file",
+                    )
+    return PayloadIndex(files, slots, disjoint_tensors)
 
 
-def _check_slot_entry(layout, pos, meshes, slots, entry_matches):
-    entry = layout.tensor_entries.get(pos)
-    if not _entry_matches(entry, meshes, entry_matches):
-        raise invalid(
-            "tensor_entries", f"nonempty slot {pos_key(pos)} has no matching entry"
-        )
-    if pos in slots:
-        raise invalid(
-            "tensor_entries", f"nonempty slot {pos_key(pos)} is covered twice"
-        )
+def prepare_storage_layout(table, layout, *, require_complete=False) -> PayloadIndex:
+    snapshot = MetadataSnapshot.capture(table, layout)
+    index = build_payload_index(table, layout, require_complete=require_complete)
+    index._snapshot = snapshot
+    return index
 
 
 def _entry_matches(entry, meshes, entry_matches):

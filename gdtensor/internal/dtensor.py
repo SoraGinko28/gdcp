@@ -614,11 +614,15 @@ class Ownership:
     box: Optional[Box]
     runs: Optional[np.ndarray] = None
 
-    @property
-    def numel(self) -> int:
+    numel: int = field(init=False)
+
+    def __post_init__(self):
+        # Shared rectangular partitions are reused across many tensor rows.
         if self.box is not None:
-            return self.box.numel
-        return iv_total(self.runs) if self.runs is not None else 0
+            count = self.box.numel
+        else:
+            count = iv_total(self.runs) if self.runs is not None else 0
+        object.__setattr__(self, "numel", count)
 
 
 def has_strided(nd: NamedDTensor) -> bool:

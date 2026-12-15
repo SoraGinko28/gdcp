@@ -36,7 +36,10 @@ class MetadataSnapshot:
     """
 
     def __init__(self, *roots):
+        from .layout import TensorComponentPos
+
         self.roots = roots
+        self._positions = []
         self._seen = set()
         self._lists = []
         self._dicts = []
@@ -44,7 +47,17 @@ class MetadataSnapshot:
         self._tags = {}
         todo = list(roots)
         while todo:
-            todo.extend(self._remember(todo.pop()))
+            obj = todo.pop()
+            # Millions of position keys have only immutable scalar children.
+            # Save their fields directly without a visited-set entry per key.
+            if (
+                type(obj) is TensorComponentPos
+                and type(obj.tensor_id) is str
+                and type(obj.rank) is int
+            ):
+                self._positions.extend((obj, obj.tensor_id, obj.rank))
+            else:
+                todo.extend(self._remember(obj))
         self._seen.clear()
 
     def _remember(self, obj):
@@ -97,6 +110,7 @@ class MetadataSnapshot:
             and all(map(is_, self.roots, roots))
             and _containers_match(self._lists, False)
             and _containers_match(self._dicts, True)
+            and _positions_match(self._positions)
             and all(
                 _products_match(cls, nodes) for cls, nodes in self._products.items()
             )
@@ -113,6 +127,20 @@ def _containers_match(nodes, mapping):
             return False
         values = chain.from_iterable(obj.items()) if mapping else obj
         if not all(map(is_, values, saved)):
+            return False
+    return True
+
+
+def _positions_match(nodes):
+    from .layout import TensorComponentPos
+
+    saved = iter(nodes)
+    for pos in saved:
+        if (
+            type(pos) is not TensorComponentPos
+            or pos.tensor_id is not next(saved)
+            or pos.rank is not next(saved)
+        ):
             return False
     return True
 

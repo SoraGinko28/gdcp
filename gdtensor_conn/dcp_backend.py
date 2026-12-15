@@ -483,7 +483,9 @@ class _DcpAccessor(DTensorDataAccessor):
         size: int,
         dst: memoryview,
     ) -> None:
-        if slot.box is not None and src.read_exact_box(slot.box, rel, size, dst):
+        if slot.box is not None and src.read_exact_box(
+            (slot.box.shape, slot.box.lo, slot.box.hi), rel, size, dst
+        ):
             return
         intervals, prefix = self._byte_intervals(slot)
         src.read_slot_bytes(intervals, prefix, rel, size, dst)
@@ -926,7 +928,7 @@ class DcpSaveSession(StorageSaveSession):
 def _chunk_covers_slot(chunk_entry: tuple, slot: SlotPayload) -> bool:
     if slot.box is None:
         return False
-    lo, hi = slot.box[1], slot.box[2]
+    lo, hi = slot.box.lo, slot.box.hi
     ch_off, ch_shape = chunk_entry[4], chunk_entry[5]
     return len(ch_off) == len(lo) and all(
         co <= left and right <= co + cs
@@ -1050,7 +1052,7 @@ class DcpLoadSession(StorageLoadSession):
         if run is None:
             raise invalid(
                 "file_offset",
-                f"{pos.tensor_id}:{pos.rank}: owned {slot.ownership.numel} elements do not form a single "
+                f"{pos.tensor_id}:{pos.rank}: owned {slot.numel} elements do not form a single "
                 f"contiguous packed run in chunk offset {tuple(int(x) for x in ch_off)} shape "
                 f"{tuple(int(x) for x in ch_shape)}; a single base offset cannot represent a "
                 "strided/non-contiguous slot",
