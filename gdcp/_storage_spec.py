@@ -309,53 +309,163 @@ def _checked(value):
     return value
 
 
-def _slot_coordinates(mesh):
-    """Resolve file geometry. Broadcast row and rank separately so rectangular
-    slices only materialize the selected cells of the outer product.
-    """
+def _slot_axes(mesh):
+    """Compose consecutive slices as ranges in the nearest unsliced mesh."""
     if isinstance(mesh, SlotOuterProductMesh):
         content = mesh.content_slots
-        if isinstance(content, LiteralMesh):
-            columns = np.full(content.max.value, -1, dtype=np.int64)
-            columns[content.ranks] = content.ranks
-        else:
-            columns = np.arange(content.size.value)
-        rows = np.arange(mesh.tensor_slots.size.value)
-        return np.broadcast_arrays(rows[:, None], columns)
-    rows, columns = _slot_coordinates(mesh.underlying_mesh)
+        width = (
+            content.max if isinstance(content, LiteralMesh) else content.size
+        ).value
+        return mesh, (range(mesh.tensor_slots.size.value), range(width))
     if isinstance(mesh, ReshapedMesh):
-        return rows.reshape(mesh.shape), columns.reshape(mesh.shape)
-    slices = tuple(
-        slice(None) if s is None else slice(s.start, s.stop, s.step)
-        for s in mesh.slices
+        return mesh, tuple(map(range, mesh.shape))
+    base, axes = _slot_axes(mesh.underlying_mesh)
+    return base, tuple(
+        axis if s is None else axis[slice(s.start, s.stop, s.step)]
+        for axis, s in zip(axes, mesh.slices)
     )
-    return rows[slices], columns[slices]
+
+
+def _axis_values(axis, indices):
+    # A singleton slice can have an arbitrarily large Python integer step.
+    if len(axis) == 1:
+        return np.full_like(indices, axis.start)
+    return axis.start + indices * axis.step
+
+
+def _slot_coordinates(mesh):
+    """Resolve only the final grid, retaining row coordinates even at holes."""
+    base, axes = _slot_axes(mesh)
+    shape = tuple(map(len, axes))
+    if not prod(shape):
+        return np.empty(shape, dtype=np.int64), np.empty(shape, dtype=np.int64)
+    if isinstance(base, SlotOuterProductMesh):
+        rows, columns = (
+            np.fromiter(axis, dtype=np.int64, count=len(axis)) for axis in axes
+        )
+        rows = rows[:, None]
+    else:
+        # A reshape preserves C-order offsets. Undo each intervening slice
+        # before interpreting those offsets in the next underlying shape.
+        flat = np.arange(prod(shape), dtype=np.int64)
+        while isinstance(base, ReshapedMesh):
+            if any(axis != range(n) for axis, n in zip(axes, base.shape)):
+                mapped = np.zeros_like(flat)
+                stride = 1
+                for size, axis in zip(reversed(base.shape), reversed(axes)):
+                    flat, coord = np.divmod(flat, len(axis))
+                    mapped += _axis_values(axis, coord) * stride
+                    stride *= size
+                flat = mapped
+            base, axes = _slot_axes(base.underlying_mesh)
+        row, col = np.divmod(flat, len(axes[1]))
+        rows = _axis_values(axes[0], row).reshape(shape)
+        columns = _axis_values(axes[1], col).reshape(shape)
+    content = base.content_slots
+    if isinstance(content, LiteralMesh):
+        present = dict.fromkeys(columns.flat, -1)
+        for rank in content.ranks:
+            column = rank if rank >= 0 else rank + content.max.value
+            if column in present:
+                present[column] = rank
+        columns = np.fromiter(
+            (present[rank] for rank in columns.flat),
+            dtype=np.int64,
+            count=columns.size,
+        ).reshape(columns.shape)
+    return np.broadcast_arrays(rows, columns)
+
+
+def _add_rows(cells, rank, rows, error):
+    # A merged per-rank file needs only one range. Materialize a set only
+    # when a second rectangle covers the same rank.
+    covered = cells.get(rank)
+    if covered is None:
+        cells[rank] = rows
+        return
+    if isinstance(covered, range):
+        covered = cells[rank] = set(covered)
+    count = len(covered)
+    covered.update(rows)
+    if len(covered) != count + len(rows):
+        raise ValueError(error)
 
 
 def _file_cells(meshes, row_count):
-    cells = set()
+    """Index covered rows by rank, including cells with no payload entry."""
+    cells = {}
+    overlap = "overlapping storage meshes in file"
     for mesh in meshes:
-        rows, ranks = _slot_coordinates(mesh)
-        selected = ranks >= 0
-        rectangle = set(zip(rows[selected].tolist(), ranks[selected].tolist()))
-        if cells & rectangle:
-            raise ValueError("overlapping storage meshes in file")
-        cells.update(rectangle)
-    if not cells or max(cells)[0] >= row_count:
+        base, axes = _slot_axes(mesh)
+        if isinstance(base, SlotOuterProductMesh):
+            rows, ranks = axes
+            if not rows:
+                continue
+            content = base.content_slots
+            if isinstance(content, LiteralMesh):
+                ranks = [rank for rank in content.ranks if rank in ranks]
+            for rank in ranks:
+                _add_rows(cells, rank, rows, overlap)
+        else:
+            rows, ranks = _slot_coordinates(mesh)
+            for row, rank in zip(rows.flat, ranks.flat):
+                if rank >= 0:
+                    _add_rows(cells, int(rank), {int(row)}, overlap)
+    first = None
+    for rank, rows in cells.items():
+        if isinstance(rows, range):
+            low, high = (rows[0], rows[-1]) if rows.step > 0 else (rows[-1], rows[0])
+        else:
+            low, high = min(rows), max(rows)
+        if high >= row_count:
+            raise ValueError("storage mesh does not cover valid tensor rows")
+        if first is None or (low, rank) < first:
+            first = low, rank
+    if first is None:
         raise ValueError("storage mesh does not cover valid tensor rows")
-    return cells
+    return cells, first
 
 
 def _check_payload_slots(named, entries):
+    """Check one tensor against its rank-indexed file entries."""
     tensor = naive_of(named)
     # Partial describes a reduction contribution with no persistable payload.
     if any(isinstance(p, Partial) for p in tensor.placements):
         return
-    _, ranks = _slot_coordinates(tensor.mesh)
-    for coords, rank in np.ndenumerate(ranks):
-        if rank < 0 or TensorComponentPos(named.global_tensor_id, int(rank)) in entries:
-            continue
-        if all(axis_runs_of(tensor, ranks.shape, coords)):
+    base, axes = _slot_axes(tensor.mesh)
+    shape = tuple(map(len, axes))
+    # A single tensor has one row. Reshaping the full row preserves rank
+    # order, and a one-dimensional slice selects ranks directly.
+    if isinstance(base, SlotOuterProductMesh):
+        ranks = axes[1]
+        content = base.content_slots
+    elif isinstance(base.underlying_mesh, SlotOuterProductMesh) and (
+        len(axes) == 1 or all(axis == range(n) for axis, n in zip(axes, base.shape))
+    ):
+        ranks = axes[0] if len(axes) == 1 else range(prod(shape))
+        content = base.underlying_mesh.content_slots
+    else:
+        ranks = _slot_coordinates(tensor.mesh)[1].flat
+        content = None
+    if isinstance(content, LiteralMesh):
+        # Holes consume coordinates, but only selected literal ranks can own
+        # data. Preserve traversal order for the first missing-slot diagnostic.
+        missing = sorted(
+            (ranks.index(rank), rank)
+            for rank in content.ranks
+            if rank in ranks and rank not in entries
+        )
+    else:
+        missing = (
+            (index, rank)
+            for index, rank in enumerate(ranks)
+            if rank >= 0 and rank not in entries
+        )
+    for index, rank in missing:
+        coords = [0] * len(shape)
+        for axis in reversed(range(len(shape))):
+            index, coords[axis] = divmod(index, shape[axis])
+        if all(axis_runs_of(tensor, shape, tuple(coords))):
             raise ValueError(
                 f"{named.global_tensor_id}: missing file slot for rank {rank}"
             )
@@ -366,14 +476,12 @@ def _file_positions(file, order, world_size):
     positions = []
     for entry in array(file["entries"]):
         fields(entry, "tensor_id", "rank")
-        pos = TensorComponentPos(_text(entry["tensor_id"]), integer(entry["rank"], 0))
-        if pos.tensor_id not in order:
-            raise ValueError(
-                f"{path}: file slot references missing tensor {pos.tensor_id}"
-            )
-        if world_size is None or pos.rank >= world_size:
+        name, rank = _text(entry["tensor_id"]), integer(entry["rank"], 0)
+        if name not in order:
+            raise ValueError(f"{path}: file slot references missing tensor {name}")
+        if world_size is None or rank >= world_size:
             raise ValueError(f"{path}: rank outside storage world")
-        positions.append(pos)
+        positions.append((order[name], rank))
     if not positions:
         raise ValueError(f"{path}: file has no slots")
     if len(set(positions)) != len(positions):
@@ -381,25 +489,13 @@ def _file_positions(file, order, world_size):
     return positions
 
 
-def rebuild_component(spec, world_size=None):
-    fields(spec, "d_tensor_table", "physical_layout")
-    named = fields(spec["d_tensor_table"], "named_d_tensors")["named_d_tensors"]
-    rows = []
-    for value in array(named):
-        row = _decode_named(value, world_size)
-        if world_size is None:
-            world_size = tensor_world(row)
-        rows.append(row)
-    table = _checked(DTensorTable(rows))
-    ids = [row.global_tensor_id for row in rows]
+def _index_files(physical, ids, world_size):
+    """Validate geometry before building the public layout in tensor order."""
     order = {name: i for i, name in enumerate(ids)}
-    physical = fields(spec["physical_layout"], "container_format", "files")
-    entries, paths, filenames, occupied = {}, {}, set(), set()
+    by_row = [{} for _ in ids]
+    paths, filenames, occupied = {}, set(), {}
     if physical["container_format"] not in ("safetensors", "distcp"):
         raise ValueError("invalid checkpoint container_format")
-
-    def position(pos):
-        return order[pos.tensor_id], pos.rank
 
     for file in array(physical["files"]):
         fields(file, "path", "meshes", "entries")
@@ -413,20 +509,42 @@ def rebuild_component(spec, world_size=None):
             _decode_mesh(m, single=False, world=world_size)[0]
             for m in array(file["meshes"])
         ]
-        cells = _file_cells(meshes, len(ids))
-        if cells & occupied:
-            raise ValueError("storage meshes overlap across files")
-        occupied.update(cells)
-        if any(position(pos) not in cells for pos in positions):
+        cells, first = _file_cells(meshes, len(ids))
+        for rank, covered in cells.items():
+            _add_rows(occupied, rank, covered, "storage meshes overlap across files")
+        if any(row not in cells.get(rank, ()) for row, rank in positions):
             raise ValueError(f"{path}: file slot outside storage mesh")
-        leader = min(positions, key=position)
-        if position(leader) != min(cells):
+        if first not in positions:
             raise ValueError(f"{path}: missing geometric leader")
         group = DisjointStorageMeshList(meshes, ids)
-        entries.update(dict.fromkeys(positions, group))
-        paths[leader] = path
-    for named in rows:
-        _check_payload_slots(named, entries)
-    entries = dict(sorted(entries.items(), key=lambda item: position(item[0])))
-    paths = dict(sorted(paths.items(), key=lambda item: position(item[0])))
+        for row, rank in positions:
+            by_row[row][rank] = group
+        paths[first] = path
+    return by_row, paths
+
+
+def rebuild_component(spec, world_size=None):
+    fields(spec, "d_tensor_table", "physical_layout")
+    named = fields(spec["d_tensor_table"], "named_d_tensors")["named_d_tensors"]
+    rows = []
+    for value in array(named):
+        row = _decode_named(value, world_size)
+        if world_size is None:
+            world_size = tensor_world(row)
+        rows.append(row)
+    table = _checked(DTensorTable(rows))
+    ids = [row.global_tensor_id for row in rows]
+    physical = fields(spec["physical_layout"], "container_format", "files")
+    by_row, paths = _index_files(physical, ids, world_size)
+    # The same per-row index supports payload checks and ordered output.
+    # Construct each public key only after validating the manifest.
+    entries = {}
+    for named, slots in zip(rows, by_row):
+        _check_payload_slots(named, slots)
+        for rank in sorted(slots):
+            entries[TensorComponentPos(named.global_tensor_id, rank)] = slots[rank]
+    paths = {
+        TensorComponentPos(ids[row], rank): paths[row, rank]
+        for row, rank in sorted(paths)
+    }
     return table, PhysicalLayoutTable(physical["container_format"], entries, paths)
