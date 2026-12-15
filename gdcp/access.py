@@ -22,3 +22,12 @@ class DataAccessorRequest:
     tensors: Mapping[str, Any]
     ownership: Mapping[str, tuple[tuple[int, int], ...]]
     local_offset: Callable[[str, int, int], int]
+    # Optional affine translation for a batch of equal-width byte ranges.
+    # None from the mapper selects the existing single-range contract.
+    local_tile: (
+        Callable[
+            [str, int, int, tuple[int, ...], tuple[int, ...]],
+            tuple[int, tuple[int, ...]] | None,
+        ]
+        | None
+    ) = None

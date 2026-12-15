@@ -270,10 +270,17 @@ def _copy_compact(plan, src_view, dst_view, *, saving):
     read = _strided_method(src, "_read_strided_to_buffer", "read_to_buffer")
     write = _strided_method(dst, "_write_strided_from_buffer", "write_from_buffer")
     scratch = bytearray()
-    for copy in plan.transfers:
-        itemsize = plan.index.slots[copy.pos][1].itemsize
-        limit = COPY_BATCH_BYTES // itemsize * itemsize
-        scratch = _copy_tile(copy, src, dst, read, write, saving, limit, scratch)
+    copies = iter(plan.transfers)
+    next_copy = next(copies, None)
+    for key in plan.tensor_ids:
+        if key in plan.intervals:
+            _copy_runs(plan.intervals[key], src_view, dst_view, plan.index)
+        while next_copy is not None and next_copy.pos.tensor_id == key:
+            copy = next_copy
+            next_copy = next(copies, None)
+            itemsize = plan.index.slots[copy.pos][1].itemsize
+            limit = COPY_BATCH_BYTES // itemsize * itemsize
+            scratch = _copy_tile(copy, src, dst, read, write, saving, limit, scratch)
 
 
 def _copy_tile(copy, src, dst, read, write, saving, limit, scratch=None):
@@ -318,7 +325,11 @@ def _try_tile(method, key, tile, buffer):
         type(result) is Ok and result.value is NotImplemented
     ):
         return False
-    must_ok(result)
+    if must_ok(result) is not None:
+        raise invalid(
+            "result",
+            f"strided accessor returned {result!r}, expected Ok(None)",
+        )
     return True
 
 
@@ -347,12 +358,11 @@ def _write_tile(accessor, write, key, make_range, tile, buffer):
 def _log_plan(operation, rank, plan):
     if not _LOG.isEnabledFor(logging.INFO):
         return
-    if plan.legacy is None:
-        count = len(plan.transfers)
-        size = sum(copy.compute.size for copy in plan.transfers)
-    else:
-        count = len(plan.legacy)
-        size = sum(src.size for src, _ in plan.legacy)
+    count = len(plan.transfers)
+    size = sum(copy.compute.size for copy in plan.transfers)
+    for src, _ in plan.interval_pairs():
+        count += 1
+        size += src.size
     _LOG.info("%s rank=%d phase=plan pairs=%d bytes=%d", operation, rank, count, size)
 
 

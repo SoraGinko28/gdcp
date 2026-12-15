@@ -305,7 +305,8 @@ def build_payload_index(
 ) -> PayloadIndex:
     files: Dict[str, FilePayload] = {}
     slots: Dict[TensorComponentPos, Tuple[str, SlotPayload]] = {}
-    geometry = [storage_columns(nd) for nd in table.named_d_tensors]
+    columns_cache = {}
+    geometry = [storage_columns(nd, columns_cache) for nd in table.named_d_tensors]
     cols_by_row = [columns for columns, _ in geometry]
     disjoint_tensors = {
         nd.global_tensor_id

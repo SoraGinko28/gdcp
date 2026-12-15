@@ -104,3 +104,26 @@ def test_gloo_coordinator_two_torchrun_nodes():
     assert not failures, failures
     output = "".join(result[1] for result in results)
     assert "PASS backend=gloo device=cpu world_size=4" in output
+
+
+def test_gloo_smoke_single_rank():
+    pytest.importorskip("torch")
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            "--master-addr=127.0.0.1",
+            f"--master-port={_free_port()}",
+            "--nproc-per-node=1",
+            "--module",
+            "gdtensor_conn.gloo_torchrun",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "PASS backend=gloo device=cpu world_size=1" in run.stdout

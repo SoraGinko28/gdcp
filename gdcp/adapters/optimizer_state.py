@@ -5,16 +5,11 @@ from itertools import chain, combinations, product
 from math import prod
 
 import torch
-from torch.distributed import (
-    ProcessGroup,
-    all_gather_object,
-    get_backend,
-    get_rank,
-    new_group,
-)
+from gdtensor_conn._torch_dist import dist
 from torch.distributed.tensor import DTensor, Replicate
 
 from gdtensor_conn.coord import NcclCoordinator
+from ._process_groups import unwrap_group
 from .access_checks import owned_digest
 
 SCHEMA_KEY = "_gdcp_optimizer"
@@ -332,7 +327,7 @@ def _independent_mesh_groups(layout, groups, parameter_mesh, ctx):
         if isinstance(coordinator, NcclCoordinator)
         else nullcontext()
     )
-    backend = get_backend(getattr(coordinator, "group", None))
+    backend = dist.get_backend(getattr(coordinator, "group", None))
     mesh_device = layout.get("mesh_device_type", parameter_mesh.device_type)
     if mesh_device == "cpu" and "nccl" in backend and "gloo" not in backend:
         backend = "gloo"
@@ -357,7 +352,7 @@ def _mesh_from_local_groups(layout, ranks, default_device, backend):
     )
     device_type = layout.get("mesh_device_type", default_device)
     groups = [_mesh_axis_group(cells, axis, backend) for axis in range(cells.ndim)]
-    if get_rank() not in ranks:
+    if dist.get_rank() not in ranks:
         return DeviceMesh(device_type, cells, mesh_dim_names=names, _init_backend=False)
     process_groups = [_require_mesh_group(created) for created in groups]
     if cells.ndim == 1:
@@ -375,7 +370,8 @@ def _mesh_from_local_groups(layout, ranks, default_device, backend):
 
 
 def _require_mesh_group(created):
-    if not isinstance(created, ProcessGroup):
+    created = unwrap_group(created)
+    if not isinstance(created, dist.ProcessGroup):
         raise ValueError(
             "independent optimizer mesh is missing a process group for this rank"
         )
@@ -399,13 +395,13 @@ def _mesh_axis_group(cells, axis, backend):
         index: list = list(coordinates)
         index.insert(axis, slice(None))
         ranks = cells[tuple(index)].reshape(-1).tolist()
-        created = new_group(
+        created = dist.new_group(
             ranks=ranks,
             backend=backend,
             use_local_synchronization=True,
             sort_ranks=False,
         )
-        if get_rank() in ranks:
+        if dist.get_rank() in ranks:
             selected = created
     return selected
 
@@ -477,7 +473,7 @@ def compare_plain_replicas(reports, ctx, mismatch):
             else nullcontext()
         )
         with device:
-            all_gather_object(gathered, reports, group=coordinator.group)
+            dist.all_gather_object(gathered, reports, group=coordinator.group)
     keys = set().union(*(report.keys() for report in gathered))
     for key in keys:
         reference = reports.get(key)

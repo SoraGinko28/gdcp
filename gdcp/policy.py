@@ -1,5 +1,7 @@
 """One safetensors file per rank, with replicated tensors stored once."""
 
+from math import prod
+
 from gdtensor.builder import (
     ArrangedMesh,
     DTensorTable,
@@ -14,52 +16,81 @@ from gdtensor.builder import (
     SlotOuterProductMesh,
 )
 from gdtensor.tag import ConstantOne, WorldSize
+from gdtensor_conn._geometry import _mesh
 from gdtensor_conn.models import build_layout
 
 
-def storage_mesh(world_size, ranks):
-    """Canonical one-dimensional storage mesh for all ranks or one writer."""
+def storage_mesh(world_size, ranks, *, shape=None):
+    """Canonical storage slots for the world or a single writer."""
     base = ReshapedMesh(
         SlotOuterProductMesh(
             ArrangedMesh(ConstantOne(1)), ArrangedMesh(WorldSize(world_size))
         ),
-        [world_size],
+        [world_size] if shape is None else list(shape),
     )
     if list(ranks) == list(range(world_size)):
         return base
-    if len(ranks) != 1:
+    if len(ranks) != 1 or shape is not None:
         raise ValueError("storage mesh must contain the world or one writer")
     return SlicedMesh(base, [Slice(ranks[0], ranks[0] + 1)])
 
 
-def _stored_tensor(named, order, world_size):
+def storage_placement(placements):
+    """For a flat mesh, align packed rows with the innermost ordinary shard."""
+    shards = [p for p in placements if type(p) is not Replicate]
+    if not shards:
+        return Replicate()
+    if any(type(p) not in (Shard, StridedShard) for p in shards):
+        raise ValueError("unsupported compute placement")
+    if any(type(p) is StridedShard for p in shards):
+        return Shard(0)
+    return Shard(max(p.axis for p in shards))
+
+
+def _storage_geometry(tensor, world_size, *, row_major=False):
+    """Match mixed rectangular shards when they tile the storage world once.
+
+    Preserve split order (including repeated axes) but use canonical file ranks.
+    Replicas and submeshes must not create duplicate or missing storage slots.
+    """
+    flat = storage_placement(tensor.placements)
+    if type(flat) is Replicate:
+        return [flat], None
+    if row_major:
+        return [Shard(0)], None
+    shards = [p for p in tensor.placements if type(p) is not Replicate]
+    if all(type(p) is Shard for p in shards) and len({p.axis for p in shards}) > 1:
+        shape = [
+            n
+            for n, p in zip(_mesh(tensor.mesh).shape, tensor.placements, strict=True)
+            if type(p) is Shard
+        ]
+        if prod(shape) == world_size:
+            return shards, shape
+    return [flat], None
+
+
+def _stored_tensor(named, order, world_size, row_major):
     tensor = named.d_tensor
-    if type(tensor) is not NaiveDTensor or len(tensor.placements) not in (1, 2, 3):
+    if type(tensor) is not NaiveDTensor or not tensor.placements:
         raise ValueError(
-            f"{named.global_tensor_id}: expected a compute layout with one to three mesh axes"
+            f"{named.global_tensor_id}: expected a nonempty compute layout"
         )
-    # The checkpoint has one logical copy, regardless of the compute replica count.
-    placement = Replicate()
-    for dim in tensor.placements:
-        if type(dim) is Replicate:
-            continue
-        if type(dim) not in (Shard, StridedShard):
-            raise ValueError(f"{named.global_tensor_id}: unsupported compute placement")
-        # Use the existing row-sharded disk format for every compute layout.
-        placement = Shard(0)
-    ranks = [order % world_size] if type(placement) is Replicate else range(world_size)
-    stored = NaiveDTensor(
-        tensor.global_tensor_meta, [placement], storage_mesh(world_size, ranks)
+    placements, shape = _storage_geometry(tensor, world_size, row_major=row_major)
+    ranks = (
+        [order % world_size] if type(placements[0]) is Replicate else range(world_size)
     )
+    mesh = storage_mesh(world_size, ranks, shape=shape)
+    stored = NaiveDTensor(tensor.global_tensor_meta, placements, mesh)
     return NamedDTensor(named.global_tensor_id, stored, named.alias)
 
 
-def _storage_table(component, world_size):
+def _storage_table(component, world_size, *, row_major=False):
     if world_size < 1:
         raise ValueError("world_size must be positive")
     return DTensorTable(
         [
-            _stored_tensor(named, order, world_size)
+            _stored_tensor(named, order, world_size, row_major)
             for order, named in enumerate(component.table.named_d_tensors)
         ]
     )

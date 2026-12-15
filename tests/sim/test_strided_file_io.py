@@ -479,3 +479,188 @@ def test_file_io_coalesced_pread_and_short_read(tmp_path):
     with pytest.raises(OSError, match="short read .*: 90 of 96 bytes"):
         io._pread_strided(0, path, 6, 12, (8,), (12,), memoryview(bytearray(96)))
     io.close_rank(0)
+
+
+def _optimizer_tile_accessor(kind, mapping, raw, loading):
+    import torch
+    from gdcp import DataAccessorRequest
+    from gdcp.adapters import _megatron_optimizer as opt
+    from gdcp.state import RankContext
+
+    tensor = raw.view(torch.float32)
+    n = tensor.numel()
+    fields = {"w": opt.OptimizerField("w", "exp_avg", n, n, n)}
+    owner = SimpleNamespace(
+        ctx=RankContext(0, 1),
+        transports={"dense": (None, torch.device("cpu"))},
+        _coordinates=lambda domain: (0, 0, 1),
+        has_aliased=False,
+        is_alias=lambda field: False,
+        verify_key=lambda key: (),
+        local={"w": SimpleNamespace(fields={"exp_avg": tensor})},
+        transfers=lambda *args: [opt.Transfer("w", 0, 0, 0, 0, n)],
+        target=lambda field: tensor,
+    )
+    request = DataAccessorRequest(
+        "optimizer",
+        "load" if loading else "save",
+        {},
+        {},
+        mapping.local_offset,
+        mapping.local_tile,
+    )
+    cls = getattr(opt, kind + "MegatronOptimizerAccessor")
+    accessor = cls(owner, fields, request, global_fields=fields)
+    accessor._gdcp_prepare_order(["w"])
+    accessor._gdcp_arm()
+    return accessor
+
+
+def _count_tile_calls(accessor, loading, calls, scalar):
+    from unittest.mock import Mock
+
+    fast, slow = (
+        ("_write_strided_from_buffer", "write_from_buffer")
+        if loading
+        else ("_read_strided_to_buffer", "read_to_buffer")
+    )
+    for name in (fast, slow):
+        counter = Mock(wraps=getattr(accessor, name))
+        setattr(accessor, name, counter if not (scalar and name == fast) else None)
+        calls.append(counter)
+
+
+@pytest.mark.parametrize("kind", ["torch", "Replicated", "Streaming"])
+@pytest.mark.parametrize("scalar", [True, False], ids=["ranges", "tiles"])
+def test_column_shard_accessor_roundtrip_counts(tmp_path, kind, scalar):
+    torch = pytest.importorskip("torch")
+    from dataclasses import replace
+    from gdcp.adapters.torch_access import TorchAccessor
+    from gdtensor.builder import Ok
+
+    rows = 257
+    disk, _, original, _, values = _column_shards(tmp_path, [rows, 8])
+    expected = values["w"]
+    for loading in (False, True):
+        calls, views, local = [], [], []
+        for rank in range(2):
+            data = expected[:, rank * 4 : (rank + 1) * 4].copy().ravel()
+            raw = torch.from_numpy(np.zeros_like(data) if loading else data)
+            owned = [(8 * i + rank * 4, 8 * i + rank * 4 + 4) for i in range(rows)]
+            mapping = TorchAccessor({"w": raw}, {}, {"w": owned})
+            accessor = (
+                mapping
+                if kind == "torch"
+                else _optimizer_tile_accessor(kind, mapping, raw, loading)
+            )
+            _count_tile_calls(accessor, loading, calls, scalar)
+            views.append(replace(original.view(rank), data_accessor=accessor))
+            local.append(raw.numpy().reshape(rows, 4))
+        if loading:
+            assert [
+                gio.rank_load(rank, view, disk) for rank, view in enumerate(views)
+            ] == [Ok(None)] * 2
+        else:
+            _save_both(disk, views)
+        for view in views:
+            view.data_accessor.finish()
+        assert [spy.call_count for spy in calls] == (
+            [0, rows] if scalar else [1, 0]
+        ) * 2
+        np.testing.assert_array_equal(np.concatenate(local, axis=1), expected)
+        np.testing.assert_array_equal(
+            safetensors.numpy.load_file(tmp_path / "model.safetensors")["w"], expected
+        )
+
+
+def _fake_preadv(fd, buffers, offset):
+    (view,) = buffers
+    data = os.pread(fd, len(view), offset)
+    view[: len(data)] = data
+    return len(data)
+
+
+@pytest.mark.parametrize("short", [0, 7, (1 << 20) + 8])
+def test_large_tile_split_counts_one_logical_read(tmp_path, monkeypatch, short):
+    size = (2 << 20) + 1
+    path = tmp_path / "split"
+    data = (bytes(range(251)) * (size // 251 + 1))[: size - short]
+    path.write_bytes(b"pad" + data)
+    calls = []
+
+    def read(fd, buffers, offset):
+        calls.append((current_thread(), offset))
+        return _fake_preadv(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", read, raising=False)
+    io = FileIO(IoTracer(record_events=True))
+    out = memoryview(bytearray(size))
+    args = (0, str(path), 3, size, (), (), out)
+    if short:
+        with pytest.raises(OSError, match=f"@3: {len(data)} of {size} bytes"):
+            io._pread_strided(*args)
+    else:
+        io._pread_strided(*args)
+    io.close_rank(0)
+    assert out[: len(data)] == data
+    assert len({thread for thread, _ in calls}) == 2
+    assert (current_thread(), 3) in calls
+    assert io.tracer.op_counts == {"pread": 1}
+    assert [(r.offset, r.size) for r in io.tracer.records] == [(3, len(data))]
+
+
+@pytest.mark.parametrize("fail_worker", [True, False])
+def test_split_joins_before_lease_release(tmp_path, monkeypatch, fail_worker):
+    size = 2 << 20
+    path = str(tmp_path / "split")
+    io = FileIO()
+    io.create_staging(path, size)
+    started, failed, drained = Event(), Event(), []
+
+    def read(fd, buffers, offset):
+        if bool(offset) == fail_worker:
+            assert started.wait(5)
+            io.close_rank(0)
+            failed.set()
+            raise OSError("tile failed")
+        started.set()
+        assert failed.wait(5)
+        os.fstat(fd)
+        drained.append(fd)
+        return len(buffers[0])
+
+    monkeypatch.setattr(os, "preadv", read, raising=False)
+    with pytest.raises(OSError, match="tile failed"):
+        io._pread_strided(0, path, 0, size, (), (), memoryview(bytearray(size)))
+    (fd,) = drained
+    _assert_fd_closed(fd)
+
+
+def test_sequential_advice_only_on_forward_tiles(tmp_path, monkeypatch):
+    size = 2 << 20
+    path = str(tmp_path / "advise")
+    io = FileIO()
+    io.create_staging(path, 3 * size)
+    calls = []
+
+    def advise(fd, start, length, mode):
+        calls.append(mode)
+        raise OSError("unsupported")
+
+    monkeypatch.setattr(os, "posix_fadvise", advise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_SEQUENTIAL", 2, raising=False)
+    monkeypatch.setattr(os, "preadv", _fake_preadv, raising=False)
+    io.pwrite(0, path, 0, b"hello")
+    io.pread(0, path, size, 1)
+    out = memoryview(bytearray(size))
+    for offset in (size, 0):
+        io._pread_strided(0, path, offset, size, (), (), out)
+    assert calls == []
+    io._pread_strided(0, path, size, size, (), (), out)
+    assert calls == [2]
+    monkeypatch.delattr(os, "posix_fadvise")
+    io._pread_strided(0, path, 2 * size, size, (), (), out)
+    monkeypatch.delattr(os, "preadv")
+    io._pread_strided(0, path, 0, size, (), (), out)
+    assert out[:5] == b"hello"
+    io.close_rank(0)

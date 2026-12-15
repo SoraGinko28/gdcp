@@ -176,3 +176,120 @@ def test_rectangular_rank_io_avoids_row_expansion_and_bounds_staging(
             == prod(shape) * 2
         )
         trace.tiles.clear()
+
+
+def test_mixed_tensor_plans_keep_column_shards_compact():
+    grid = (2,)
+    trace = _TileProbe()
+    cv, sv = _views((260, 8), grid, [gb.Shard(1)], [gb.Shard(0)], trace)
+    for name, placement in (
+        ("fc1", gb.StridedShard(0, 2)),
+        ("many", gb.StridedShard(0, 65)),
+        ("reshape", gb.Shard(0)),
+        ("replica", gb.Replicate()),
+    ):
+        for view, disk in [(cv, False), (sv, True)]:
+            template = view.d_tensor_table.named_d_tensors[0].d_tensor
+            tensor = gb.NaiveDTensor(
+                template.global_tensor_meta,
+                [gb.Shard(0) if disk else placement],
+                template.mesh,
+            )
+            view.d_tensor_table.named_d_tensors.append(gb.NamedDTensor(name, tensor))
+            view.tensor_ids.append(name)
+    # Same logical tensor with different physical axes in the two views.
+    row = next(
+        nd
+        for nd in cv.d_tensor_table.named_d_tensors
+        if nd.global_tensor_id == "reshape"
+    )
+    row.d_tensor.global_tensor_meta = gb.GlobalTensorMeta([130, 16], "I16", 2)
+    row.d_tensor = gb.ReshapedDTensor(row.d_tensor, [260, 8])
+    sv.physical_layout = build_layout(
+        sv.d_tensor_table, 2, "safetensors", lambda order, rank, nd: str(rank)
+    )
+    for rank in range(2):
+        for saving in (True, False):
+            assert (gio.rank_save if saving else gio.rank_load)(rank, cv, sv) == gb.Ok(
+                None
+            )
+            ranged = {r[1] for r in trace.ranges if r[0] == "compute"}
+            assert "reshape" in ranged and ranged <= {"reshape", "many"}
+            assert any(key == "fc1" for key, *_ in trace.tiles)
+            assert sum(key == "x" for key, *_ in trace.tiles) == 2
+            trace.tiles.clear()
+            trace.ranges.clear()
+
+
+@pytest.mark.parametrize("op", ["save", "load", "prepared_load"])
+def test_session_callback_cannot_change_validated_copy_order(op):
+    source = np.arange(1, 17, dtype=np.uint8)
+    target = np.zeros_like(source)
+    written = []
+
+    class Bytes(Trace):
+        def read_to_buffer(self, global_range, read_to_buffer):
+            return read_to_buffer(source.ctypes.data, global_range.size)
+
+        def write_from_buffer(self, global_range, write_from_buffer):
+            written.append(global_range.size)
+            return write_from_buffer(target.ctypes.data, global_range.size)
+
+    cv, sv = _views((8,), (1,), [gb.Shard(0)], [gb.Shard(0)], Bytes())
+    saving = op == "save"
+    begin = sv.begin_save if saving else sv.begin_load
+    assert begin is not None
+
+    def clear_ids(view, rank):
+        cv.tensor_ids.clear()
+        return begin(view, rank)
+
+    if saving:
+        sv.begin_save = clear_ids
+        result = gio.rank_save(0, cv, sv)
+    else:
+        sv.begin_load = clear_ids
+        prepared = None
+        if op == "prepared_load":
+            _, prepared = gio.prepare_rank_load(0, cv, sv).value
+            assert prepared is not None
+        result = gio.rank_load(0, cv, sv, prepared=prepared)
+    assert result == gb.Ok(None)
+    assert sum(written) == 16
+    assert target.tobytes() == source.tobytes()
+
+
+@pytest.mark.parametrize("logical", [(2048, 16), (512, 64)])
+def test_identity_reshape_strided_tiles_match_flat_bytes(logical):
+    trace = _TileProbe()
+    shape = (2048, 16)
+    cv, sv = _views(shape, (2,), [gb.StridedShard(1, 2)], [gb.Shard(0)], trace)
+    for view in (cv, sv):
+        row = view.d_tensor_table.named_d_tensors[0]
+        row.d_tensor = gb.ReshapedDTensor(row.d_tensor, list(logical))
+    for rank in range(2):
+        expected = _expected_bytes(cv, sv, rank, 2)
+        for operation in (gio.rank_save, gio.rank_load):
+            assert operation(rank, cv, sv) == gb.Ok(None)
+            _check_tile_byte_mapping(trace, expected, operation is gio.rank_save)
+            trace.tiles.clear()
+
+
+def _tile_addresses(tile):
+    key, base, width, counts, strides = tile
+    offsets = (
+        base + sum(i * s for i, s in zip(index, strides))
+        for index in np.ndindex(*counts)
+    )
+    return (address for start in offsets for address in range(start, start + width))
+
+
+def _check_tile_byte_mapping(trace, expected, saving):
+    assert not trace.ranges
+    assert len(trace.tiles) == 8  # Four transfers, one callback per endpoint.
+    mapped = {}
+    for a, b in zip(trace.tiles[::2], trace.tiles[1::2], strict=True):
+        compute, storage = (a, b) if saving else (b, a)
+        offsets = zip(_tile_addresses(compute), _tile_addresses(storage), strict=True)
+        mapped.update((src, (storage[0], dst)) for src, dst in offsets)
+    assert mapped == expected

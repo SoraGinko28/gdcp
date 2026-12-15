@@ -13,7 +13,6 @@ import struct
 import zipfile
 from bisect import bisect_right
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields as dataclass_fields, is_dataclass, replace
 from functools import lru_cache, partial
 from itertools import accumulate
@@ -129,6 +128,17 @@ def _copy_intersection(data, position, start, value):
         data[lo - position : hi - position] = value[lo - start : hi - start]
 
 
+def _coalesce_pieces(pieces):
+    """Preserve write order, including seeks, overwrites and storage holes."""
+    runs = []
+    for offset, data in pieces:
+        if runs and offset == runs[-1][0] + len(runs[-1][1]):
+            runs[-1][1].extend(data)
+        else:
+            runs.append((offset, bytearray(data)))
+    return tuple((offset, bytes(data)) for offset, data in runs)
+
+
 @lru_cache(maxsize=512)
 def _envelope(shape, dtype):
     stream = _Envelope()
@@ -137,26 +147,69 @@ def _envelope(shape, dtype):
         with torch.serialization.skip_data(materialize_fake_tensors=True):
             torch.save(tensor, cast(IO[bytes], stream))
     offset, size = _payload_record(stream)
-    return stream.length, tuple(stream.pieces), offset, size
+    return stream.length, _coalesce_pieces(stream.pieces), offset, size
 
 
 def _payload_record(stream):
     with zipfile.ZipFile(cast(IO[bytes], stream)) as archive:
-        records = [entry for entry in archive.infolist() if "/data/" in entry.filename]
+        entries = archive.infolist()
+        records = [entry for entry in entries if "/data/" in entry.filename]
+        directory = archive.start_dir
     if len(records) != 1 or records[0].compress_type != zipfile.ZIP_STORED:
         raise ValueError("DCP tensor record must have one uncompressed storage")
     entry = records[0]
+    limit = min(
+        (e.header_offset for e in entries if e.header_offset > entry.header_offset),
+        default=directory,
+    )
     stream.seek(entry.header_offset)
-    header = stream.read(30)
-    name_len, extra_len = struct.unpack("<HH", header[26:30])
-    return entry.header_offset + 30 + name_len + extra_len, entry.file_size
+    header = stream.read(_ZIP_LOCAL.size)
+    payload = _local_payload(
+        header, entry.header_offset, entry.file_size, min(limit, directory)
+    )
+    if payload is None or entry.compress_size != entry.file_size:
+        raise ValueError("invalid DCP local header or payload bounds")
+    name = stream.read(int.from_bytes(header[26:28], "little"))
+    if name != entry.orig_filename.encode(
+        "utf-8" if entry.flag_bits & 0x800 else "cp437"
+    ):
+        raise ValueError("DCP local filename differs from directory")
+    return payload, entry.file_size
+
+
+def _local_payload(header, offset, nbytes, limit):
+    if offset < 0 or len(header) < _ZIP_LOCAL.size or header[:4] != b"PK\x03\x04":
+        return None
+    nlen, xlen = struct.unpack_from("<HH", header, 26)
+    start = offset + _ZIP_LOCAL.size + nlen + xlen
+    return start if start + nbytes <= limit else None
 
 
 _ZIP_EOCD_TAIL = 4096
 _ZIP_EOCD_FMT = struct.Struct("<4s4H2LH")
-_ZIP_CD_FMT = struct.Struct("<4s4x2H8x2I3H8xI")
-_ZIP_LFH_LEN_FMT = struct.Struct("<HH")
+_ZIP64_END = struct.Struct("<4sQ4x2I4Q")
+_ZIP64_LOCATOR = struct.Struct("<4sIQI")
+_ZIP_CD_FMT = struct.Struct("<4s4x2H4x3I4H6xI")
+_ZIP_LOCAL = struct.Struct("<4s2x2H4x3I2H")
 _ZIP_U32_MAX = 0xFFFFFFFF
+
+
+def _standard_zip64_tail(tail, cd_end, entries, cd_size, cd_offset):
+    pos = len(tail) - _ZIP_EOCD_FMT.size - _ZIP64_END.size - _ZIP64_LOCATOR.size
+    if pos < 0:
+        return False
+    record = _ZIP64_END.unpack_from(tail, pos)
+    locator = _ZIP64_LOCATOR.unpack_from(tail, pos + _ZIP64_END.size)
+    return record == (
+        b"PK\x06\x06",
+        44,
+        0,
+        0,
+        entries,
+        entries,
+        cd_size,
+        cd_offset,
+    ) and locator == (b"PK\x06\x07", 0, cd_end, 1)
 
 
 def _parse_eocd(tail, length):
@@ -176,43 +229,70 @@ def _parse_eocd(tail, length):
         return None
     if cd_size == _ZIP_U32_MAX or cd_offset == _ZIP_U32_MAX:
         return None
-    if cd_offset + cd_size != length - _ZIP_EOCD_FMT.size:
+    cd_end = cd_offset + cd_size
+    gap = length - _ZIP_EOCD_FMT.size - cd_end
+    if gap != 0 and (
+        gap != _ZIP64_END.size + _ZIP64_LOCATOR.size
+        or not _standard_zip64_tail(tail, cd_end, entries_total, cd_size, cd_offset)
+    ):
         return None
     return entries_total, cd_size, cd_offset
 
 
-def _read_central_dir(fd, start, tail, cd_size, cd_offset):
-    cd_end = len(tail) - _ZIP_EOCD_FMT.size
-    if cd_size <= cd_end:
-        return memoryview(tail)[cd_end - cd_size : cd_end]
+def _read_central_dir(fd, start, tail, length, cd_size, cd_offset):
+    offset = cd_offset - (length - len(tail))
+    if offset >= 0:
+        return memoryview(tail)[offset : offset + cd_size]
+    if cd_size > 4 << 20:
+        return None
     cd = os.pread(fd, cd_size, start + cd_offset)
     return cd if len(cd) == cd_size else None
 
 
-def _scan_central_dir(cd, entries_total):
+def _scan_central_dir(cd, entries_total, cd_offset):
     cursor = 0
     total_len = len(cd)
     matched = None
+    offsets = []
     for _ in range(entries_total):
         if cursor + _ZIP_CD_FMT.size > total_len:
             return None
-        sig, _, method, csize, fsize, nlen, xlen, klen, lho = _ZIP_CD_FMT.unpack_from(
-            cd, cursor
+        sig, flags, method, crc, csize, fsize, nlen, xlen, klen, disk, lho = (
+            _ZIP_CD_FMT.unpack_from(cd, cursor)
         )
         name_start = cursor + _ZIP_CD_FMT.size
         next_cursor = name_start + nlen + xlen + klen
-        if sig != b"PK\x01\x02" or next_cursor > total_len:
+        if (
+            sig != b"PK\x01\x02"
+            or next_cursor > total_len
+            or disk
+            or klen
+            or flags & ~0x808
+            or method != zipfile.ZIP_STORED
+            or csize != fsize
+            or _ZIP_U32_MAX in (csize, lho)
+        ):
             return None
-        if _ZIP_U32_MAX in (csize, fsize, lho):
+        offsets.append(lho)
+        name = bytes(cd[name_start : name_start + nlen])
+        if b"/data/" in name and matched is not None:
             return None
-        if b"/data/" not in bytes(cd[name_start : name_start + nlen]):
-            cursor = next_cursor
-            continue
-        if matched is not None or method != zipfile.ZIP_STORED:
-            return None
-        matched = (lho, fsize)
+        if b"/data/" in name:
+            matched = (lho, name, flags, crc, fsize)
         cursor = next_cursor
-    return matched if cursor == total_len else None
+    if matched is None or cursor != total_len:
+        return None
+    limit = min((pos for pos in offsets if pos > matched[0]), default=cd_offset)
+    return *matched, min(limit, cd_offset)
+
+
+def _record_slice(fd, start, length, tail, offset, size):
+    # The EOCD read usually contains the data descriptor and, for small
+    # tensors, the local header too. Keep the exact same validation below.
+    relative = offset - (length - len(tail))
+    if relative >= 0:
+        return tail[relative : relative + size]
+    return os.pread(fd, size, start + offset)
 
 
 def _fast_payload_record(fd, start, length):
@@ -227,20 +307,41 @@ def _fast_payload_record(fd, start, length):
     if eocd is None:
         return None
     entries_total, cd_size, cd_offset = eocd
-    cd = _read_central_dir(fd, start, tail, cd_size, cd_offset)
+    cd = _read_central_dir(fd, start, tail, length, cd_size, cd_offset)
     if cd is None:
         return None
-    match = _scan_central_dir(cd, entries_total)
+    match = _scan_central_dir(cd, entries_total, cd_offset)
     if match is None:
         return None
-    header_offset, file_size = match
-    local = os.pread(fd, 30, start + header_offset)
-    if len(local) != 30 or local[:4] != b"PK\x03\x04":
+    header_offset, name, flags, crc, file_size, limit = match
+    if header_offset + _ZIP_LOCAL.size + len(name) > cd_offset:
         return None
-    name_len, extra_len = _ZIP_LFH_LEN_FMT.unpack_from(local, 26)
-    payload_offset = header_offset + 30 + name_len + extra_len
-    if payload_offset + file_size > length:
+    local = _record_slice(
+        fd, start, length, tail, header_offset, _ZIP_LOCAL.size + len(name)
+    )
+    if len(local) != _ZIP_LOCAL.size + len(name) or local[_ZIP_LOCAL.size :] != name:
         return None
+    _, local_flags, method, local_crc, packed, size, nlen, _ = _ZIP_LOCAL.unpack_from(
+        local
+    )
+    if local_flags != flags or method or nlen != len(name):
+        return None
+    sizes = local_crc, packed, size
+    if sizes != (crc, file_size, file_size) and not (flags & 8 and sizes == (0, 0, 0)):
+        return None
+    payload_offset = _local_payload(local, header_offset, file_size, limit)
+    if payload_offset is None:
+        return None
+    end = payload_offset + file_size
+    if flags & 8:
+        # PyTorch writes a signed, 32-bit data descriptor for its stored entry.
+        descriptor = struct.pack("<4s3I", b"PK\x07\x08", crc, file_size, file_size)
+        if (
+            end + len(descriptor) > limit
+            or _record_slice(fd, start, length, tail, end, len(descriptor))
+            != descriptor
+        ):
+            return None
     return payload_offset, file_size
 
 
@@ -287,11 +388,8 @@ def _logical_shape(component, named):
     )
 
 
-def _slot_geometry(component, named, rank):
-    box = owned_box(named, "storage", rank)
-    if box is None:
-        raise ValueError("DCP slot is outside its storage mesh")
-    lo, hi = box
+def _slot_geometry(component, named, pos, slot):
+    lo, hi = _slot_box(named, pos, slot)
     if _logical_shape(component, named) == []:
         return (), ()
     return tuple(lo), tuple(right - left for left, right in zip(lo, hi))
@@ -350,7 +448,7 @@ def _admit_plan(action: Callable[[], T], coordinator, message) -> T:
 
 def _validate_slot_size(component, named, pos, slot):
     # Preserve nonlocal size admission without constructing a ZIP envelope.
-    _, shape = _slot_geometry(component, named, pos.rank)
+    _, shape = _slot_geometry(component, named, pos, slot)
     dtype = _DTYPES[global_tensor_meta_of(named).dtype]
     if prod(shape) * dtype.itemsize != slot.nbytes:
         raise ValueError(f"{pos.tensor_id}: DCP envelope payload size mismatch")
@@ -571,7 +669,7 @@ def _plan_tensor(
 
 
 def _chunk_envelope(component, named, pos, slot):
-    chunk_offset, chunk_shape = _slot_geometry(component, named, pos.rank)
+    chunk_offset, chunk_shape = _slot_geometry(component, named, pos, slot)
     meta = global_tensor_meta_of(named)
     length, pieces, raw_offset, nbytes = _envelope(chunk_shape, _DTYPES[meta.dtype])
     if nbytes != slot.nbytes:
@@ -932,19 +1030,19 @@ class _LoadSession(_Session, StorageLoadSession):
         self.state = "finished"
 
 
-def _slot_box(index, pos, slot):
+def _slot_box(named, pos, slot):
     slot_box = getattr(slot, "box", None)
     if slot_box is not None:
         _, lo, hi = slot_box
         return lo, hi
-    box = owned_box(index.named[pos.tensor_id], "storage", pos.rank)
+    box = owned_box(named, "storage", pos.rank)
     if box is None:
         raise ValueError("DCP slot is outside its storage mesh")
     return box
 
 
 def _find_offset(root, index, pos, path, slot, handle=None):
-    lo, hi = _slot_box(index, pos, slot)
+    lo, hi = _slot_box(index.named[pos.tensor_id], pos, slot)
     scalar = pos.tensor_id in index.scalars
     offsets = () if scalar else tuple(lo)
     sizes = () if scalar else tuple(right - left for left, right in zip(lo, hi))
@@ -995,18 +1093,8 @@ def _prepare_file_offsets(root, index, path, items):
 
 
 def _run_prepare_files(root, index, by_path):
-    items = list(by_path.items())
-    if len(items) <= 1 or _record_payload is not _DEFAULT_RECORD_PAYLOAD:
-        return [
-            _prepare_file_offsets(root, index, path, slots) for path, slots in items
-        ]
-    workers = min(4, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [
-            pool.submit(_prepare_file_offsets, root, index, path, slots)
-            for path, slots in items
-        ]
-        return [fut.result() for fut in futs]
+    for path, slots in by_path.items():
+        yield _prepare_file_offsets(root, index, path, slots)
 
 
 def _record_payload_from_handle(handle, record, expected, tensor_id):

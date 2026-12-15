@@ -442,9 +442,10 @@ def build_layout(
     """``file_of_cell(t, w, named_d_tensor) -> path`` assigns each non-empty
     cell to one file. Empty cells get no entry."""
     ids = tensor_ids_of(table)
+    partitions = {}
     groups: Dict[str, List[Tuple[int, int]]] = {}
     for t, nd in enumerate(table.named_d_tensors):
-        columns = nonempty_columns(nd)
+        columns = nonempty_columns(nd, partitions)
         outside = [rank for rank in columns if not 0 <= rank < world_size]
         if outside:
             raise invalid(

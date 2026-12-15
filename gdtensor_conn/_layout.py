@@ -99,10 +99,11 @@ def _file_payload(layout, pos, files, paths, by_identity):
 
 def build_payload_index(table, layout):
     geometry = []
+    partitions = {}
     for nd in table.named_d_tensors:
         meta = global_tensor_meta_of(nd)
         tensor_shape(meta)
-        geometry.append((nonempty_columns(nd), itemsize_of(meta)))
+        geometry.append((nonempty_columns(nd, partitions), itemsize_of(meta)))
     files, slots, by_identity = {}, {}, {}
     paths = _file_paths_by_list(layout)
     for order, (nd, (columns, itemsize)) in enumerate(

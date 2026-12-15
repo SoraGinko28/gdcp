@@ -200,3 +200,22 @@ def test_untracked_metadata_keeps_file_list_and_replans(side):
     assert prepared is None
     assert type(gio.rank_load(0, cview, sview, prepared=prepared)) is gb.Ok
     assert files and files == sorted({r[1] for r in trace.ranges if r[0] == "storage"})
+
+
+@pytest.mark.parametrize("change", ["order", "key", "identity"])
+def test_prepared_load_checks_dictionary_keys_and_order(change):
+    compute, storage, trace = _fixture()
+    _, prepared = gio.prepare_rank_load(0, compute, storage).value
+    assert prepared is not None
+    entries = storage.physical_layout.tensor_entries
+    first = next(iter(entries))
+    if change == "order":
+        entries[first] = entries.pop(first)
+    elif change == "key":
+        first.rank += 1
+    else:
+        entries[first] = replace(entries[first])
+    result = gio.rank_load(0, compute, storage, prepared=prepared)
+    assert type(result) is gb.Err
+    assert result.value.argument_name == "prepared_load"
+    assert not trace.ranges

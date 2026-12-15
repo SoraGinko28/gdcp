@@ -23,14 +23,7 @@ from types import SimpleNamespace
 from typing import TypeVar, Any, cast
 
 import torch
-
-# Public torch.distributed entry points honor wrapped process groups (for
-# example reloadable groups that unwrap themselves in patched collectives).
-from torch.distributed import (
-    all_gather_object,
-    get_process_group_ranks,
-    get_world_size,
-)
+from gdtensor_conn._torch_dist import dist
 from torch import Tensor, nn
 
 from gdtensor.builder import (
@@ -53,6 +46,7 @@ from ._megatron_optimizer import (
     ReplicatedMegatronOptimizerAccessor,
     StreamingMegatronOptimizerAccessor,
 )
+from .torch_access import ReplicaSnapshots, TorchAccessor
 from .access_checks import owned_digest, owned_digests_batched
 
 _DEFAULT_OWNED_DIGEST = owned_digest
@@ -252,7 +246,7 @@ def gather(ctx: RankContext, value: T) -> list[T]:
     )
     reports = [value] * ctx.world_size
     with device:
-        all_gather_object(reports, value, group=coordinator.group)
+        dist.all_gather_object(reports, value, group=coordinator.group)
     return reports
 
 
@@ -342,7 +336,9 @@ def _find_group(axis, sources, collections, mpu):
 
 
 def _group_members(group, global_rank):
-    members = (global_rank,) if group is None else tuple(get_process_group_ranks(group))
+    members = (
+        (global_rank,) if group is None else tuple(dist.get_process_group_ranks(group))
+    )
     if global_rank not in members:
         raise ValueError("Megatron process group excludes the current checkpoint rank")
     return members
@@ -374,7 +370,7 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
             ),
             "pos_embd": ("pos_embd_size",),
         }[axis]
-        if any(get_world_size(g) > 1 for g in all_groups) or any(
+        if any(dist.get_world_size(g) > 1 for g in all_groups) or any(
             (getattr(obj, attr, None) or 1) > 1
             for source in sources
             for obj in (source, getattr(source, "config", None))
@@ -417,7 +413,9 @@ def _topology(ctx: RankContext, chunks, optimizer: Any) -> Topology:
     )
     if dp_cp is None and mpu is not None:
         dp_cp = mpu.get_data_parallel_group(with_context_parallel=True)
-    if dp_cp is None and (groups["cp"] is None or get_world_size(groups["cp"]) == 1):
+    if dp_cp is None and (
+        groups["cp"] is None or dist.get_world_size(groups["cp"]) == 1
+    ):
         dp_cp = groups["dp"]
     if dp_cp is None:
         dp_cp = getattr(optimizer, "data_parallel_group", None)
@@ -1993,7 +1991,62 @@ def _component_replicas(component):
             yield component, key, owner_key, request.tensors[key]
 
 
-def _verify_replicas(components, ctx: RankContext, name: str):
+def _snapshot_candidate(component, tensor):
+    return (
+        type(component.accessor) is TorchAccessor
+        and component.source_accessor is component.accessor
+        and tensor.device.type == "cuda"
+    )
+
+
+class _ModelReplicaGate:
+    def __init__(self, component, candidates, ctx):
+        self.component, self.candidates, self.ctx = component, candidates, ctx
+        self.snapshots = ReplicaSnapshots(
+            {key: owner[1] for _, key, owner, _ in candidates}
+        )
+        component.accessor.replica_snapshots = self.snapshots
+        self.checked = False
+        self.error = None
+
+    def _report(self):
+        self.component.accessor.finish()
+        self.snapshots.release()
+        for _, key, _, tensor in self.candidates:
+            self.snapshots.capture_missing(key, tensor)
+        self.snapshots.queue.drain()
+        return {
+            owner: (tuple(tensor.shape), tensor.dtype, self.snapshots.digests[key])
+            for _, key, owner, tensor in self.candidates
+        }
+
+    def verify(self):
+        # Both commit and abort enter this collective before the storage
+        # session's first vote. Keep the original exception across Result APIs.
+        if self.checked:
+            self._raise_saved_error()
+            return
+        self.checked = True
+        try:
+            local = runtime._collective(
+                self.ctx, self._report, label="Megatron replica digest"
+            )
+            counts = _compare_replica_reports(gather(self.ctx, local), "model")
+            _check_accessor_replica_counts(self.component, counts)
+        except BaseException as exc:
+            self.error = exc
+            raise
+
+    def _raise_saved_error(self):
+        if self.error is not None:
+            raise self.error
+
+    def close(self):
+        self.component.accessor.replica_snapshots = None
+        self.snapshots.close()
+
+
+def _verify_replicas(components, ctx: RankContext, name: str, *, fuse=False):
     if ctx.world_size == 1:
         return
     optimizer_component = None
@@ -2022,6 +2075,20 @@ def _verify_replicas(components, ctx: RankContext, name: str):
     if ctx.coordinator is not None and ctx.coordinator.vote(not candidates):
         return
 
+    if fuse and ctx.coordinator is not None:
+        component = next((c for c in components if c.name == name), None)
+        eligible = (
+            component is not None
+            and type(component.accessor) is TorchAccessor
+            and all(_snapshot_candidate(c, tensor) for c, _, _, tensor in candidates)
+        )
+        if ctx.coordinator.vote(eligible):
+            return runtime._collective(
+                ctx,
+                lambda: _ModelReplicaGate(component, candidates, ctx),
+                label="Megatron replica snapshots",
+            )
+
     def report():
         if owned_digest is _DEFAULT_OWNED_DIGEST and len(candidates) > 1:
             digests = owned_digests_batched(
@@ -2044,14 +2111,19 @@ def _verify_replicas(components, ctx: RankContext, name: str):
     reports = gather(
         ctx, runtime._collective(ctx, report, label="Megatron replica digest")
     )
+    counts = _compare_replica_reports(reports, name)
+    if optimizer_component is not None:
+        _check_accessor_replica_counts(optimizer_component, counts)
+
+
+def _compare_replica_reports(reports, name):
     first = {}
     counts = Counter()
     for ownership, value in chain.from_iterable(record.items() for record in reports):
         counts[ownership] += 1
         if first.setdefault(ownership, value) != value:
             raise ValueError(f"Megatron {name} replica differs for {ownership[0]}")
-    if optimizer_component is not None:
-        _check_accessor_replica_counts(optimizer_component, counts)
+    return counts
 
 
 def _check_accessor_replica_counts(component, counts):
@@ -2063,7 +2135,7 @@ def _check_accessor_replica_counts(component, counts):
     for (key, nbytes, _), count in counts.items():
         if count != factors[key]:
             raise ValueError(
-                f"Megatron optimizer replica participant count differs for {key}"
+                f"Megatron {component.name} replica participant count differs for {key}"
             )
         covered[key] += nbytes
     for named in component.table.named_d_tensors:
@@ -2071,7 +2143,7 @@ def _check_accessor_replica_counts(component, counts):
         meta = named.d_tensor.global_tensor_meta
         if factors[key] > 1 and covered[key] != prod(meta.global_shape) * meta.itemsize:
             raise ValueError(
-                f"Megatron optimizer replica participant count differs for {key}"
+                f"Megatron {component.name} replica participant count differs for {key}"
             )
 
 
@@ -2175,6 +2247,18 @@ def _vocab_model_transfers(key, spec, stages, topology, cells, loading):
         yield from optim._vocab_transfers(key, physical, canonical, loading=loading)
 
 
+def _vocab_peer_transfers(transfers, rank, width, source, target):
+    # Iterate inside prepare_round's collective error boundary. Intersections
+    # are whole rows, so even strided local copies need no index tensors.
+    for item in transfers:
+        if item.sender != item.receiver:
+            yield item
+        elif item.sender == rank:
+            count = item.count // width
+            src = source.narrow(0, item.input_offset // width, count)
+            target.narrow(0, item.output_offset // width, count).copy_(src)
+
+
 def _exchange_one_vocab_key(
     ctx, transport, key, spec, key_owners, topology, cells, source, target, loading
 ):
@@ -2193,12 +2277,12 @@ def _exchange_one_vocab_key(
             )
         return
     limit = max(1, optim._WINDOW_BUDGET // spec.dtype.itemsize)
-    batches = iter(
-        optim._batches(
-            _vocab_model_transfers(key, spec, key_owners, topology, cells, loading),
-            limit,
-        )
+
+    transfers = _vocab_model_transfers(key, spec, key_owners, topology, cells, loading)
+    peers = _vocab_peer_transfers(
+        transfers, transport.rank, prod(spec.shape[1:]), source, target
     )
+    batches = optim._batches(peers, limit)
 
     def consume(item, payload):
         assert target is not None
@@ -2804,6 +2888,7 @@ def save_checkpoint(
             _prepare_save_state, unpadded_vocab_size=unpadded_vocab_size
         ),
         verify_model_replicas=partial(_verify_replicas, name="model"),
+        prepare_model_snapshots=partial(_verify_replicas, name="model", fuse=True),
         verify_optimizer_replicas=lambda state, ctx: _verify_replicas(
             state.components, ctx, "optimizer"
         ),
@@ -2843,7 +2928,7 @@ def _hf_optimizer_summary(selected, objects, opt_tensors):
     }
 
 
-def _load_agreement_digest(selected, dispatch, state, adapter):
+def _load_agreement_digest(selected, dispatch, state, adapter, snapshot):
     want_optimizer = any(c.name == "optimizer" for c in state.components)
     if dispatch == "hf":
         objects, opt_tensors = runtime.hf._load_objects(selected, {"model"})
@@ -2854,12 +2939,11 @@ def _load_agreement_digest(selected, dispatch, state, adapter):
             else None
         )
     else:
-        rebuilt: dict[str, Any] | None = {"optimizer": None} if want_optimizer else None
-        manifest = runtime.desc.read_manifest(selected, _rebuilt_components=rebuilt)
+        manifest, rebuilt = snapshot.read()
         model_objects = manifest.component_objects.get("model", {})
         if _TE_EXTRA in model_objects:
             state.components[0].objects[_TE_EXTRA] = None
-        opt_pair = rebuilt["optimizer"] if rebuilt is not None else None
+        opt_pair = rebuilt.get("optimizer")
         opt_summary = (
             _manifest_optimizer_summary(manifest, opt_pair[0])
             if opt_pair is not None
@@ -2872,7 +2956,7 @@ def _load_agreement_digest(selected, dispatch, state, adapter):
 
 
 def _dispatch_load(
-    selected, options, state, ctx, preflight, validate_groups, common_only
+    selected, options, state, ctx, preflight, validate_groups, common_only, snapshot
 ):
     if options["dispatch"] == "hf":
         return runtime.hf._load_agreed(
@@ -2893,6 +2977,7 @@ def _dispatch_load(
         state,
         ctx,
         backend=backend,
+        manifest=snapshot,
         preflight=preflight,
         validate_groups=validate_groups,
         optional_rank_state=common_only,
@@ -2924,6 +3009,15 @@ def _run_megatron_load(
             )
         return adapter.prepare_rank_state
 
+    snapshot = None
+
+    def manifest_format(selected):
+        nonlocal snapshot
+        snapshot = runtime.desc._ManifestSnapshot(
+            selected, runtime.core._component_names(state)
+        )
+        return snapshot.format
+
     def load_options(local):
         options = runtime._load_agreement_options(
             local,
@@ -2933,12 +3027,13 @@ def _run_megatron_load(
             common_only,
             data_accessor is not None,
             allow_native_formats=False,
+            manifest_format=manifest_format,
         )
         if not state.components:
             return options
         selected = local / options.get("generation", "")
         schedule_digest = _load_agreement_digest(
-            selected, options["dispatch"], state, adapter
+            selected, options["dispatch"], state, adapter, snapshot
         )
         if schedule_digest is not None:
             options["megatron_optimizer_schedule"] = schedule_digest
@@ -2958,7 +3053,14 @@ def _run_megatron_load(
         )
         selected = local / options.get("generation", "")
         result = _dispatch_load(
-            selected, options, state, ctx, preflight, validate_groups, common_only
+            selected,
+            options,
+            state,
+            ctx,
+            preflight,
+            validate_groups,
+            common_only,
+            snapshot,
         )
     runtime._unwrap(result)
     collective_fn(ctx, lambda: finish_fn(state))

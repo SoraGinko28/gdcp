@@ -196,7 +196,7 @@ def _restore(
     if initialize or equivalent:
         _initialize_destination(target, optimizer, equivalent=equivalent)
     with patch.object(
-        optimizer_state, "new_group", wraps=optimizer_state.new_group
+        optimizer_state.dist, "new_group", wraps=optimizer_state.dist.new_group
     ) as create:
         FSDP2Checkpointer.load(
             path, {"model": target, "optimizer": optimizer}, process_group=group

@@ -16,7 +16,7 @@ from gdtensor.builder import (
     ReshapedMesh,
     SlicedMesh,
 )
-from gdtensor.builder import Partial, Shard, StridedShard
+from gdtensor.builder import Partial, Replicate, Shard, StridedShard
 from ._runs import axis_runs_of, axis_runs_to_intervals
 from ._result import invalid
 
@@ -247,10 +247,25 @@ def box_linear_bounds(box):
     return first, last + 1
 
 
-def nonempty_columns(nd):
+def nonempty_columns(nd, cache=None):
     naive = naive_of(nd)
     shape = tensor_shape(naive.global_tensor_meta)
     cells = _mesh(naive.mesh)
+    # Resolve every live mesh. Only reuse rectangular partitions during one
+    # layout/index build, including the resolved rank order in the key.
+    if cache is None or not all(
+        type(p) is Replicate or (type(p) is Shard and type(p.axis) is int)
+        for p in naive.placements
+    ):
+        return _columns(naive, shape, cells)
+    axes = tuple(p.axis if type(p) is Shard else None for p in naive.placements)
+    key = shape, axes, cells.shape, cells.tobytes()
+    if key not in cache:
+        cache[key] = _columns(naive, shape, cells)
+    return cache[key]
+
+
+def _columns(naive, shape, cells):
     strided = any(type(p) is StridedShard for p in naive.placements)
     positions = {}
     for index, value in enumerate(cells.flat):

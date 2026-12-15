@@ -321,6 +321,77 @@ def optimizer(model, initialized, lr, *, alias_fp32=True):
     )
 
 
+def _mixed_state(groups, offset):
+    tp = get_world_size(groups.tp)
+    tensor = tp_local(values((13, 24), offset), 1, 1, tp, get_rank(groups.tp))
+    weight = nn.Parameter(tensor.bfloat16())
+    setattr(weight, "tensor_model_parallel", True)
+    setattr(weight, "partition_dim", 1)
+    module = nn.Module()
+    module.register_parameter("weight", weight)
+    child = DistributedOptimizer([([weight], {})], groups.dp, initialized=True, lr=0.01)
+    return {"model": DDP(module, groups), "optimizer": child}
+
+
+def _mixed_bytes(state):
+    parameter = state["model"].module.weight
+    tensors = state["optimizer"]._get_main_param_and_optimizer_states(parameter)
+    return {
+        key: t.detach().reshape(-1).view(torch.uint8).numpy().tobytes()
+        for key, t in dict(tensors, model=parameter).items()
+    }
+
+
+def _mixed_load(path, groups):
+    state = _mixed_state(groups, 32)
+    for slots in state["optimizer"].optimizer.state.values():
+        slots["step"].zero_()
+    MegatronCheckpointer.load(path, state)
+    assert _mixed_bytes(state) == _mixed_bytes(_mixed_state(groups, 0))
+    return state
+
+
+def _save_legacy_mixed(path, source):
+    from gdcp import policy
+    from gdtensor.builder import Shard
+
+    # Reproduce the pre-grid policy for the optimizer, keeping model columns.
+    original = policy._storage_geometry
+
+    def legacy(tensor, world_size, **kwargs):
+        if tensor.placements == [Shard(1), Shard(0)]:
+            return [Shard(0)], None
+        return original(tensor, world_size, **kwargs)
+
+    with patch.object(policy, "_storage_geometry", legacy):
+        MegatronCheckpointer.save(path, source, checkpoint_format="dcp")
+
+
+def run_mixed_geometry(root, mode):
+    if mode == "mixed-save":
+        tp4, tp8 = parallel_groups(4), parallel_groups(8)
+        source = _mixed_state(tp4, 0)
+        for fmt in FORMATS:
+            MegatronCheckpointer.save(root / fmt, source, checkpoint_format=fmt)
+            _mixed_load(root / fmt, tp8)
+        _save_legacy_mixed(root / "legacy", source)
+        _mixed_load(root / "legacy", tp4)
+        _mixed_load(root / "legacy", tp8)
+        MegatronCheckpointer.save(
+            root / "tp8", _mixed_state(tp8, 0), checkpoint_format="dcp"
+        )
+        _mixed_load(root / "tp8", tp4)
+    elif mode == "mixed-shrink":
+        tp2 = parallel_groups(2)
+        for name in (*FORMATS, "legacy"):
+            _mixed_load(root / name, tp2)
+        state = _mixed_load(root / "tp8", tp2)
+        MegatronCheckpointer.save(root / "tp2", state, checkpoint_format="dcp")
+    else:
+        for tp in (4, 8):
+            _mixed_load(root / "tp2", parallel_groups(tp))
+
+
 def run_matrix(root, groups):
     for fmt, initialized in product(("safetensors", "dcp", "hf"), (True, False)):
         path = root / f"{fmt}-{initialized}"
@@ -831,7 +902,9 @@ def run_meta(root, groups):
             )
         factory, requests = _meta_provider(reference)
         with patch.object(
-            adapter, "all_to_all_single", side_effect=AssertionError("meta exchange")
+            adapter.dist,
+            "all_to_all_single",
+            side_effect=AssertionError("meta exchange"),
         ):
             MegatronCheckpointer.save(
                 path, state, checkpoint_format=fmt, data_accessor=factory
@@ -974,9 +1047,16 @@ def run_streaming(root, groups):
     original_arm = stream._gdcp_arm
     original_drain = stream._gdcp_drain
     original_group = hf._group_storage_rows
+    original_packed = adapter._exchange_packed
     completed = []
 
+    def exchange_packed(transport, packed):
+        send_sizes, receive_sizes = packed[3:5]
+        assert send_sizes[transport.rank] == receive_sizes[transport.rank] == 0
+        original_packed(transport, packed)
+
     def arm(self):
+        assert self._host is None
         assert self._send is None and self._receive is None and self._canonical is None
         original_arm(self)
 
@@ -1013,6 +1093,7 @@ def run_streaming(root, groups):
     def drain(self):
         armed = self._state is adapter._StreamState.ARMED
         original_drain(self)
+        assert self._host is None
         assert self._send is None and self._receive is None and self._canonical is None
         assert self._legacy is None
         if armed:
@@ -1032,6 +1113,7 @@ def run_streaming(root, groups):
         patch.object(adapter, "_WINDOW_BUDGET", 64),
         patch.object(stream, "_gdcp_arm", arm),
         patch.object(stream, "_exchange", exchange),
+        patch.object(adapter, "_exchange_packed", exchange_packed),
         patch.object(stream, "_gdcp_drain", drain),
         patch.object(hf, "_group_storage_rows", group_rows),
     ):
@@ -1101,8 +1183,10 @@ def _storage_fault(root, path, fmt, groups, *, loading, ranged):
         file = self.index.files[file_path]
         index = bisect_right(file.starts, start) - 1
         key = file.slots[index].pos.tensor_id
-        selected = (
-            get_rank() == 0 and key.removeprefix("optimizer.") == "state.row.main_param"
+        # Fault after one successful optimizer transfer even when an entire
+        # column shard now fits into a single tile.
+        selected = get_rank() == 0 and key.removeprefix("optimizer.").startswith(
+            "state."
         )
         hits += int(selected)
         if selected and hits == fire_at:
@@ -2548,7 +2632,7 @@ def _phase5_faults(root, overlapping, equal, mixed):
     for fmt in ("safetensors", "hf"):
         _phase5_zero_callback_fault(root, mixed, stream, fmt)
 
-    original_call = hf._CombinedAccessor._call
+    original_activate = hf._CombinedAccessor._activate
     original_rows = hf._group_storage_rows
 
     def interleave_components(combined, table):
@@ -2569,20 +2653,18 @@ def _phase5_faults(root, overlapping, equal, mixed):
 
     fired = False
 
-    def fail_while_paused(self, method, rng, callback):
+    def fail_while_paused(self, accessor):
         nonlocal fired
-        pausing = isinstance(self._active, stream) and not isinstance(
-            self.routes[rng.global_tensor_id][0], stream
-        )
+        pausing = isinstance(self._active, stream) and not isinstance(accessor, stream)
         if get_rank() == 0 and pausing:
             self._pause_active()
             fired = True
             raise OSError("injected Phase 5 paused model I/O")
-        return original_call(self, method, rng, callback)
+        return original_activate(self, accessor)
 
     with (
         patch.object(hf, "_group_storage_rows", interleave_components),
-        patch.object(hf._CombinedAccessor, "_call", fail_while_paused),
+        patch.object(hf._CombinedAccessor, "_activate", fail_while_paused),
         pytest.raises(RuntimeError, match="paused model I/O|another rank"),
     ):
         MegatronCheckpointer.save(
@@ -5560,6 +5642,102 @@ def run_real_moe(
             teardown()
 
 
+def run_replica_snapshots(root):
+    from gdcp.adapters import megatron, torch_access
+
+    snapshots = torch_access
+    from gdcp.adapters.dcp import _SaveSession
+
+    model = DDP(nn.Linear(4, 4, bias=False), parallel_groups(1))
+    weight = model.module.weight.detach()
+    weight.fill_(1)
+    state = {"model": model}
+
+    # Model a D2H boundary on CPU by forcing a private host copy for each
+    # legacy digest and stage request, then for each fused snapshot request.
+    def legacy_host(tensor, mode, pinned):
+        assert mode == "read"
+        return tensor.clone()
+
+    baseline = root / "baseline"
+    with (
+        patch.object(megatron, "_snapshot_candidate", return_value=False),
+        patch.object(
+            torch_access.TorchAccessor,
+            "_host_view",
+            autospec=True,
+            side_effect=lambda acc, key, size: memoryview(
+                acc.tensors[key].detach().clone().numpy()
+            ),
+        ) as digest,
+        patch.object(torch_access, "_stage_host", side_effect=legacy_host) as stage,
+    ):
+        MegatronCheckpointer.save(baseline, state, checkpoint_format="dcp")
+    assert digest.call_count == 1
+    writers = [-1] * get_world_size()
+    all_gather_object(writers, stage.call_count)
+    assert sorted(writers) == [0, 1]
+    with patch.object(megatron, "_snapshot_candidate", return_value=True):
+        _roundtrip_snapshots(root, state, weight, snapshots)
+        if get_rank() == 1:
+            weight.view(torch.uint8)[0, 0] ^= 1
+        _check_snapshot_rejection(root, state, _SaveSession)
+        if get_rank() == 1:
+            weight.view(torch.uint8)[0, 0] ^= 1
+        _check_snapshot_hash_failure(root, state, snapshots)
+
+
+def _roundtrip_snapshots(root, state, weight, snapshots):
+    original = snapshots._host_copy
+
+    def snapshot_then_mutate(tensor):
+        host = original(tensor)
+        tensor.fill_(17)
+        return host
+
+    for fmt in FORMATS:
+        path = root / fmt
+        with patch.object(
+            snapshots, "_host_copy", side_effect=snapshot_then_mutate
+        ) as copy:
+            MegatronCheckpointer.save(path, state, checkpoint_format=fmt)
+        assert copy.call_count == 1
+        assert torch.all(weight == 17)
+        weight.zero_()
+        MegatronCheckpointer.load(path, state)
+        assert torch.all(weight == 1)
+
+
+def _check_snapshot_rejection(root, state, session):
+    for fmt in FORMATS:
+        path = root / ("diverged-" + fmt)
+        with (
+            patch.object(
+                session, "commit", side_effect=AssertionError("early commit")
+            ) as commit,
+            pytest.raises(
+                ValueError, match="Megatron model replica differs for weight"
+            ),
+        ):
+            MegatronCheckpointer.save(path, state, checkpoint_format=fmt)
+        commit.assert_not_called()
+        assert not path.exists()
+        assert not list(root.glob("*diverged*"))
+
+
+def _check_snapshot_hash_failure(root, state, snapshots):
+    path = root / "hash-failed"
+    fault = patch.object(
+        snapshots, "_hash", side_effect=ValueError("injected SHA failure")
+    )
+    with fault if get_rank() == 0 else nullcontext():
+        with pytest.raises(
+            (RuntimeError, ValueError), match="replica digest|injected SHA failure"
+        ):
+            MegatronCheckpointer.save(path, state, checkpoint_format="dcp")
+    assert not list(root.glob("*hash-failed*"))
+
+
 def _dispatch_nccl_mode(root, mode):
     if mode.startswith("te-"):
         run_real_moe(root, te_case=mode.removeprefix("te-"))
@@ -5593,7 +5771,7 @@ if __name__ == "__main__":
     )
     init_process_group(
         backend,
-        init_method=(root / "store").as_uri(),
+        init_method=(root / f"store-{sys.argv[2]}").as_uri(),
         rank=rank,
         world_size=world_size,
         timeout=timeout,
@@ -5601,6 +5779,8 @@ if __name__ == "__main__":
     try:
         if backend == "nccl":
             _dispatch_nccl_mode(root, sys.argv[2])
+        elif sys.argv[2].startswith("mixed-"):
+            run_mixed_geometry(root, sys.argv[2])
         elif sys.argv[2] == "phase4":
             run_phase4(root, timeout)
         elif sys.argv[2] == "streaming-faults":
@@ -5612,6 +5792,8 @@ if __name__ == "__main__":
         elif sys.argv[2] in ("meta", "streaming"):
             groups = {tp: parallel_groups(tp, timeout=timeout) for tp in (1, 2, 4)}
             (run_meta if sys.argv[2] == "meta" else run_streaming)(root, groups)
+        elif sys.argv[2] == "replica-snapshots":
+            run_replica_snapshots(root)
         elif world_size == 2:
             run_two_rank_regressions(root, parallel_groups(1))
         else:

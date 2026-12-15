@@ -26,7 +26,7 @@
 | 条件 | 报错位置 |
 |-|-|
 | `d` 不在支持列表中。支持：bool、uint8/16/32/64、int8/16/32/64、float16、bfloat16、float32、float64 | `_describe_tensor` |
-| `k ∉ {1, 2, 3}` | `_describe_tensor`、`policy._stored_tensor` |
+| FSDP2 的 DTensor 输入满足 `k ∉ {1, 2, 3}` | `fsdp2._describe_tensor` |
 | `M` 中有重复 rank，或含 `G` 以外的 rank | `_compute_mesh` |
 | 某个 `p_a` 不是 `Shard`、`Replicate`、`_StridedShard` 三者之一（如 `Partial`） | `_torch_placement`、`axis_runs_of` |
 | `Shard(e)` 或 `_StridedShard(e, ·)` 的 `e ∉ [0, m)`，或 `split_factor < 1` | `_torch_placement` |
@@ -91,12 +91,13 @@ PyTorch 在 `flatten`、`view`、`reshape`、`transpose`、`permute` 等操作�
 
 ## 5 存储视图 Σ
 
+`policy._stored_tensor` 接受具有非空 placements 的 `NaiveDTensor`，不限制 mesh 轴数。第 2.1 节的轴数限制由 FSDP2 适配器在转换输入时检查。
+
 对 `DTensorTable` 中第 `j` 个张量 `T_j`（`j` 从 0 开始，按表顺序）：
 
 - 若 `Φ(T_j)` 的所有分片方式都是 `Replicate()`：存储视图为 `[Replicate()]`，mesh 只含组内 rank `j mod N`。
-- 否则：存储视图为 `[Shard(0)]`，mesh 为 `ArrangedMesh(N)`。
-
-`Σ` 只依赖 `S`、`d`、`j`、`N` 以及“是否有分片轴”，与 `M` 的形状、rank 排列和具体分片方式无关。safetensors 和 DCP 格式按这个逻辑布局每个组内 rank 写一个文件；HF 格式使用同一逻辑布局，再按 `max_shard_size` 组织文件。
+- DCP 和 per-rank SafeTensors 遇到 `StridedShard` 时沿第 0 轴存储。对于普通 `Shard`，若涉及多个张量轴且分片 mesh 的各维大小之积为 `N`，则按原顺序保留各次切分（包括重复轴），使用按组内 rank 顺序排列的多维存储 mesh。其余情况使用一维存储 mesh，沿编号最大的分片轴切分。
+- HF 的分片张量始终沿第 0 轴组织，再按 `max_shard_size` 将完整张量分配到文件。
 
 同一个存档键出现在多个互不相交的参数子 mesh 上时，GDCP 先通过访问器的 `read_to_buffer` 读取持有区间，比对各子 mesh 对应位置的分片内容（SHA-256），一致后选定其中一个子 mesh 作为写入方（`_select_submesh_writers`）。
 

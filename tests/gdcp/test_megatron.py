@@ -110,7 +110,8 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
             unexpected()
 
     monkeypatch.setattr(adapter, "_WINDOW_BUDGET", 4)
-    monkeypatch.setattr(adapter, "all_to_all_single", unexpected)
+    monkeypatch.setattr(adapter.dist, "all_to_all_single", unexpected)
+    monkeypatch.setattr(adapter.dist, "all_gather", unexpected)
     tensors = {key: torch.zeros(2) for key in ("first", "last")}
     optimizer = SimpleNamespace(
         topology=SimpleNamespace(tp_rank=0, dp_cp_rank=0, dp_cp_size=1),
@@ -161,9 +162,14 @@ def test_megatron_streaming_accessor_lifecycle(monkeypatch, loading):
     with pytest.raises(RuntimeError, match="cannot reorder"):
         stream._gdcp_prepare_order(["last", "first"])
     assert type(access(first, callback)) is Ok
+    first_window = stream._canonical
+    assert first_window is not None
     assert type(access(last, callback)) is Ok
+    assert stream._canonical is not None
+    assert stream._canonical.data_ptr() == first_window.data_ptr()
     assert type(access(first, callback)) is Err
     stream._gdcp_drain()
+    assert stream._host is None
     stream.finish()
     stream._gdcp_abort()
     assert type(access(last, callback)) is Err
@@ -1162,7 +1168,7 @@ def test_agree_reports_allows_differing_tp_intervals_on_load():
                 [None],
                 ["AdamW"],
                 {"norm": "dense"},
-                {"dense": (None, "cpu")},
+                {"dense": (f"dp-{rank // 2}", "cpu")},
                 ["dense"],
             )
         )
@@ -1305,8 +1311,10 @@ def test_megatron_rejects_mismatched_vpp_chunk_groups(monkeypatch):
     group_a, group_b = object(), object()
     group_pp = object()
     ranks_map = {group_a: [0, 1], group_b: [1, 0], group_pp: [0, 2]}
-    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: ranks_map[g])
-    monkeypatch.setattr(megatron, "get_world_size", lambda g: len(ranks_map[g]))
+    monkeypatch.setattr(
+        megatron.dist, "get_process_group_ranks", lambda g: ranks_map[g]
+    )
+    monkeypatch.setattr(megatron.dist, "get_world_size", lambda g: len(ranks_map[g]))
 
     chunk0 = torch.nn.Linear(2, 2)
     chunk1 = torch.nn.Linear(2, 2)
@@ -1357,6 +1365,68 @@ def test_owned_digest_chunks_custom_accessor_reads(monkeypatch):
     assert digest_a != digest_b
 
 
+@pytest.mark.parametrize("value", [0x0B, 0x16])
+def test_owned_digest_rejects_missing_tile_result(value):
+    from gdcp.adapters.access_checks import owned_digest
+
+    class BrokenTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return None
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=BrokenTile(bytearray([value, value]), []),
+        data_request=SimpleNamespace(ownership={"k": [(0, 1), (1, 2)]}),
+    )
+    with pytest.raises(ValueError, match="not a Result"):
+        owned_digest(component, "k")
+
+
+@pytest.mark.parametrize("bad_payload", [False, 1])
+def test_owned_digest_rejects_non_none_ok_tile_result(bad_payload):
+    from gdcp.adapters.access_checks import owned_digest
+    from gdtensor.builder import Ok
+
+    class BadOkTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            return Ok(bad_payload)
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=BadOkTile(bytearray([0x0B, 0x0B]), []),
+        data_request=SimpleNamespace(ownership={"k": [(0, 1), (1, 2)]}),
+    )
+    with pytest.raises(ValueError, match="expected Ok\\(None\\)"):
+        owned_digest(component, "k")
+
+
+def test_owned_digest_passes_writable_memoryview_to_tile_accessor():
+    from hashlib import sha256
+    from gdcp.adapters.access_checks import owned_digest
+    from gdtensor.builder import Ok
+
+    payload = bytes(range(16))
+    seen_types = []
+
+    class MemoryviewOnlyTile(_ChunkedDigestAccessor):
+        def _read_strided_to_buffer(self, key, base, width, counts, strides, buffer):
+            seen_types.append(type(buffer))
+            mv = buffer.cast("B")
+            offsets = (base + idx * strides[0] for idx in range(counts[0]))
+            mv[:] = b"".join(payload[off : off + width] for off in offsets)
+            return Ok(None)
+
+    component = SimpleNamespace(
+        source_accessor=None,
+        accessor=MemoryviewOnlyTile(payload, []),
+        data_request=SimpleNamespace(
+            ownership={"k": [(0, 4), (4, 8), (8, 12), (12, 16)]}
+        ),
+    )
+    assert owned_digest(component, "k") == sha256(payload).digest()
+    assert seen_types == [memoryview]
+
+
 def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
     torch = pytest.importorskip("torch")
     from gdcp.adapters import _megatron_optimizer as adapter
@@ -1381,7 +1451,7 @@ def test_merged_optimizer_routed_replica_unequal_cuts_uses_canonical_check():
                 [None],
                 ["AdamW"],
                 {name: "dense"},
-                {"dense": (None, "cpu")},
+                {"dense": (f"dp-{rank // 2}", "cpu")},
                 ["dense"],
             )
         )
@@ -2533,8 +2603,8 @@ def _run_two_rank_schedule_load(
         gate.wait()
         return out
 
-    monkeypatch.setattr(megatron, "get_process_group_ranks", lambda g: [0, 1])
-    monkeypatch.setattr(megatron, "get_world_size", lambda g: 2)
+    monkeypatch.setattr(megatron.dist, "get_process_group_ranks", lambda g: [0, 1])
+    monkeypatch.setattr(megatron.dist, "get_world_size", lambda g: 2)
     monkeypatch.setattr(megatron, "gather", thread_gather)
     monkeypatch.setattr(
         _megatron_optimizer, "_gather_opt", thread_gather, raising=False
@@ -2641,11 +2711,563 @@ def test_core_save_failure_calls_only_gdcp_abort(monkeypatch):
             tensor_entries=[object()], container_format="safetensors"
         )
     )
-    monkeypatch.setattr(
-        core, "_rank_save", lambda ctx, c, s: Err(CheckFailedError("disk", "boom"))
-    )
+    failure = Err(CheckFailedError("disk", "boom"))
+    monkeypatch.setattr(core, "_rank_save", lambda ctx, c, s, verify: failure)
     monkeypatch.setattr(core, "_raise_io_interrupt", lambda s: None)
 
     result = core._save_one(agreement, compute, storage)
-    assert type(result) is Err
+    assert result is failure
     assert calls == ["_gdcp_abort"]
+
+
+def _intercept_group(dist, name, wrapped, group, seen, public):
+    original = getattr(dist, name)
+
+    def call(*args, **kwargs):
+        contains = any(x is wrapped for x in (*args, *kwargs.values()))
+        if contains and not public:
+            raise KeyError(wrapped)
+        if contains:
+            seen.add(name)
+            args = tuple(group if x is wrapped else x for x in args)
+            kwargs = {k: group if v is wrapped else v for k, v in kwargs.items()}
+        return original(*args, **kwargs)
+
+    return call
+
+
+def test_reloadable_process_group_roundtrip(tmp_path):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(_reloadable_roundtrip, args=(tmp_path,), nprocs=2)
+
+
+def _reloadable_roundtrip(rank, tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdtensor_conn._torch_dist import dist
+    from torch.distributed import HashStore, distributed_c10d as c10d
+    from tests.gdcp.megatron_worker import _native_state, parallel_groups
+    from gdcp.adapters import _megatron_optimizer, megatron  # import before patching
+
+    class ReloadableProcessGroup(dist.ProcessGroup):
+        def __init__(self, group):
+            super().__init__(
+                HashStore(), dist.get_rank(group), dist.get_world_size(group)
+            )
+            self.group = group
+
+        @property
+        def group_name(self):
+            raise RuntimeError("ProcessGroup name not set")
+
+    monkeypatch = pytest.MonkeyPatch()
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "store").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        group = dist.group.WORLD
+        assert group is not None
+        groups = parallel_groups(1)
+        source = _native_state(groups, wide=False)
+        target = _native_state(groups, offset=40, lr=0.2, wide=False)
+        wrapped = ReloadableProcessGroup(group)
+        seen = set()
+
+        for name in (
+            "get_process_group_ranks",
+            "get_rank",
+            "get_backend",
+            "get_world_size",
+            "all_gather_object",
+            "all_to_all_single",
+            "all_gather",
+            "all_reduce",
+            "barrier",
+        ):
+            private, public = (
+                _intercept_group(dist, name, wrapped, group, seen, public)
+                for public in (False, True)
+            )
+            monkeypatch.setattr(c10d, name, private)
+            monkeypatch.setattr(dist, name, public)
+        with pytest.raises(KeyError):
+            c10d.get_process_group_ranks(wrapped)
+        assert _megatron_optimizer._group_name(wrapped) == group.group_name
+        assert megatron.dist is dist
+        groups.dp = wrapped
+        for child in (
+            source["optimizer"].chained_optimizers
+            + target["optimizer"].chained_optimizers
+        ):
+            child.data_parallel_group = child.data_parallel_group_gloo = wrapped
+        MegatronCheckpointer.save(tmp_path / "ckpt", source, process_group=wrapped)
+        MegatronCheckpointer.load(tmp_path / "ckpt", target, process_group=wrapped)
+        assert {
+            "get_process_group_ranks",
+            "get_rank",
+            "get_world_size",
+            "get_backend",
+            "all_gather_object",
+            "all_gather",
+        } <= seen
+        torch.testing.assert_close(
+            target["model"].state_dict(), source["model"].state_dict(), rtol=0, atol=0
+        )
+        for a, b in zip(
+            source["optimizer"].chained_optimizers,
+            target["optimizer"].chained_optimizers,
+            strict=True,
+        ):
+            torch.testing.assert_close(
+                a.optimizer.state_dict(), b.optimizer.state_dict(), rtol=0, atol=0
+            )
+    finally:
+        monkeypatch.undo()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "anonymous", [False, True], ids=["none-and-world", "anonymous-subgroups"]
+)
+def test_optimizer_exchange_group_identity(tmp_path, anonymous):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(
+        _exchange_group_identity, args=(tmp_path, anonymous), nprocs=2
+    )
+
+
+def _exchange_group_identity(rank, tmp_path, anonymous):
+    from datetime import timedelta
+
+    torch = pytest.importorskip("torch")
+    dist = torch.distributed
+    timeout = timedelta(seconds=15)
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "store").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timeout,
+    )
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            _check_exchange_group(rank, tmp_path / "ckpt", dist, mp, anonymous, timeout)
+    finally:
+        dist.destroy_process_group()
+
+
+def _anonymous_exchange_group(rank, dist, mp, timeout):
+    subgroups = [dist.new_group([0, 1], timeout=timeout) for _ in range(2)]
+    assert subgroups[0].group_name != subgroups[1].group_name
+
+    class Anonymous(dist.ProcessGroup):
+        @property
+        def group_name(self):
+            raise RuntimeError("unnamed wrapper")
+
+    group, seen = Anonymous(rank, 2), set()
+    # Only public queries can see the hidden native group. A collective on
+    # the wrong group fails the test immediately instead of hanging Gloo.
+    for name in (
+        "get_backend",
+        "get_process_group_ranks",
+        "get_rank",
+        "get_world_size",
+        "all_reduce",
+        "all_to_all_single",
+        "all_gather",
+        "all_gather_object",
+        "barrier",
+    ):
+        mp.setattr(
+            dist,
+            name,
+            _intercept_group(
+                dist, name, group, subgroups[rank], seen, name.startswith("get_")
+            ),
+        )
+    return group, seen
+
+
+def _check_exchange_group(rank, path, dist, mp, anonymous, timeout):
+    import torch
+    from tests.gdcp.megatron_worker import _native_state, parallel_groups
+
+    groups = parallel_groups(1)
+    state = _native_state(groups, wide=False)
+    group, seen = (
+        _anonymous_exchange_group(rank, dist, mp, timeout)
+        if anonymous
+        else (None if rank == 0 else dist.group.WORLD, set())
+    )
+    for child in state["optimizer"].chained_optimizers:
+        child.data_parallel_group = child.data_parallel_group_gloo = group
+    if anonymous:
+        with pytest.raises(ValueError, match="identify.*exchange process group"):
+            MegatronCheckpointer.save(path, state)
+        assert {"get_backend", "get_process_group_ranks"} <= seen
+        assert not path.exists()
+        return
+    MegatronCheckpointer.save(path, state)
+    target = _native_state(groups, offset=40, lr=0.2, wide=False)
+    MegatronCheckpointer.load(path, target)
+    for a, b in zip(
+        state["optimizer"].chained_optimizers,
+        target["optimizer"].chained_optimizers,
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            a.optimizer.state_dict(), b.optimizer.state_dict(), rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("fmt", ["dcp", "safetensors", "hf"])
+def test_megatron_adam_singleton_stride_roundtrip(tmp_path, fmt):
+    torch = pytest.importorskip("torch")
+    model = torch.nn.Linear(1, 1, bias=False)
+    optimizer = torch.optim.Adam(model.parameters())
+    storage = torch.tensor([3.0, 5.0, 7.0])
+    moment = storage.as_strided((1, 1), (2, 2), 1)
+    optimizer.state[model.weight] = {
+        "step": torch.tensor(1.0),
+        "exp_avg": moment,
+        "exp_avg_sq": torch.full_like(moment, 9),
+    }
+    state = {"model": model, "optimizer": SimpleNamespace(optimizer=optimizer)}
+    MegatronCheckpointer.save(tmp_path, state, checkpoint_format=fmt)
+    moment.zero_()
+    MegatronCheckpointer.load(tmp_path, state)
+    assert optimizer.state[model.weight]["exp_avg"].data_ptr() == moment.data_ptr()
+    assert storage.tolist() == [3.0, 5.0, 7.0]
+
+
+def test_strict_model_replica_snapshots(tmp_path):
+    pytest.importorskip("torch")
+    _run_worker(tmp_path, "replica-snapshots", world_size=2, timeout=60)
+
+
+def test_large_replica_snapshot_streams_packed_noncontiguous_bytes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from gdcp.adapters import torch_access as snap
+
+    tensor = torch.arange(36, dtype=torch.float32).reshape(6, 6).T
+    expected = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+    monkeypatch.setattr(snap, "_MAX_SNAPSHOT_BYTES", 16)
+    snapshots = snap.ReplicaSnapshots({"x": len(expected)})
+    assert snapshots.capture("x", tensor, writer=True) is None
+    tensor.zero_()
+    assert snapshots.read(8, 16).numpy().tobytes() == expected[8:24]
+    snapshots.close()
+    assert snapshots.spool is None
+    assert snapshots.digests["x"] == sha256(expected).digest()
+
+
+def test_megatron_optimizer_shard_digest_handles_singleton_nonunit_stride():
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from gdcp.adapters._megatron_optimizer import _shard_digest
+
+    storage = torch.tensor([3.0, 5.0, 7.0], dtype=torch.float32)
+    moment = storage.as_strided((1, 1), (2, 2), 1)
+    expected = sha256(
+        torch.tensor([5.0], dtype=torch.float32).view(torch.uint8).numpy()
+    ).digest()
+    assert _shard_digest(moment) == expected
+
+
+def test_mixed_optimizer_native_and_elastic_load(tmp_path):
+    from hashlib import sha256
+
+    torch = pytest.importorskip("torch")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Mixed optimizer topology changes require Gloo")
+    from torch.distributed.checkpoint import FileSystemReader, load
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+    from safetensors.torch import load_file
+    from tests.gdcp.megatron_worker import values
+
+    _run_worker(tmp_path, "mixed-save", world_size=8)
+    _run_worker(tmp_path, "mixed-shrink", world_size=4)
+    _run_worker(tmp_path, "mixed-grow", world_size=8)
+    for name, rows, cols in (
+        ("legacy", 2, 24),
+        ("dcp", 7, 6),
+        ("tp2", 7, 12),
+        ("tp8", 13, 3),
+    ):
+        reader = FileSystemReader(tmp_path / name / "optimizer")
+        entry = reader.read_metadata().state_dict_metadata["state.weight.exp_avg"]
+        assert isinstance(entry, TensorStorageMetadata)
+        assert {(tuple(c.offsets), tuple(c.sizes)) for c in entry.chunks} == {
+            ((i, j), (min(rows, 13 - i), cols))
+            for i in range(0, 13, rows)
+            for j in range(0, 24, cols)
+        }
+    weight = values((13, 24), 0).bfloat16()
+    master = weight.float() + 0.03125
+    slots = {
+        "main_param": master,
+        "exp_avg": master + 1,
+        "exp_avg_sq": master + 2,
+        "max_exp_avg_sq": master + 3,
+    }
+    expected = {
+        "weight": weight,
+        **{"optimizer.state.weight." + k: v for k, v in slots.items()},
+    }
+    hf = load_file(str(next((tmp_path / "hf").glob("*.safetensors"))))
+    for name in ("legacy", "dcp", "tp2", "tp8"):
+        restored = {
+            key: torch.full_like(v, float("nan")) for key, v in expected.items()
+        }
+        load(
+            {"weight": restored["weight"]},
+            checkpoint_id=tmp_path / name / "model",
+            no_dist=True,
+        )
+        tensors = {k: restored["optimizer.state.weight." + k] for k in slots}
+        load(
+            {"state": {"weight": tensors}},
+            checkpoint_id=tmp_path / name / "optimizer",
+            no_dist=True,
+        )
+        for key, tensor in expected.items():
+            digest = sha256(tensor.view(torch.uint8).numpy()).digest()
+            assert sha256(restored[key].view(torch.uint8).numpy()).digest() == digest
+            assert sha256(hf[key].view(torch.uint8).numpy()).digest() == digest
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_vocab_exchanges_only_displaced_rows(monkeypatch, loading):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import megatron as adapter
+
+    # Padded rows [0, 4), [4, 8) become [0, 3), [3, 6).
+    # A non-contiguous physical tensor must support direct row copies too.
+    physical = torch.arange(8).reshape(2, 4).t()
+    canonical = physical[:3].clone().contiguous()
+    source, target = (canonical, physical) if loading else (physical, canonical)
+    expected = source[:3].clone()
+    target.fill_(-1)
+    batches = []
+
+    def exchange(transport, packed):
+        sends, receives = packed[3:5]
+        batches.append((sends, receives))
+        if loading:
+            packed[1].fill_(7)
+
+    monkeypatch.setattr(adapter.optim, "_exchange_packed", exchange)
+    topology = SimpleNamespace(tp_size=2, tp_rank=0, dp_cp_size=1)
+    spec = SimpleNamespace(shape=(6, 2), vocab_padded_rows=4, dtype=source.dtype)
+    transport = adapter.optim.Transport(None, torch.device("cpu"), 0, 2, None)
+    adapter._exchange_one_vocab_key(
+        SimpleNamespace(world_size=1, coordinator=None),
+        transport,
+        "embedding",
+        spec,
+        (0,),
+        topology,
+        {(0, 0, 0): 0, (0, 1, 0): 1},
+        source,
+        target,
+        loading,
+    )
+    assert torch.equal(target[:3], expected)
+    # int64 travels as bytes.
+    assert batches == [([0, 0], [0, 16]) if loading else ([0, 16], [0, 0])]
+
+
+@pytest.mark.parametrize("change", [None, "gdcp_manifest.json", "objects.json"])
+def test_load_reuses_only_unchanged_agreement_metadata(tmp_path, monkeypatch, change):
+    torch = pytest.importorskip("torch")
+    from gdcp import core, desc
+
+    source = torch.nn.Linear(4, 2)
+    target = torch.nn.Linear(4, 2)
+    before = target.weight.detach().clone()
+    MegatronCheckpointer.save(tmp_path, {"model": source}, checkpoint_format="dcp")
+    original = desc._manifest_header
+    calls = []
+
+    def read(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(desc, "_manifest_header", read)
+    if change:
+        agree = core._read_agreement
+
+        def modified(*args, **kwargs):
+            result = agree(*args, **kwargs)
+            path = tmp_path / change
+            path.write_bytes(path.read_bytes() + b" ")
+            return result
+
+        monkeypatch.setattr(core, "_read_agreement", modified)
+        with pytest.raises(RuntimeError, match="changed after"):
+            MegatronCheckpointer.load(tmp_path, {"model": target})
+        assert torch.equal(before, target.weight)
+    else:
+        MegatronCheckpointer.load(tmp_path, {"model": target})
+        assert torch.equal(source.weight, target.weight)
+    assert len(calls) == 1
+
+
+def test_replica_snapshots_bound_inflight_and_hash_private_bytes(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from hashlib import sha256
+    from threading import Barrier
+    from gdcp.adapters import torch_access as snap, access_checks
+
+    monkeypatch.setattr(access_checks, "_HASH_WORKERS", 2)
+    monkeypatch.setattr(snap, "_MAX_SNAPSHOT_BYTES", 16)
+    both = Barrier(2)
+
+    def digest(view):
+        both.wait(timeout=5)
+        return sha256(view).digest()
+
+    monkeypatch.setattr(snap, "_hash", digest)
+    snapshots = snap.ReplicaSnapshots(dict.fromkeys(range(6), 8))
+    for key in range(6):
+        data = torch.full((8,), key, dtype=torch.uint8)
+        snapshots.capture(key, data, writer=key % 2 == 0)
+        data.zero_()
+        snapshots.release()
+        assert snapshots.queue.pending_bytes <= 16
+        assert len(snapshots.queue.pending) <= 2
+    snapshots.close()
+    assert snapshots.digests == {i: sha256(bytes([i]) * 8).digest() for i in range(6)}
+
+
+def test_replica_snapshots_drain_after_first_failure(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gdcp.adapters import torch_access as snap
+
+    done = []
+
+    def fail(view):
+        done.append(view[0])
+        raise ValueError(f"failure {view[0]}")
+
+    monkeypatch.setattr(snap, "_hash", fail)
+    snapshots = snap.ReplicaSnapshots({0: 1, 1: 1})
+    for key in range(2):
+        snapshots.capture(key, torch.tensor([key], dtype=torch.uint8), writer=False)
+    with pytest.raises(ValueError, match="failure 0"):
+        snapshots.close()
+    assert sorted(done) == [0, 1]
+    assert not snapshots.queue.pending
+
+
+def test_manifest_snapshot_consumption(tmp_path):
+    torch = pytest.importorskip("torch")
+    from gdcp import desc
+
+    MegatronCheckpointer.save(
+        tmp_path, {"model": torch.nn.Linear(4, 2)}, checkpoint_format="dcp"
+    )
+    snapshot = desc._ManifestSnapshot(tmp_path, ["model"])
+    assert snapshot.format == "dcp"
+    before = snapshot.read()
+    assert snapshot.take(tmp_path) is before
+    assert not snapshot.sources
+    with pytest.raises(RuntimeError, match="consumed"):
+        snapshot.read()
+    with pytest.raises(RuntimeError, match="consumed"):
+        snapshot.take(tmp_path)
+
+
+def test_sparse_gather_and_all_to_all_threshold(tmp_path):
+    torch = pytest.importorskip("torch")
+    torch.multiprocessing.spawn(_tiny_exchange_worker, args=(tmp_path,), nprocs=3)
+
+
+def _tiny_exchange_worker(rank, root):
+    from itertools import product
+    import torch
+    from gdcp.adapters import _megatron_optimizer as opt
+
+    opt.dist.init_process_group(
+        "gloo", init_method=(root / "exchange").as_uri(), rank=rank, world_size=3
+    )
+    try:
+        transport = opt.Transport.build(None, torch.device("cpu"), rank, 3)
+        for dtype, gather in product((torch.int16, torch.float32), (True, False)):
+            _check_tiny_exchange(opt, transport, dtype, gather)
+        _check_tiny_abort(opt, transport, packing=True)
+        _check_tiny_abort(opt, transport, packing=False)
+    finally:
+        opt.dist.destroy_process_group()
+
+
+def _check_tiny_exchange(opt, transport, dtype, gather):
+    import torch
+    from unittest.mock import patch
+
+    batch = [
+        opt.Transfer("x", 0, 2, 1, 0, 3),
+        opt.Transfer("x", 1, 2, 0, 3, 1),
+        opt.Transfer("x", 0, 1, 0, 0, 1),
+    ]
+    src = (torch.arange(8, dtype=dtype) + 10 * transport.rank)[::2]
+    out = torch.full((8,), -1, dtype=dtype)[::2]
+
+    def read(item):
+        return src.narrow(0, item.input_offset, item.count)
+
+    def write(item, payload):
+        out.narrow(0, item.output_offset, item.count).copy_(payload)
+
+    budget = 4 * dtype.itemsize * 3
+    name = "all_gather" if gather else "all_to_all_single"
+    with (
+        patch.object(
+            opt, "_SMALL_EXCHANGE_GATHER_BUDGET", budget if gather else budget - 1
+        ),
+        patch.object(opt.dist, name, wraps=getattr(opt.dist, name)) as call,
+    ):
+        packed = opt._pack_exchange(
+            transport,
+            batch,
+            read,
+            torch.empty(4, dtype=dtype),
+            torch.empty(4, dtype=dtype),
+        )
+        opt._exchange_packed(transport, packed)
+        call.assert_called_once()
+        opt._unpack_exchange(packed, write)
+    assert out.tolist() == [[-1] * 4, [0, -1, -1, -1], [2, 4, 6, 10]][transport.rank]
+
+
+def _check_tiny_abort(opt, transport, *, packing):
+    import torch
+    from unittest.mock import patch
+    from gdcp.adapters import megatron
+
+    batch = [opt.Transfer("x", 0, 2, 0, 0, 1)]
+
+    def read(item):
+        if packing:
+            raise RuntimeError("injected packing fault")
+        return torch.ones(1)
+
+    def fail(item, payload):
+        raise RuntimeError("injected unpack fault")
+
+    def prepare(pending):
+        if pending is not None:
+            opt._unpack_exchange(pending, fail)
+            return None
+        return opt._pack_exchange(
+            transport, batch, read, torch.empty(1), torch.empty(1)
+        )
+
+    with (
+        patch.object(opt.dist, "all_gather", wraps=opt.dist.all_gather) as call,
+        pytest.raises(RuntimeError, match="injected|another rank"),
+    ):
+        megatron._run_vocab_exchange_loop(transport, transport, prepare)
+    assert call.call_count == (0 if packing else 1)
+    assert transport.coordinator.vote(True)

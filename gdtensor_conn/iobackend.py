@@ -11,7 +11,8 @@ import os
 import threading
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from itertools import repeat
 from math import prod
@@ -72,6 +73,24 @@ class _FdEntry:
     fd: int
     leases: int = 0
     pending_close: bool = False
+    end: int | None = None
+    sequential: bool = False
+
+    def observe(self, mode, span):
+        if mode != "r":
+            return
+        if self.leases:
+            span = None
+        # Advice affects the entire open file description. Require consecutive
+        # forward payload reads and withdraw the hint on random/shared access.
+        forward = span is not None and self.end is not None and span[0] >= self.end
+        self.end = None if span is None else span[1]
+        if forward == self.sequential:
+            return
+        with suppress(OSError, AttributeError):
+            name = "POSIX_FADV_SEQUENTIAL" if forward else "POSIX_FADV_NORMAL"
+            getattr(os, "posix_fadvise")(self.fd, 0, 0, getattr(os, name))
+            self.sequential = forward
 
 
 class FdPool:
@@ -82,10 +101,11 @@ class FdPool:
         self._fds: Dict[Tuple[int, str, str], _FdEntry] = {}
 
     @contextmanager
-    def lease(self, rank: int, path: str, mode: str):
+    def lease(self, rank: int, path: str, mode: str, *, span=None):
         key = (rank, path, mode)
         with self._lock:
             entry = self._get_unlocked(key)
+            entry.observe(mode, span)
             entry.leases += 1
         try:
             yield entry.fd
@@ -177,6 +197,7 @@ def _pread_all(fd, offset, size):
 
 
 _POSIX_PREAD_ALL = _pread_all
+_SPLIT_READ_BYTES = 2 * MiB
 _MAX_COALESCED_READ_SPAN = 32 << 20
 _MAX_COALESCED_READ_RATIO = 8
 
@@ -311,6 +332,8 @@ class FileIO:
     def __init__(self, tracer: Optional[IoTracer] = None) -> None:
         self.tracer = tracer or IoTracer()
         self.fds = FdPool()
+        self._reader = ThreadPoolExecutor(max_workers=1)
+        self._available = threading.Lock()
 
     def close_rank(self, rank: int, prefix: Optional[str] = None) -> None:
         self.fds.close_rank(rank, prefix)
@@ -387,10 +410,40 @@ class FileIO:
             return
         assert len(buffer) == width * prod(counts)
         width, counts, strides = _coalesced(width, counts, strides)
+        preadv = getattr(os, "preadv", None)
+        if (
+            not counts
+            and width >= _SPLIT_READ_BYTES
+            and preadv is not None
+            and _pread_all is _POSIX_PREAD_ALL
+            and self._available.acquire(False)
+        ):
+            self._split_read(preadv, rank, path, base, width, buffer)
+            return
         with self.fds.lease(rank, path, "r") as fd:
             _read_fd_tile(
                 self.tracer, fd, rank, path, base, width, counts, strides, buffer
             )
+
+    def _split_read(self, preadv, rank, path, base, width, buffer):
+        try:
+            _read_halves(self, preadv, rank, path, base, width, buffer)
+        finally:
+            self._available.release()
+
+
+def _read_halves(io, preadv, rank, path, base, width, buffer):
+    view = memoryview(buffer).cast("B")
+    mid = width // 2
+    with io.fds.lease(rank, path, "r", span=(base, base + width)) as fd:
+        tail = io._reader.submit(_preadv_into, preadv, fd, base + mid, view[mid:])
+        try:
+            head = _preadv_into(preadv, fd, base, view[:mid])
+        finally:
+            tail.exception()  # Drain without masking a caller-side error.
+        got = head + tail.result()
+        io.tracer._track(rank, "pread", path, base, got)
+        _check_read_size(path, base, width, got)
 
 
 _POSIX_PWRITE = FileIO.pwrite

@@ -128,3 +128,29 @@ def test_header_classifies_only_requested_file_and_distinguishes_whole_tensors()
         "whole": {"dtype": "U8", "shape": [5], "data_offsets": [0, 5]},
         "partial/slot0": {"dtype": "U8", "shape": [3], "data_offsets": [5, 8]},
     }
+
+
+def test_rectangular_cache_resolves_mesh_and_expires_after_each_build(monkeypatch):
+    rows = [
+        _named(str(i), (6, 8), (2,), [gb.Shard(axis)])
+        for i, axis in enumerate((0, 0, 1))
+    ]
+    rows.append(_named("subset", (6, 8), (2,), [gb.Shard(0)], [1]))
+    table = gb.DTensorTable(rows)
+    calls = []
+    original = _geometry._geometry_at
+
+    def count(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(_geometry, "_geometry_at", count)
+    layout = build_layout(table, 2, "safetensors", lambda t, w, nd: str(w))
+    assert len(calls) == 5
+    index = build_payload_index(table, layout)
+    assert len(calls) == 10
+    rows[1].d_tensor.global_tensor_meta.global_shape[0] = 10
+    changed = build_payload_index(table, layout)
+    pos = gb.TensorComponentPos("1", 0)
+    assert changed.slots[pos][1].nbytes != index.slots[pos][1].nbytes
+    assert len(calls) == 17

@@ -374,3 +374,63 @@ def test_hsdp_rank_zero_writes_two_logical_files_and_native_dcp_reads(tmp_path):
     )
     for name, value in restored.items():
         np.testing.assert_array_equal(value.numpy(), values[name])
+
+
+def _render_records(plan):
+    files = {name: bytearray(b"\xaa" * size) for name, size in plan.sizes.items()}
+    for name, pieces in plan.records.items():
+        for offset, data in pieces:
+            files[name][offset : offset + len(data)] = data
+    return files
+
+
+def test_cached_envelope_matches_fragmented_records_and_metadata(monkeypatch):
+    fixture = _fixture(3, 2)
+    dcp._envelope.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(dcp, "_coalesce_pieces", tuple, raising=False)
+        expected = dcp._plan(*fixture)
+    dcp._envelope.cache_clear()
+    monkeypatch.setattr(dcp, "owned_box", lambda *args: pytest.fail("recomputed box"))
+    actual = dcp._plan(*fixture)
+    assert actual.offsets == expected.offsets
+    assert actual.sizes == expected.sizes
+    assert _render_records(actual) == _render_records(expected)
+    assert dcp._metadata_bytes(actual.metadata) == dcp._metadata_bytes(
+        expected.metadata
+    )
+    assert sum(map(len, actual.records.values())) == 2 * len(actual.offsets)
+
+
+def test_envelope_preserves_overwrites_and_gaps():
+    pieces = [(3, b"abc"), (6, b"de"), (5, b"zz"), (10, b"f"), (0, b"h")]
+    assert dcp._coalesce_pieces(pieces) == (
+        (3, b"abcde"),
+        (5, b"zz"),
+        (10, b"f"),
+        (0, b"h"),
+    )
+
+
+def test_save_box_still_validates_dtype_size():
+    fixture = _fixture(1, 2)
+    slot = next(iter(fixture[-1].slots.values()))[1]
+    slot.itemsize *= 2
+    for rank in (0, 1):
+        with pytest.raises(ValueError, match="payload size mismatch"):
+            dcp._plan(*fixture, rank=rank)
+
+
+def test_coalesced_envelope_rejects_truncated_payload(tmp_path):
+    size, pieces, offset, nbytes = dcp._envelope((4,), torch.float32)
+    record = bytearray(size)
+    for start, data in pieces:
+        record[start : start + len(data)] = data
+    path = tmp_path / "broken.distcp"
+    path.write_bytes(record[: offset + nbytes - 1])
+    import zipfile
+
+    with path.open("rb") as handle, pytest.raises((zipfile.BadZipFile, ValueError)):
+        dcp._record_payload_from_handle(
+            handle, SimpleNamespace(offset=0, length=path.stat().st_size), nbytes, "x"
+        )
