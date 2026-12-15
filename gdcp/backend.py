@@ -2,8 +2,10 @@
 
 import json
 import struct
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, replace
 from functools import partial
+from operator import attrgetter
 
 from gdtensor import Result
 from gdtensor.builder import Err, GDTensorIOError, Ok, StorageDTensorsView
@@ -78,22 +80,30 @@ class _LocalSafeTensorsLoadSession(SafeTensorsLoadSession):
             header = json.loads(self.io.pread(self.rank, full, 8, length))
         except OSError as exc:
             raise io_error("read", str(exc), full) from None
-        # Whole-tensor headers address the first saved slot, even when this
-        # rank only reads a later slot of the same shared file.
-        first = {}
-        for slot in self.index.files[path].slots:
-            first.setdefault(slot.tensor_order, slot.contiguous_payload_offset)
+        file = self.index.files[path]
         slots = (
-            self.index.files[path].slots
+            file.slots
             if self._preflight_slots is None
             else self._preflight_slots.get(path, ())
         )
+        first = {}
         for slot in slots:
-            self.offsets[slot.pos] = (
-                8
-                + length
-                + _safetensors_slot_offset(self.table, slot, header, first, path, full)
+            # Whole-tensor keys address the first slot of a row, even when
+            # only a later slot was selected. File slots are in row order.
+            order = slot.tensor_order
+            if slot.pos.tensor_id in header and order not in first:
+                start = bisect_left(file.slots, order, key=attrgetter("tensor_order"))
+                first[order] = file.slots[start].contiguous_payload_offset
+            offset = _safetensors_slot_offset(
+                self.table, slot, header, first, path, full
             )
+            if offset + slot.nbytes > file.size:
+                raise io_error(
+                    "read",
+                    f"{path}: offset outside payload for {slot.pos.tensor_id}",
+                    full,
+                )
+            self.offsets[slot.pos] = 8 + length + offset
 
     def _finish_preflight(self, positions):
         self.offsets = {pos: self.offsets[pos] for pos in positions}

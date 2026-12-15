@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from functools import cache
 from hashlib import sha256
+from heapq import heapify, heapreplace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1111,14 +1112,17 @@ def _load_positions(compute, storage, session, rank, filenames):
     for named in compute.d_tensor_table.named_d_tensors:
         names.setdefault(named.global_tensor_id, named)
     axes_cache, iv_cache, positions = {}, {}, []
-    for pos, (path, slot) in index.slots.items():
-        if path not in needed:
+    for path in sorted(needed):
+        file = index.files.get(path)
+        if file is None:
             continue
-        named = names.get(pos.tensor_id)
-        if named is None:
-            raise ValueError(f"{pos.tensor_id}: saved slot has no target tensor")
-        if _tensor_slot_intersects(named, rank, slot, axes_cache, iv_cache):
-            positions.append(pos)
+        for slot in file.slots:
+            pos = slot.pos
+            named = names.get(pos.tensor_id)
+            if named is None:
+                raise ValueError(f"{pos.tensor_id}: saved slot has no target tensor")
+            if _tensor_slot_intersects(named, rank, slot, axes_cache, iv_cache):
+                positions.append(pos)
     return positions
 
 
@@ -1167,6 +1171,31 @@ def _slot_intersects(local, intervals):
     return False
 
 
+def _validation_files(files, world_size):
+    """Keep leaders where possible, balancing file counts to within one."""
+    groups = [[] for _ in range(world_size)]
+    base, extra = divmod(len(files), world_size)
+    pending = []
+    for path in sorted(files):
+        rank = files[path].leader.rank
+        if 0 <= rank < world_size:
+            count = len(groups[rank])
+            if count < base or (count == base and extra):
+                groups[rank].append(path)
+                if count == base:
+                    extra -= 1
+                continue
+        pending.append(path)
+    if pending:
+        loads = [(len(group), rank) for rank, group in enumerate(groups)]
+        heapify(loads)
+        for path in pending:
+            count, rank = loads[0]
+            groups[rank].append(path)
+            heapreplace(loads, (count + 1, rank))
+    return groups
+
+
 def _prepare_load_view(ctx, compute, storage, stack, root):
     filenames, prepared = _require(prepare_rank_load(ctx.rank, compute, storage))
     cache = _hdfs.cache_for(root)
@@ -1189,19 +1218,30 @@ def _prepare_load_view(ctx, compute, storage, stack, root):
         return Ok(session)
 
     stack.callback(close_unused)
+    entries = storage.physical_layout.tensor_entries
+    index = getattr(session, "index", None)
     local = (
-        list(storage.physical_layout.tensor_entries)
-        if cache is None and getattr(session, "index", None) is None
+        list(entries)
+        if cache is None and index is None
         else _load_positions(compute, storage, session, ctx.rank, filenames)
     )
-    # Preserve complete checkpoint admission on the coordinator. HDFS keeps
-    # its existing selective download boundary; all ranks validate their read
-    # sources before the enclosing collective admits any target writes.
-    positions = (
-        list(storage.physical_layout.tensor_entries)
-        if ctx.rank == 0 and cache is None
-        else local
-    )
+    # The enclosing vote admits all files before any rank writes. HDFS
+    # stays selective, and only local offsets survive the preflight.
+    if cache is not None or index is None:
+        positions = local
+    elif ctx.world_size == 1:
+        positions = list(entries)
+    else:
+        if len(index.slots) != len(entries):
+            raise ValueError("payload index does not cover the storage layout")
+        assigned = _validation_files(index.files, ctx.world_size)[ctx.rank]
+        seen = set(local)
+        positions = local + [
+            slot.pos
+            for path in assigned
+            for slot in index.files[path].slots
+            if slot.pos not in seen
+        ]
     getattr(session, "_prepare_offsets", lambda positions: None)(positions)
     for pos in positions:
         _require(session.get_file_offset(pos))

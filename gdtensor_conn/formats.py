@@ -100,6 +100,14 @@ def _storage_box(nd, rank):
     return box
 
 
+def _slot_shape(nd, slot):
+    if slot.box is None:
+        lo, hi = _storage_box(nd, slot.pos.rank)
+    else:
+        lo, hi = slot.box.lo, slot.box.hi
+    return [h - l for l, h in zip(lo, hi)]
+
+
 def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> bytes:
     fp = index.files[path]
     whole = _whole_tensors(table, fp.slots)
@@ -119,10 +127,9 @@ def safetensors_header(table: DTensorTable, index: PayloadIndex, path: str) -> b
                 "data_offsets": [begin, begin + nbytes_of(meta)],
             }
             continue
-        lo, hi = _storage_box(nd, s.pos.rank)
         header[f"{nd.global_tensor_id}/slot{s.pos.rank}"] = {
             "dtype": meta.dtype,
-            "shape": [h - l for l, h in zip(lo, hi)],
+            "shape": _slot_shape(nd, s),
             "data_offsets": [
                 s.contiguous_payload_offset,
                 s.contiguous_payload_offset + s.nbytes,
@@ -465,8 +472,7 @@ def _safetensors_slot_offset(table, slot, header, seen, path, full):
         begin = entry["data_offsets"][0] + slot.contiguous_payload_offset - first
     elif f"{tid}/slot{slot.pos.rank}" in header:
         entry = header[f"{tid}/slot{slot.pos.rank}"]
-        lo, hi = _storage_box(nd, slot.pos.rank)
-        expected_shape, expected_size = [h - l for l, h in zip(lo, hi)], slot.nbytes
+        expected_shape, expected_size = _slot_shape(nd, slot), slot.nbytes
         begin = entry["data_offsets"][0]
     else:
         raise not_found("tensor_id", tid, f"{path}: header lacks {tid}")
@@ -474,6 +480,9 @@ def _safetensors_slot_offset(table, slot, header, seen, path, full):
     if (
         entry.get("dtype") != meta.dtype
         or entry.get("shape") != expected_shape
+        or len(offsets) != 2
+        or type(offsets[0]) is not int
+        or type(offsets[1]) is not int
         or offsets[0] < 0
         or offsets[1] - offsets[0] != expected_size
     ):
