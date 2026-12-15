@@ -35,7 +35,7 @@ from gdtensor.builder import (
     Slice,
     SlicedMesh,
 )
-from gdtensor.tag import ConstantOne, WorldSize
+from gdtensor.tag import ConstantOne, TensorCount, WorldSize
 from gdtensor.builder import Replicate, Shard
 from ._geometry import naive_of, tensor_ids_of, nbytes_of, numel_of, nonempty_columns
 from ._result import invalid
@@ -303,6 +303,57 @@ def _stage_of(nd: NamedDTensor, p: ParallelConfig) -> int:
     return int(naive_of(nd).mesh.slices[0].start)
 
 
+def build_per_rank_layout(
+    table: DTensorTable,
+    world_size: int,
+    container_format: ContainerFormat,
+    file_of_rank,
+) -> PhysicalLayoutTable:
+    """Cover each rank's file with one rectangle from its first to last payload.
+
+    Empty cells inside the rectangle contribute no bytes and have no entries.
+    Starting at the first non-empty row preserves the file's geometric leader.
+    """
+    ids = tensor_ids_of(table)
+    partitions = {}
+    rows_by_rank: Dict[int, List[int]] = {}
+    for t, nd in enumerate(table.named_d_tensors):
+        for rank in nonempty_columns(nd, partitions):
+            if not 0 <= rank < world_size:
+                raise invalid(
+                    "world_size",
+                    f"{nd.global_tensor_id}: column {rank} outside world {world_size}",
+                )
+            rows_by_rank.setdefault(rank, []).append(t)
+
+    rank_by_path = {}
+    for rank in rows_by_rank:
+        path = file_of_rank(rank)
+        if path in rank_by_path:
+            raise invalid("file_paths", f"two ranks map to one path {path}")
+        rank_by_path[path] = rank
+
+    tensor_entries: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
+    file_paths: Dict[TensorComponentPos, str] = {}
+    labels_valid = all(isinstance(tid, str) and tid for tid in ids) and len(
+        set(ids)
+    ) == len(ids)
+    for path, rank in sorted(rank_by_path.items()):
+        rows = rows_by_rank[rank]
+        first_row, last_row = rows[0], rows[-1]
+        base = SlotOuterProductMesh(
+            ArrangedMesh(TensorCount(len(ids))), ArrangedMesh(WorldSize(world_size))
+        )
+        rect = SlicedMesh(base, [Slice(first_row, last_row + 1), Slice(rank, rank + 1)])
+        lst = DisjointStorageMeshList([rect], ids)
+        if not labels_valid:
+            leader_tensor_component_pos_of(lst)  # Preserve invalid label diagnostics.
+        file_paths[TensorComponentPos(ids[first_row], rank)] = path
+        for t in rows:
+            tensor_entries[TensorComponentPos(ids[t], rank)] = lst
+    return PhysicalLayoutTable(container_format, tensor_entries, file_paths)
+
+
 def layout_builder(
     kind: str,
     table: DTensorTable,
@@ -328,7 +379,9 @@ def layout_builder(
     elif kind == "single":
         fn = lambda t, w, nd: f"model.{ext}"  # noqa: E731
     elif kind == "per_rank":
-        fn = lambda t, w, nd: f"__{w}_0.{ext}"  # noqa: E731
+        return build_per_rank_layout(
+            table, p.world, fmt, lambda rank: f"__{rank}_0.{ext}"
+        )
     elif kind == "rank_multi":
         fn = lambda t, w, nd: f"__{w}_{t % 3}.{ext}"  # noqa: E731
     elif kind == "per_stage":

@@ -17,7 +17,7 @@ from gdtensor.builder import (
 )
 from gdtensor.tag import ConstantOne, WorldSize
 from gdtensor_conn._geometry import _mesh
-from gdtensor_conn.models import build_layout
+from gdtensor_conn.models import build_per_rank_layout
 
 
 def storage_mesh(world_size, ranks, *, shape=None):
@@ -99,10 +99,10 @@ def _storage_table(component, world_size, *, row_major=False):
 class PerRankPolicy:
     def plan(self, component, world_size):
         table = _storage_table(component, world_size)
-        layout = build_layout(
+        layout = build_per_rank_layout(
             table,
             world_size,
             "safetensors",
-            lambda order, rank, named: f"__{rank}_0.safetensors",
+            lambda rank: f"__{rank}_0.safetensors",
         )
         return table, layout

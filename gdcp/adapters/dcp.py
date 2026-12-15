@@ -59,7 +59,7 @@ from gdtensor_conn._layout import build_payload_index
 from gdtensor_conn._result import catch, invalid, io_error
 from gdtensor_conn.access import StorageDataAccessor, call_buffer_callback
 from gdtensor_conn.iobackend import FileIO
-from gdtensor_conn.models import build_layout
+from gdtensor_conn.models import build_layout, build_per_rank_layout
 
 from .. import _dcp_metadata, core, desc
 from ..backend import _collective_begin
@@ -376,8 +376,8 @@ class _Window:
 class DcpPolicy:
     def plan(self, component, world_size):
         table = _storage_table(component, world_size)
-        layout = build_layout(
-            table, world_size, "distcp", lambda order, rank, named: f"__{rank}_0.distcp"
+        layout = build_per_rank_layout(
+            table, world_size, "distcp", lambda rank: f"__{rank}_0.distcp"
         )
         return table, layout
 
