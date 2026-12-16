@@ -332,10 +332,7 @@ def _validate_component_objects(saved, name, table, layout):
 
 def _encode_object(value):
     if isinstance(value, dict):
-        # Tagged dictionaries are arrays of pairs. Order their scalar keys here,
-        # including mixed key types, without sorting every JSON schema node.
-        keys = sorted(value, key=lambda key: (type(key).__name__, key))
-        return {"dict": [[key, _encode_object(value[key])] for key in keys]}
+        return {"dict": [[key, _encode_object(item)] for key, item in value.items()]}
     if isinstance(value, tuple):
         return {"tuple": [_encode_object(item) for item in value]}
     if isinstance(value, list):

@@ -735,9 +735,6 @@ def load_checkpoint(
     def manifest_format(selected):
         nonlocal snapshot
         snapshot = desc._ManifestSnapshot(selected, core._component_names(state))
-        if not snapshot.has_storage_view:
-            description, _ = snapshot.read()
-            core._validate_payload_backend(description.manifest, backend)
         return snapshot.format
 
     with ExitStack() as stack:
