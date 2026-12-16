@@ -190,6 +190,11 @@ class DTensorTable(DTensorTableBuilderMixin):
 
 
 def tensor_ids_of(table: DTensorTable) -> List[str]:
+    from .._native import get_cpp
+
+    cpp = get_cpp()
+    if cpp is not None:
+        return cpp.tensor_ids_of(table.named_d_tensors)
     return [nd.global_tensor_id for nd in table.named_d_tensors]
 
 
@@ -237,6 +242,11 @@ def global_tensor_meta_of(named_d_tensor: NamedDTensor) -> GlobalTensorMeta:
 
 @catch
 def tensor_order_value_of(d_tensor_table: DTensorTable, tensor_id: str) -> int:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.table_order_of(d_tensor_table, tensor_id)
     for i, nd in enumerate(d_tensor_table.named_d_tensors):
         if nd.global_tensor_id == tensor_id:
             return i
@@ -262,7 +272,10 @@ class _TensorIndex:
     even on a table whose duplicate-id constraint has not yet run.
     """
 
-    def __init__(self, table: DTensorTable) -> None:
+    def __init__(self, table: DTensorTable, rows=None) -> None:
+        if rows is not None:
+            self.rows = rows
+            return
         self.rows = {}
         for row, nd in enumerate(table.named_d_tensors):
             self.rows.setdefault(nd.global_tensor_id, (row, nd))
@@ -286,11 +299,21 @@ EMPTY = np.zeros((0, 2), dtype=np.int64)
 
 
 def iv_total(iv: np.ndarray) -> int:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.iv_total(iv)
     return int((iv[:, 1] - iv[:, 0]).sum()) if iv.size else 0
 
 
 def iv_normalize(iv: np.ndarray) -> np.ndarray:
     """Sort, drop empties, merge adjacent / overlapping intervals."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.iv_normalize(iv)
     if iv.size == 0:
         return EMPTY
     iv = iv[iv[:, 1] > iv[:, 0]]
@@ -309,6 +332,11 @@ def iv_normalize(iv: np.ndarray) -> np.ndarray:
 
 def iv_intersect(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Intersection of two normalized interval lists (vectorized sweep)."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.iv_intersect(a, b)
     if a.size == 0 or b.size == 0:
         return EMPTY
     lo = np.searchsorted(b[:, 1], a[:, 0], side="right")
@@ -342,6 +370,11 @@ def _subtract_interval(start, end, b, index):
 
 
 def iv_subtract(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.iv_subtract(a, b)
     if a.size == 0 or b.size == 0:
         return a
     out = []
@@ -355,6 +388,11 @@ def iv_subtract(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def iv_prefix(iv: np.ndarray, points: np.ndarray) -> np.ndarray:
     """Local offset (in units of iv) of each global point; each point must lie in iv."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.iv_prefix(iv, points)
     lens = iv[:, 1] - iv[:, 0]
     cum = np.concatenate([[0], np.cumsum(lens)])
     k = np.searchsorted(iv[:, 0], points, side="right") - 1
@@ -367,6 +405,11 @@ def box_to_intervals(
     shape: Sequence[int], lo: Sequence[int], hi: Sequence[int]
 ) -> np.ndarray:
     """Flat row-major element intervals covered by box [lo, hi)."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.box_to_intervals(shape, lo, hi)
     shape = normalized_shape(shape)
     lo, hi = tuple(map(int, lo)), tuple(map(int, hi))
     nd = len(shape)
@@ -575,6 +618,13 @@ def resolve_mesh(nd: NamedDTensor, side: str) -> np.ndarray:
 
 
 def participants_of(nd: NamedDTensor, side: str) -> List[int]:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.participants_of(nd, side)
+        if res is not NotImplemented:
+            return res
     return sorted(int(x) for x in resolve_mesh(nd, side).ravel() if x >= 0)
 
 
@@ -603,6 +653,13 @@ def owned_intervals(nd: NamedDTensor, side: str, participant: int) -> np.ndarray
             naive.global_tensor_meta.global_shape,
             axis_runs_of(naive, cells.shape, coords),
         )
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.owned_geometry_or_intervals(nd, side, participant, True)
+        if res is not NotImplemented:
+            return res
     box = owned_box(nd, side, participant)
     if box is None:
         return EMPTY
@@ -642,6 +699,13 @@ def _ownership_at(naive, tensor_shape, mesh_shape, coords, strided) -> Ownership
 
 
 def owned_geometry(nd: NamedDTensor, side: str, participant: int) -> Optional[Box]:
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None and not has_strided(nd):
+        res = cpp.owned_geometry_or_intervals(nd, side, participant, False)
+        if res is not NotImplemented:
+            return res
     bounds = owned_box(nd, side, participant)
     if bounds is None:
         return None
@@ -682,6 +746,8 @@ def owned_boxes(
 
 def storage_columns(nd, cache):
     """Nonempty storage ownership and whether different slots can overlap."""
+    from ._native import bind_core_types
+
     naive = naive_of(nd)
     tensor_shape = normalized_shape(naive.global_tensor_meta.global_shape)
     # Mesh objects remain alive in the table for the duration of this build.
@@ -700,7 +766,13 @@ def storage_columns(nd, cache):
     axes = tuple(p.axis if type(p) is Shard else None for p in naive.placements)
     key = tensor_shape, axes, cells.shape, cells.tobytes()
     if key not in cache:
-        cache[key] = _storage_columns(naive, tensor_shape, cells)
+        cpp = bind_core_types()
+        result = cpp.storage_columns(nd) if cpp is not None else None
+        if result is None:
+            cache[key] = _storage_columns(naive, tensor_shape, cells)
+        else:
+            boxes, disjoint = result
+            cache[key] = {rank: Ownership(box) for rank, box in boxes.items()}, disjoint
     cache[template] = cache[key]
     return cache[key]
 
@@ -739,6 +811,13 @@ def is_designated_writer(
 ) -> bool:
     """Dedup rule for replicated compute dims: one coordinate per replicate dim
     writes, rotated by tensor order to balance writes across replicas."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if coordinates is None and cpp is not None and not has_strided(nd):
+        res = cpp.is_designated_writer(nd, rank, tensor_order)
+        if res is not NotImplemented:
+            return res
     naive = naive_of(nd)
     key = id(naive.mesh), rank
     if coordinates is not None and key in coordinates:

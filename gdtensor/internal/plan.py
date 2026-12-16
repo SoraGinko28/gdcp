@@ -43,6 +43,7 @@ from .dtensor import (
     named_of,
     nbytes_of,
     owned_boxes,
+    owned_geometry,
     owned_intervals,
     participants_of,
 )
@@ -283,14 +284,31 @@ def _covered_union(intervals, starts, ends, slots):
     )
 
 
+def _fast_exact_save_hit(tid, itemsize, intervals, hit):
+    path, slot = hit
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.save_exact_pairs(
+            tid,
+            itemsize,
+            intervals,
+            path,
+            slot.contiguous_payload_offset,
+            slot.itemsize,
+        )
+    return _save_pairs(tid, itemsize, intervals, _storage_piece(hit))
+
+
 def _save_pieces(tid, intervals, itemsize, storage, *, rank=None):
     if not intervals.size:
         return []
     disjoint = tid in storage.index.disjoint_tensors
-    if disjoint and rank is not None and len(intervals) == 1:
+    if disjoint and rank is not None:
         hit = storage.index.slots.get(TensorComponentPos(tid, rank))
         if hit is not None and np.array_equal(intervals, hit[1].intervals):
-            return _save_pairs(tid, itemsize, intervals, _storage_piece(hit))
+            return _fast_exact_save_hit(tid, itemsize, intervals, hit)
 
     plan, covered = [], 0
     starts = np.ascontiguousarray(intervals[:, 0])
@@ -322,18 +340,19 @@ def _check_tensor_ids(a, b):
 
 
 def _check_same_tensors(a, b, a_rows=None, b_rows=None) -> None:
+    if a_rows is None:
+        a_rows = _tensor_rows(a.d_tensor_table)
+    if b_rows is None:
+        b_rows = _tensor_rows(b.d_tensor_table)
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None and cpp.check_same_tensors(a, b, a_rows, b_rows):
+        return
     _check_tensor_ids(a, b)
     for tid in a.tensor_ids:
-        a_named = (
-            a_rows[tid][1]
-            if a_rows is not None and tid in a_rows
-            else named_of(a.d_tensor_table, tid)
-        )
-        b_named = (
-            b_rows[tid][1]
-            if b_rows is not None and tid in b_rows
-            else named_of(b.d_tensor_table, tid)
-        )
+        a_named = a_rows[tid][1] if tid in a_rows else named_of(a.d_tensor_table, tid)
+        b_named = b_rows[tid][1] if tid in b_rows else named_of(b.d_tensor_table, tid)
         ma = global_tensor_meta_of(a_named)
         mb = global_tensor_meta_of(b_named)
         if ma != mb:
@@ -354,9 +373,29 @@ def _check_same_tensors(a, b, a_rows=None, b_rows=None) -> None:
 def _save_tensor(tid, nd, order, storage, rank):
     if not is_designated_writer(nd, rank, order):
         return []
+    from ._native import bind_core_types
+
+    exact = _fast_box_save(tid, rank, nd, storage, bind_core_types())
+    if exact is not None:
+        return exact
     intervals = owned_intervals(nd, "compute", rank)
     return _save_pieces(
         tid, intervals, itemsize_of(global_tensor_meta_of(nd)), storage, rank=rank
+    )
+
+
+def _fast_box_save(tid, rank, nd, storage, cpp):
+    if cpp is None or tid not in storage.index.disjoint_tensors or has_strided(nd):
+        return None
+    hit = storage.index.slots.get(TensorComponentPos(tid, rank))
+    if hit is None:
+        return None
+    box = owned_geometry(nd, "compute", rank)
+    if box is None or hit[1].box != box:
+        return None
+    isz = itemsize_of(global_tensor_meta_of(nd))
+    return cpp.save_box_exact_pairs(
+        tid, isz, box, hit[0], hit[1].contiguous_payload_offset, hit[1].itemsize
     )
 
 
@@ -497,6 +536,11 @@ def _plan_rectangular(plan, tid, box, positions, saving):
 
 
 def _tensor_rows(table):
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        return cpp.tensor_rows(table)
     rows = {}
     for order, nd in enumerate(table.named_d_tensors):
         if not isinstance(nd.global_tensor_id, str):
@@ -606,8 +650,12 @@ def _plan_compact(rank, compute_view, storage_view, saving):
             return _CopyPlan(index, tensor_ids, copies, direct=True)
         del copies
     plan = _CopyPlan(index, tensor_ids)
-    compute = _Side(compute_view, tensors=_TensorIndex(compute_view.d_tensor_table))
-    storage = _Side(storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table))
+    compute = _Side(
+        compute_view, tensors=_TensorIndex(compute_view.d_tensor_table, c_rows)
+    )
+    storage = _Side(
+        storage_view, plan.index, _TensorIndex(storage_view.d_tensor_table, s_rows)
+    )
     templates, coordinates = {}, {}
     for tid in plan.tensor_ids:
         order, nd = c_rows[tid]

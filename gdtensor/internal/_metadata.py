@@ -101,6 +101,17 @@ class MetadataSnapshot:
 
     @classmethod
     def capture(cls, *roots):
+        from ._native import bind_core_types
+
+        cpp = bind_core_types()
+        # RankEntries tracks deferred mutable groups without expanding them.
+        if cpp is not None and all(
+            type(getattr(root, "tensor_entries", None)) in (dict, type(None))
+            for root in roots
+        ):
+            snapshot = cpp.capture_snapshot(*roots)
+            if snapshot is not None:
+                return snapshot
         try:
             return cls(*roots)
         except (_UntrackedMetadata, AttributeError):

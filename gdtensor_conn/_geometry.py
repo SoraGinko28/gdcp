@@ -1,14 +1,21 @@
 """Interpret public mesh metadata for simulated memory and file headers."""
 
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, field
 from itertools import product
 from math import prod
+from typing import Optional
 
 import numpy as np
 
+from gdtensor._native import bind_conn_types, get_cpp
 from gdtensor.builder import (
     ArrangedMesh,
+    InvalidArgumentError,
+    NotFoundError,
+    Partial,
+    Replicate,
+    Shard,
+    StridedShard,
     LiteralMesh,
     SlotOuterProductMesh,
     PermutedMesh,
@@ -16,9 +23,8 @@ from gdtensor.builder import (
     ReshapedMesh,
     SlicedMesh,
 )
-from gdtensor.builder import Partial, Replicate, Shard, StridedShard
 from ._runs import axis_runs_of, axis_runs_to_intervals
-from ._result import invalid
+from ._result import Fail, invalid
 
 
 def naive_of(nd):
@@ -27,10 +33,20 @@ def naive_of(nd):
 
 
 def tensor_ids_of(table):
+    cpp = get_cpp()
+    if cpp is not None:
+        return cpp.tensor_ids_of(table.named_d_tensors)
     return [nd.global_tensor_id for nd in table.named_d_tensors]
 
 
 def named_of(table, tensor_id):
+    cpp = _bind_conn()
+    if cpp is not None:
+        try:
+            idx = cpp.table_order_of(table, tensor_id)
+            return table.named_d_tensors[idx]
+        except Exception:
+            pass
     return next(nd for nd in table.named_d_tensors if nd.global_tensor_id == tensor_id)
 
 
@@ -83,6 +99,9 @@ def _mesh(mesh):
         )
         return inner[indices]
     raise invalid("mesh", f"unsupported mesh {type(mesh).__name__}")
+
+
+_ORIG_MESH = _mesh
 
 
 def participants_of(nd, side):
@@ -165,8 +184,15 @@ def owned_intervals(nd, side, participant):
     return _box_intervals(tensor_shape(naive_of(nd).global_tensor_meta), box)
 
 
+def _bind_conn():
+    return bind_conn_types(Ownership, Fail, InvalidArgumentError, NotFoundError)
+
+
 def _box_intervals(shape, box):
     lo, hi = box
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.box_to_intervals(shape, lo, hi)
     if any(left == right for left, right in zip(lo, hi)):
         return np.empty((0, 2), dtype=np.int64)
     if not shape:
@@ -184,20 +210,29 @@ def _box_intervals(shape, box):
 
 
 def iv_total(intervals):
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.iv_total(intervals)
     return int((intervals[:, 1] - intervals[:, 0]).sum())
 
 
 def iv_prefix(intervals, points):
+    cpp = _bind_conn()
+    if cpp is not None:
+        return cpp.iv_prefix(intervals, points)
     lengths = intervals[:, 1] - intervals[:, 0]
     prefix = np.concatenate(([0], np.cumsum(lengths)))
     index = np.searchsorted(intervals[:, 0], points, side="right") - 1
     return prefix[index] + points - intervals[index, 0]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Ownership:
     box: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] | None
     runs: np.ndarray | None = None
+    _intervals_cache: Optional[np.ndarray] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         if self.box is None:
@@ -216,11 +251,13 @@ class Ownership:
             return prod(b - a for a, b in zip(lo, hi))
         return iv_total(self.runs) if self.runs is not None else 0
 
-    @cached_property
+    @property
     def intervals(self):
         if self.box is not None:
             shape, lo, hi = self.box
-            return _box_intervals(shape, (lo, hi))
+            if self._intervals_cache is None:
+                object.__setattr__(self, "_intervals_cache", _box_intervals(shape, (lo, hi)))
+            return self._intervals_cache
         return self.runs if self.runs is not None else np.empty((0, 2), dtype=np.int64)
 
 
@@ -253,15 +290,21 @@ def nonempty_columns(nd, cache=None):
     cells = _mesh(naive.mesh)
     # Resolve every live mesh. Only reuse rectangular partitions during one
     # layout/index build, including the resolved rank order in the key.
-    if cache is None or not all(
+    if not all(
         type(p) is Replicate or (type(p) is Shard and type(p.axis) is int)
         for p in naive.placements
     ):
         return _columns(naive, shape, cells)
+    if cache is None:
+        cache = {}
     axes = tuple(p.axis if type(p) is Shard else None for p in naive.placements)
     key = shape, axes, cells.shape, cells.tobytes()
     if key not in cache:
-        cache[key] = _columns(naive, shape, cells)
+        cpp = _bind_conn()
+        result = NotImplemented
+        if cpp is not None and _mesh is _ORIG_MESH:
+            result = cpp.conn_nonempty_columns(nd)
+        cache[key] = _columns(naive, shape, cells) if result is NotImplemented else result
     return cache[key]
 
 

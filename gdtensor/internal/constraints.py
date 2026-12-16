@@ -14,10 +14,14 @@ import dataclasses
 import numbers
 from typing import Any
 
+import numpy as np
+
 from .result import ConstraintViolationError, ERROR_TYPES, Fail
 from ..tag import Box
 from .products import Err, Ok
 from ._per_rank import RankEntries, rank_entries
+
+_ORIG_NP_ARANGE = np.arange
 
 
 def _err(obj, constraint: str, msg: str):
@@ -88,6 +92,18 @@ class _Traversal(set):
 
 def check_constraints(obj: Any):
     """Validate a data object and everything it contains. Returns Result[None]."""
+    # Avoid walking the entire table twice when the layout needs the
+    # deferred RankEntries traversal. Nested layouts are guarded in C++ too.
+    layout = getattr(obj, "physical_layout", obj)
+    if np.arange is _ORIG_NP_ARANGE and not isinstance(
+        getattr(layout, "tensor_entries", None), RankEntries
+    ):
+        from ._native import bind_core_types
+
+        cpp = bind_core_types()
+        res = NotImplemented if cpp is None else cpp.check_constraints(obj)
+        if res is not NotImplemented:
+            return res
     return _check_dataclass(obj, _Traversal())
 
 
@@ -169,10 +185,12 @@ def _named(o):
     return None
 
 
-def _naive(o, shapes):
+def _naive(o, shapes=None):
     from .mesh import cache_mesh_shape, is_cache_mesh, mesh_shape
     from .products import Shard, StridedShard
 
+    if shapes is None:
+        shapes = {}
     try:
         key = id(o.mesh)
         if key not in shapes:

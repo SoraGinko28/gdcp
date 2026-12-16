@@ -125,6 +125,13 @@ def disjoint_cells(by_mesh):
 
 def list_cells(lst: DisjointStorageMeshList) -> List[Tuple[int, int]]:
     """Sorted (row, column) cells of a list; meshes must be multi-tensor and disjoint."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.list_cells(lst)
+        if res is not NotImplemented:
+            return res
     return sorted(disjoint_cells(_labeled_mesh_cells(lst)))
 
 
@@ -146,6 +153,13 @@ def leader_tensor_component_pos_of(
     disjoint_storage_meshes: DisjointStorageMeshList,
 ) -> TensorComponentPos:
     """Canonical key: the smallest (row, column) cell in table order."""
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None:
+        res = cpp.leader_pos(disjoint_storage_meshes)
+        if res is not NotImplemented:
+            return res
     cells = disjoint_cells(_labeled_mesh_cells(disjoint_storage_meshes))
     return leader_from_cell(disjoint_storage_meshes, min(cells, default=None))
 
@@ -302,6 +316,11 @@ def grouped_lists(layout: PhysicalLayoutTable, table_ids=None) -> List[_ListGrou
     hash is kept on a list or across calls; nothing here can mutate a list
     while the call runs.
     """
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None and type(layout.tensor_entries) is dict and table_ids is None:
+        return cpp.grouped_lists(layout)
     by_identity: Dict[int, _ListGroup] = {}
     by_value: Dict[DisjointStorageMeshList, _ListGroup] = {}
     for pos, lst in layout.tensor_entries.items():
@@ -327,6 +346,16 @@ def unique_lists(
     keys are ordered by DTensorTable header row of their tensor_id, then by
     rank. This is independent of dict insertion order or file row order.
     """
+    from ._native import bind_core_types
+
+    cpp = bind_core_types()
+    if cpp is not None and type(layout.tensor_entries) is dict:
+        leaders = cpp.unique_lists(layout, table)
+        ids = [nd.global_tensor_id for nd in table.named_d_tensors]
+        for group in leaders.values():
+            if list(group.tensor_ids) != ids:
+                raise invalid("tensor_ids", "labels order != DTensorTable header order")
+        return leaders
     leaders: Dict[TensorComponentPos, DisjointStorageMeshList] = {}
     tensors = _TensorIndex(table)
     ids = [nd.global_tensor_id for nd in table.named_d_tensors]
@@ -397,6 +426,9 @@ def build_payload_index(
     records = [
         (leader, lst, *_path_record(paths, lst)) for leader, lst in lists.items()
     ]
+    from ._native import bind_core_types
+
+    cpp = bind_core_types() if type(layout.tensor_entries) is dict else None
     entry_matches = {}
     for leader, lst, fp_key, path in sorted(records, key=lambda record: record[3]):
         if fp_key != leader:
@@ -407,23 +439,30 @@ def build_payload_index(
         # Never alias mutable layout keys, even for a standalone index.
         fp = FilePayload(path, TensorComponentPos(leader.tensor_id, leader.rank))
         fp.slots = slots.begin(path)
-        off = 0
-        for t, w, owned in _nonempty_cells(lst, cols_by_row):
-            pos = TensorComponentPos(table_ids[t], w)
-            entry = layout.tensor_entries.get(pos)
-            if require_complete and entry is None:
-                raise not_found(
-                    "tensor_entries",
-                    pos_key(pos),
-                    f"{pos_key(pos)} has no physical file",
-                )
-            if not _entry_matches(entry, lst, entry_matches):
-                raise invalid(
-                    "tensor_entries",
-                    f"nonempty slot {pos_key(pos)} has no matching entry",
-                )
-            slots.add(t, w, off)
-            off += owned.numel * itemsizes[t]
+        off = NotImplemented
+        if cpp is not None:
+            off = cpp.build_payload_index(
+                lst, layout.tensor_entries, table_ids, cols_by_row, itemsizes,
+                slots.add, require_complete,
+            )
+        if off is NotImplemented:
+            off = 0
+            for t, w, owned in _nonempty_cells(lst, cols_by_row):
+                pos = TensorComponentPos(table_ids[t], w)
+                entry = layout.tensor_entries.get(pos)
+                if require_complete and entry is None:
+                    raise not_found(
+                        "tensor_entries",
+                        pos_key(pos),
+                        f"{pos_key(pos)} has no physical file",
+                    )
+                if not _entry_matches(entry, lst, entry_matches):
+                    raise invalid(
+                        "tensor_entries",
+                        f"nonempty slot {pos_key(pos)} has no matching entry",
+                    )
+                slots.add(t, w, off)
+                off += owned.numel * itemsizes[t]
         if path in files:
             raise invalid("file_paths", f"two lists map to one path {path}")
         fp.size = off
