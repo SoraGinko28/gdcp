@@ -26,6 +26,10 @@ class _InterruptIO(FileIO):
         self.interrupt: BaseException | None = None
         self.tracer = delegate.tracer
         self.fds = delegate.fds
+        if hasattr(delegate, "_reader"):
+            self._reader = delegate._reader
+        if hasattr(delegate, "_available"):
+            self._available = delegate._available
         # Payload access stays bound directly to the original/custom backend.
         self.pwrite = delegate.pwrite
         self.pread = delegate.pread
